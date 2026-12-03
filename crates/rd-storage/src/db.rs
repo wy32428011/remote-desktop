@@ -604,7 +604,7 @@ fn str_to_trust(s: &str) -> TrustStatus {
     }
 }
 
-fn permissions_pairs(p: &SessionPermissions) -> [(&'static str, bool); 9] {
+fn permissions_pairs(p: &SessionPermissions) -> [(&'static str, bool); 10] {
     [
         ("view_desktop", p.view_desktop),
         ("control_mouse", p.control_mouse),
@@ -615,6 +615,7 @@ fn permissions_pairs(p: &SessionPermissions) -> [(&'static str, bool); 9] {
         ("file_upload", p.file_upload),
         ("file_download", p.file_download),
         ("switch_display", p.switch_display),
+        ("unattended", p.unattended),
     ]
 }
 
@@ -641,10 +642,10 @@ fn load_device_permissions(conn: &Connection, endpoint_id: &str) -> Result<Sessi
             "file_upload" => perms.file_upload = enabled,
             "file_download" => perms.file_download = enabled,
             "switch_display" => perms.switch_display = enabled,
+            "unattended" => perms.unattended = enabled,
             _ => {}
         }
     }
-    perms.unattended = false;
     Ok(perms)
 }
 

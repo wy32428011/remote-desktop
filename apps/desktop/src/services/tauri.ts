@@ -65,6 +65,24 @@ export const api = {
     invoke<void>("switch_display", { displayId, numericId }),
   setQualityPreset: (presetId: string, adaptive: boolean) =>
     invoke<void>("set_quality_preset", { presetId, adaptive }),
+  setVideoParams: (params: {
+    maxWidth: number;
+    maxHeight: number;
+    targetFps: number;
+    maxBitrateKbps: number;
+    adaptive: boolean;
+    resolutionMode?: string;
+    qualityLevel?: string;
+  }) =>
+    invoke<void>("set_video_params", {
+      maxWidth: params.maxWidth,
+      maxHeight: params.maxHeight,
+      targetFps: params.targetFps,
+      maxBitrateKbps: params.maxBitrateKbps,
+      adaptive: params.adaptive,
+      resolutionMode: params.resolutionMode ?? null,
+      qualityLevel: params.qualityLevel ?? null,
+    }),
   setViewportOptions: (fitMode: string, casSharpening: number, viewOnly: boolean) =>
     invoke<void>("set_viewport_options", { fitMode, casSharpening, viewOnly }),
   focusNativeViewport: () => invoke<void>("focus_native_viewport"),

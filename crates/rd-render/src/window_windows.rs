@@ -16,8 +16,9 @@ use windows::Win32::Foundation::{
     CloseHandle, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, ClientToScreen, CreateSolidBrush, EndPaint, GetMonitorInfoW, MonitorFromWindow,
-    MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
+    BeginPaint, ClientToScreen, CreateSolidBrush, EndPaint, GetMonitorInfoW, MonitorFromPoint,
+    MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
+    PAINTSTRUCT,
 };
 use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -34,18 +35,19 @@ use windows::Win32::UI::Input::{
     RAWINPUTHEADER, RID_INPUT, RIM_TYPEMOUSE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    ClipCursor, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
-    GetWindowLongPtrW, GetWindowLongW, GetWindowRect, LoadCursorW, MsgWaitForMultipleObjectsEx,
-    PeekMessageW, PostMessageW, RegisterClassW, SetForegroundWindow, SetWindowLongPtrW,
-    SetWindowLongW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, CS_HREDRAW,
-    CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA, GWL_EXSTYLE, GWL_STYLE, HWND_TOP, IDC_ARROW, MSG,
-    MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT, SWP_FRAMECHANGED, SWP_NOOWNERZORDER,
-    SWP_NOZORDER, SW_SHOW, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY,
-    WM_ERASEBKGND, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDBLCLK, WM_XBUTTONDOWN,
-    WM_XBUTTONUP, WNDCLASSW, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
+    AdjustWindowRectEx, ClipCursor, CreateWindowExW, DefWindowProcW, DestroyWindow,
+    DispatchMessageW, GetClientRect, GetWindowLongPtrW, GetWindowLongW, GetWindowRect,
+    LoadCursorW, MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW, RegisterClassW,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowLongW, SetWindowPos, SetWindowTextW,
+    ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA,
+    GWL_EXSTYLE, GWL_STYLE, HWND_TOP, IDC_ARROW, MSG, MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT,
+    SWP_FRAMECHANGED, SWP_NOOWNERZORDER, SWP_NOZORDER, SW_SHOW, WM_ACTIVATE, WM_CAPTURECHANGED,
+    WM_CHAR, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN,
+    WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT,
+    WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    WM_XBUTTONDBLCLK, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WS_EX_APPWINDOW,
+    WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
 };
 
 use crate::decoder_windows::MfHardwareDecoder;
@@ -799,16 +801,63 @@ fn run_viewport_thread(
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
+
+    // Compute exact outer window bounds for the desired client resolution so 1920x1080 on a 2K/4K
+    // local monitor opens at pixel-exact 1:1 without ~0.96x titlebar-induced bilinear blur!
+    let style = WS_OVERLAPPEDWINDOW | WS_VISIBLE;
+    let ex_style = WS_EX_APPWINDOW;
+    let desired_cw = cfg.initial_width.clamp(640, 3840) as i32;
+    let desired_ch = cfg.initial_height.clamp(400, 2160) as i32;
+    let mut adj = RECT {
+        left: 0,
+        top: 0,
+        right: desired_cw,
+        bottom: desired_ch,
+    };
+    unsafe {
+        let _ = AdjustWindowRectEx(&mut adj, style, false, ex_style);
+    }
+    let frame_w = (adj.right - adj.left) - desired_cw;
+    let frame_h = (adj.bottom - adj.top) - desired_ch;
+    let mut win_w = adj.right - adj.left;
+    let mut win_h = adj.bottom - adj.top;
+    let mut win_x = CW_USEDEFAULT;
+    let mut win_y = CW_USEDEFAULT;
+
+    unsafe {
+        let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            let work_w = (mi.rcWork.right - mi.rcWork.left).max(640);
+            let work_h = (mi.rcWork.bottom - mi.rcWork.top).max(400);
+            if win_w > work_w || win_h > work_h {
+                // Fit client area cleanly inside local work area while preserving video aspect ratio
+                let avail_cw = (work_w - frame_w).max(640) as f64;
+                let avail_ch = (work_h - frame_h).max(400) as f64;
+                let scale = (avail_cw / desired_cw as f64).min(avail_ch / desired_ch as f64).min(1.0);
+                let fit_cw = (desired_cw as f64 * scale).floor() as i32;
+                let fit_ch = (desired_ch as f64 * scale).floor() as i32;
+                win_w = (fit_cw + frame_w).min(work_w);
+                win_h = (fit_ch + frame_h).min(work_h);
+            }
+            win_x = mi.rcWork.left + ((work_w - win_w) / 2).max(0);
+            win_y = mi.rcWork.top + ((work_h - win_h) / 2).max(0);
+        }
+    }
+
     let hwnd = match unsafe {
         CreateWindowExW(
-            WS_EX_APPWINDOW,
+            ex_style,
             class_name,
             PCWSTR(title_w.as_ptr()),
-            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            cfg.initial_width.clamp(640, 3840) as i32,
-            cfg.initial_height.clamp(400, 2160) as i32,
+            style,
+            win_x,
+            win_y,
+            win_w,
+            win_h,
             None,
             None,
             Some(hinst),

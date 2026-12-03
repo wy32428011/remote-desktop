@@ -21,7 +21,7 @@ pub fn perms_to_proto(p: &SessionPermissions) -> pb::PermissionSetProto {
         file_upload: p.file_upload,
         file_download: p.file_download,
         switch_display: p.switch_display,
-        unattended: false,
+        unattended: p.unattended,
     }
 }
 
@@ -36,7 +36,7 @@ pub fn perms_from_proto(p: &pb::PermissionSetProto) -> SessionPermissions {
         file_upload: p.file_upload,
         file_download: p.file_download,
         switch_display: p.switch_display,
-        unattended: false,
+        unattended: p.unattended,
     }
 }
 

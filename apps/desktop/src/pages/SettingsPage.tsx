@@ -17,10 +17,18 @@ import { api } from "../services/tauri";
 import { useAppStore } from "../stores/appStore";
 import type { AppConfig, NetworkMode, ProxyMode, VideoCodec } from "../types";
 import { formatBundleKind, formatBytes, formatTimestampMs } from "../utils/format";
+import {
+  FPS_OPTIONS,
+  getResolutionDimensions,
+  QUALITY_OPTIONS,
+  RESOLUTION_OPTIONS,
+} from "../utils/videoOptions";
 
 export const SettingsPage: React.FC = () => {
   const storeConfig = useAppStore((s) => s.config);
+  const hasHostPassword = useAppStore((s) => s.hasHostPassword);
   const loadBootstrap = useAppStore((s) => s.loadBootstrap);
+  const setTab = useAppStore((s) => s.setTab);
   const updateState = useAppStore((s) => s.updateState);
   const checkForUpdates = useAppStore((s) => s.checkForUpdates);
   const setUpdateModalOpen = useAppStore((s) => s.setUpdateModalOpen);
@@ -78,7 +86,6 @@ export const SettingsPage: React.FC = () => {
         },
         security: {
           ...draft.security,
-          unattended_access: false,
         },
       };
       const applied = await api.updateConfig(nextCfg);
@@ -337,7 +344,7 @@ export const SettingsPage: React.FC = () => {
             <span>GPU 硬件编码与自适应码率</span>
           </h2>
           <div className="space-y-3 text-xs">
-            <div className="grid grid-cols-3 gap-3">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
               <div>
                 <label className="block text-slate-400 mb-1">首选视频编码</label>
                 <select
@@ -357,11 +364,53 @@ export const SettingsPage: React.FC = () => {
                 </select>
               </div>
               <div>
-                <label className="block text-slate-400 mb-1">目标帧率 (FPS)</label>
-                <input
-                  type="number"
-                  min={15}
-                  max={120}
+                <label className="block text-slate-400 mb-1">默认分辨率</label>
+                <select
+                  value={draft.video.resolution_mode || "native"}
+                  onChange={(e) => {
+                    const mode = e.target.value;
+                    const dims = getResolutionDimensions(mode);
+                    setDraft({
+                      ...draft,
+                      video: {
+                        ...draft.video,
+                        resolution_mode: mode,
+                        width: dims.width > 0 ? dims.width : 3840,
+                        height: dims.height > 0 ? dims.height : 2160,
+                      },
+                    });
+                  }}
+                  className="w-full px-2.5 py-2 rounded-lg bg-slate-950 border border-slate-800 text-slate-200 focus:outline-none"
+                >
+                  {RESOLUTION_OPTIONS.map((opt) => (
+                    <option key={opt.id} value={opt.id}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-slate-400 mb-1">默认画质档位</label>
+                <select
+                  value={draft.video.quality_level || "high"}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      video: { ...draft.video, quality_level: e.target.value },
+                    })
+                  }
+                  className="w-full px-2.5 py-2 rounded-lg bg-slate-950 border border-slate-800 text-slate-200 focus:outline-none"
+                >
+                  {QUALITY_OPTIONS.map((opt) => (
+                    <option key={opt.id} value={opt.id}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-slate-400 mb-1">默认帧频 (FPS)</label>
+                <select
                   value={draft.video.fps}
                   onChange={(e) =>
                     setDraft({
@@ -369,24 +418,14 @@ export const SettingsPage: React.FC = () => {
                       video: { ...draft.video, fps: Number(e.target.value) || 60 },
                     })
                   }
-                  className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 font-mono text-slate-200"
-                />
-              </div>
-              <div>
-                <label className="block text-slate-400 mb-1">目标宽度</label>
-                <input
-                  type="number"
-                  min={640}
-                  max={3840}
-                  value={draft.video.width}
-                  onChange={(e) =>
-                    setDraft({
-                      ...draft,
-                      video: { ...draft.video, width: Number(e.target.value) || 1920 },
-                    })
-                  }
-                  className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 font-mono text-slate-200"
-                />
+                  className="w-full px-2.5 py-2 rounded-lg bg-slate-950 border border-slate-800 font-mono text-slate-200 focus:outline-none"
+                >
+                  {FPS_OPTIONS.map((fps) => (
+                    <option key={fps} value={fps}>
+                      {fps} FPS
+                    </option>
+                  ))}
+                </select>
               </div>
             </div>
 
@@ -608,12 +647,29 @@ export const SettingsPage: React.FC = () => {
               </div>
             </div>
 
-            <div className="flex items-center justify-between px-3 py-2 rounded-lg bg-slate-900/90 border border-slate-800 text-slate-400">
+            <div className="flex items-center justify-between px-3 py-2 rounded-lg bg-slate-900/90 border border-slate-800 text-slate-300">
               <span className="flex items-center gap-1.5">
                 <Lock className="w-3.5 h-3.5 text-amber-400" />
-                <span>无人值守访问 (V1.0 安全锁定禁用)</span>
+                <span>
+                  无人值守访问（默认关闭，需先设 Argon2id 密码）：
+                  <strong
+                    className={
+                      draft.security.unattended_access && hasHostPassword
+                        ? "text-amber-300 ml-1"
+                        : "text-slate-400 ml-1"
+                    }
+                  >
+                    {draft.security.unattended_access && hasHostPassword ? "已开启" : "已关闭"}
+                  </strong>
+                </span>
               </span>
-              <span className="font-mono text-[11px] text-slate-500">DISABLED</span>
+              <button
+                type="button"
+                onClick={() => setTab("security")}
+                className="text-[11px] text-cyan-400 hover:underline cursor-pointer"
+              >
+                前往安全中心管理 →
+              </button>
             </div>
           </div>
         </div>

@@ -15,6 +15,15 @@ import { TelemetryCharts } from "../components/TelemetryCharts";
 import { api } from "../services/tauri";
 import { useAppStore } from "../stores/appStore";
 import type { SessionPermissions } from "../types";
+import {
+  computeRecommendedBitrateKbps,
+  FPS_OPTIONS,
+  getResolutionDimensions,
+  QUALITY_OPTIONS,
+  RESOLUTION_OPTIONS,
+  type ResolutionMode,
+  type VideoQualityLevel,
+} from "../utils/videoOptions";
 
 export const SessionPage: React.FC = () => {
   const session = useAppStore((s) => s.session);
@@ -23,19 +32,46 @@ export const SessionPage: React.FC = () => {
   const bootstrapped = useAppStore((s) => s.bootstrapped);
   const pushToast = useAppStore((s) => s.pushToast);
 
-  const [casVal, setCasVal] = useState(session?.cas_sharpening ?? 0.35);
+  const [casVal, setCasVal] = useState(session?.cas_sharpening ?? 0.45);
   const [fitMode, setFitMode] = useState(session?.fit_mode ?? "fit");
   const [viewOnly, setViewOnly] = useState(session?.view_only ?? false);
+  const [resMode, setResMode] = useState<ResolutionMode>(
+    (session?.resolution_mode as ResolutionMode) || "native"
+  );
+  const [qualLevel, setQualLevel] = useState<VideoQualityLevel>(
+    (session?.quality_level as VideoQualityLevel) || "high"
+  );
+  const [targetFps, setTargetFps] = useState<number>(session?.target_fps || 60);
+  const [adaptive, setAdaptive] = useState<boolean>(session?.adaptive_bitrate ?? true);
   const [relaunching, setRelaunching] = useState(false);
 
-  // Keep local viewport controls synchronized with authoritative backend SessionSnapshot
+  // Keep local viewport & video controls synchronized with authoritative backend SessionSnapshot
   // so transient Connecting state never latches the native viewport into view-only mode.
   useEffect(() => {
     if (!session) return;
     setCasVal(session.cas_sharpening);
     setFitMode(session.fit_mode || "fit");
     setViewOnly(session.view_only);
-  }, [session?.cas_sharpening, session?.fit_mode, session?.view_only, session?.session_epoch]);
+    if (session.resolution_mode) {
+      setResMode(session.resolution_mode as ResolutionMode);
+    }
+    if (session.quality_level) {
+      setQualLevel(session.quality_level as VideoQualityLevel);
+    }
+    if (session.target_fps && session.target_fps > 0) {
+      setTargetFps(session.target_fps);
+    }
+    setAdaptive(session.adaptive_bitrate);
+  }, [
+    session?.cas_sharpening,
+    session?.fit_mode,
+    session?.view_only,
+    session?.resolution_mode,
+    session?.quality_level,
+    session?.target_fps,
+    session?.adaptive_bitrate,
+    session?.session_epoch,
+  ]);
 
   const hostForcesViewOnly = Boolean(
     session &&
@@ -88,10 +124,42 @@ export const SessionPage: React.FC = () => {
     }
   };
 
-  const handleQualityChange = async (presetId: string) => {
+  const activeRemoteDisplay = session?.displays.find(
+    (d) => d.numeric_id === session.active_display_numeric_id
+  );
+
+  const applyVideoParams = async (
+    nextRes: ResolutionMode,
+    nextQual: VideoQualityLevel,
+    nextFps: number,
+    nextAdaptive: boolean
+  ) => {
+    setResMode(nextRes);
+    setQualLevel(nextQual);
+    setTargetFps(nextFps);
+    setAdaptive(nextAdaptive);
+    const dims = getResolutionDimensions(nextRes);
+    const brKbps = computeRecommendedBitrateKbps(
+      nextRes,
+      nextQual,
+      nextFps,
+      activeRemoteDisplay?.width,
+      activeRemoteDisplay?.height
+    );
     try {
-      await api.setQualityPreset(presetId, session?.adaptive_bitrate ?? true);
-      pushToast("success", `已切换画质档位为 ${presetId}`);
+      await api.setVideoParams({
+        maxWidth: dims.width,
+        maxHeight: dims.height,
+        targetFps: nextFps,
+        maxBitrateKbps: brKbps,
+        adaptive: nextAdaptive,
+        resolutionMode: nextRes,
+        qualityLevel: nextQual,
+      });
+      pushToast(
+        "success",
+        `已应用画面参数：${nextRes === "native" ? "原屏" : nextRes} · ${nextFps}FPS · ${(brKbps / 1000).toFixed(1)}Mbps`
+      );
     } catch (e) {
       pushToast("error", String(e));
     }
@@ -102,7 +170,6 @@ export const SessionPage: React.FC = () => {
     const next: SessionPermissions = {
       ...session.permissions,
       [key]: !session.permissions[key],
-      unattended: false,
     };
     try {
       await api.updateActivePermissions(next);
@@ -155,8 +222,15 @@ export const SessionPage: React.FC = () => {
       <div className="console-card rounded-2xl p-4 grid grid-cols-2 sm:grid-cols-5 gap-3 text-xs">
         <div>
           <div className="text-slate-500 text-[11px]">FSM 会话状态</div>
-          <div className="font-mono text-sm font-semibold text-cyan-300 mt-0.5 uppercase">
-            {session?.state ?? "idle"} ({session?.role ?? "none"})
+          <div className="font-mono text-sm font-semibold text-cyan-300 mt-0.5 uppercase flex items-center gap-1.5 flex-wrap">
+            <span>
+              {session?.state ?? "idle"} ({session?.role ?? "none"})
+            </span>
+            {isActive && session?.permissions.unattended && (
+              <span className="px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-400/45 text-[10px] text-amber-200 normal-case">
+                无人值守
+              </span>
+            )}
           </div>
         </div>
         <div>
@@ -208,10 +282,73 @@ export const SessionPage: React.FC = () => {
               </button>
             </div>
 
-            <div className="grid grid-cols-2 gap-3 text-xs">
-              <div>
-                <label className="block text-slate-400 mb-1">画面适配模式</label>
-                <div className="flex gap-1.5">
+            <div className="space-y-3 text-xs">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                <div>
+                  <label className="block text-slate-400 mb-1">分辨率</label>
+                  <select
+                    value={resMode}
+                    onChange={(e) =>
+                      applyVideoParams(
+                        e.target.value as ResolutionMode,
+                        qualLevel,
+                        targetFps,
+                        adaptive
+                      )
+                    }
+                    className="w-full rounded-lg bg-slate-950 border border-slate-800 px-2.5 py-1.5 text-xs text-slate-100"
+                  >
+                    {RESOLUTION_OPTIONS.map((opt) => (
+                      <option key={opt.id} value={opt.id}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-slate-400 mb-1">画质 / 清晰度</label>
+                  <select
+                    value={qualLevel}
+                    onChange={(e) =>
+                      applyVideoParams(
+                        resMode,
+                        e.target.value as VideoQualityLevel,
+                        targetFps,
+                        adaptive
+                      )
+                    }
+                    className="w-full rounded-lg bg-slate-950 border border-slate-800 px-2.5 py-1.5 text-xs text-slate-100"
+                  >
+                    {QUALITY_OPTIONS.map((opt) => (
+                      <option key={opt.id} value={opt.id}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-slate-400 mb-1">帧频 (FPS)</label>
+                  <select
+                    value={targetFps}
+                    onChange={(e) =>
+                      applyVideoParams(resMode, qualLevel, Number(e.target.value), adaptive)
+                    }
+                    className="w-full rounded-lg bg-slate-950 border border-slate-800 px-2.5 py-1.5 text-xs text-slate-100"
+                  >
+                    {FPS_OPTIONS.map((fps) => (
+                      <option key={fps} value={fps}>
+                        {fps} FPS
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5">
+                  <span className="text-slate-400 mr-1">画面适配</span>
                   {[
                     { id: "fit", label: "等比适应" },
                     { id: "fill", label: "拉伸铺满" },
@@ -220,7 +357,7 @@ export const SessionPage: React.FC = () => {
                     <button
                       key={m.id}
                       onClick={() => applyViewportOpts(m.id, casVal, session?.view_only ?? viewOnly)}
-                      className={`flex-1 py-1.5 rounded-lg border text-[11px] cursor-pointer ${
+                      className={`px-2.5 py-1 rounded-lg border text-[11px] cursor-pointer ${
                         fitMode === m.id
                           ? "bg-cyan-500/20 border-cyan-400/50 text-cyan-200"
                           : "bg-slate-900 border-slate-800 text-slate-400"
@@ -230,24 +367,18 @@ export const SessionPage: React.FC = () => {
                     </button>
                   ))}
                 </div>
-              </div>
 
-              <div>
-                <label className="block text-slate-400 mb-1">画质与帧率预设</label>
-                <select
-                  value={session.quality_preset}
-                  onChange={(e) => handleQualityChange(e.target.value)}
-                  className="w-full rounded-lg bg-slate-950 border border-slate-800 px-2.5 py-1.5 text-xs text-slate-100"
-                >
-                  <option value="ultra_low">540p15 极省流</option>
-                  <option value="smooth">720p30 流畅</option>
-                  <option value="balanced">1080p30 均衡</option>
-                  <option value="hd60">1080p60 高清</option>
-                  <option value="2k60">1440p60 2K超清</option>
-                  <option value="2k144">1440p144 高刷</option>
-                  <option value="4k60">2160p60 4K</option>
-                  <option value="4k120">2160p120 极限</option>
-                </select>
+                <label className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-800 text-[11px] text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={adaptive}
+                    onChange={(e) =>
+                      applyVideoParams(resMode, qualLevel, targetFps, e.target.checked)
+                    }
+                    className="accent-cyan-400"
+                  />
+                  <span>自适应降码 (ABR)</span>
+                </label>
               </div>
             </div>
 

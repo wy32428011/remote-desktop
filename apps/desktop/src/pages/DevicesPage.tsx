@@ -35,22 +35,32 @@ export const DevicesPage: React.FC = () => {
   const [newAlias, setNewAlias] = useState("");
   const [connectingId, setConnectingId] = useState<string | null>(null);
 
-  const handleConnect = async (endpointId: string, directAddrs: string[] = []) => {
+  const handleConnect = async (
+    endpointId: string,
+    directAddrs: string[] = [],
+    authMethod: "interactive" | "trusted" = "interactive"
+  ) => {
     setConnectingId(endpointId);
     try {
       await api.connectPeer({
         endpoint_id: endpointId,
         relay_urls: [],
         direct_addrs: directAddrs,
-        auth_method: "interactive",
+        auth_method: authMethod,
         invite_id: "",
         invite_token: "",
         password: "",
         requested_preset: "standard",
         requested_permissions: null,
         preferred_codec: null,
-        quality_preset: "hd60",
-        cas_sharpening: 0.35,
+        quality_preset: "native:high:60fps",
+        resolution_mode: "native",
+        quality_level: "high",
+        target_width: 0,
+        target_height: 0,
+        target_fps: 60,
+        adaptive_bitrate: true,
+        cas_sharpening: 0.45,
         headless_viewport: false,
       });
       setTab("session");
@@ -261,39 +271,82 @@ export const DevicesPage: React.FC = () => {
                   <td className="py-2.5 pr-3">
                     <select
                       value={dev.trust_level}
-                      onChange={(e) =>
+                      onChange={(e) => {
+                        const nextTrust = e.target.value as TrustStatus;
                         toggleTrust(
                           dev.endpoint_id,
                           dev.alias,
-                          e.target.value as TrustStatus,
+                          nextTrust,
                           dev.favorite,
                           dev.platform,
-                          dev.permissions
-                        )
-                      }
+                          {
+                            ...dev.permissions,
+                            unattended: nextTrust === "trusted" ? dev.permissions.unattended : false,
+                          }
+                        );
+                      }}
                       className="rounded bg-slate-950 border border-slate-800 px-2 py-1 text-[11px] text-slate-200"
                     >
                       <option value="ask_each_time">每次弹窗确认</option>
-                      <option value="trusted">已配对 (需前窗确认)</option>
+                      <option value="trusted">受信任设备</option>
                       <option value="untrusted">未信任</option>
                       <option value="blocked">已拉黑拒绝</option>
                     </select>
                   </td>
                   <td className="py-2.5 pr-3 text-[11px] text-slate-400 font-mono">
-                    {[
-                      dev.permissions.control_mouse && "鼠",
-                      dev.permissions.control_keyboard && "键",
-                      dev.permissions.receive_audio && "音",
-                      dev.permissions.clipboard_read && "剪",
-                      dev.permissions.file_upload && "文",
-                    ]
-                      .filter(Boolean)
-                      .join(" · ") || "仅观看"}
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span>
+                        {[
+                          dev.permissions.control_mouse && "鼠",
+                          dev.permissions.control_keyboard && "键",
+                          dev.permissions.receive_audio && "音",
+                          dev.permissions.clipboard_read && "剪",
+                          dev.permissions.file_upload && "文",
+                        ]
+                          .filter(Boolean)
+                          .join(" · ") || "仅观看"}
+                      </span>
+                      {dev.trust_level === "trusted" && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            toggleTrust(
+                              dev.endpoint_id,
+                              dev.alias,
+                              dev.trust_level,
+                              dev.favorite,
+                              dev.platform,
+                              {
+                                ...dev.permissions,
+                                unattended: !dev.permissions.unattended,
+                              }
+                            )
+                          }
+                          title="开启后，当本机启用无人值守访问时该设备可免弹窗直接接入"
+                          className={`px-1.5 py-0.5 rounded border text-[10px] cursor-pointer ${
+                            dev.permissions.unattended
+                              ? "bg-amber-500/20 border-amber-400/50 text-amber-200"
+                              : "bg-slate-900 border-slate-700 text-slate-400 hover:text-slate-200"
+                          }`}
+                        >
+                          {dev.permissions.unattended ? "免确认无人值守: 开" : "免确认无人值守: 关"}
+                        </button>
+                      )}
+                    </div>
                   </td>
                   <td className="py-2.5 text-right space-x-2">
+                    {dev.trust_level === "trusted" && (
+                      <button
+                        disabled={connectingId === dev.endpoint_id}
+                        onClick={() => handleConnect(dev.endpoint_id, [], "trusted")}
+                        className="px-2.5 py-1 rounded bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-200 text-[11px] cursor-pointer disabled:opacity-40"
+                      >
+                        无人值守连
+                      </button>
+                    )}
                     <button
                       disabled={dev.trust_level === "blocked" || connectingId === dev.endpoint_id}
-                      onClick={() => handleConnect(dev.endpoint_id)}
+                      onClick={() => handleConnect(dev.endpoint_id, [], "interactive")}
                       className="px-2.5 py-1 rounded bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/35 text-cyan-200 text-[11px] cursor-pointer disabled:opacity-40"
                     >
                       连接

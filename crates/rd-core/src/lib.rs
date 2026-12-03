@@ -7,8 +7,8 @@ pub mod permissions;
 pub mod time;
 
 pub use codec::{
-    negotiate_video_profile, CapabilityManifest, CodecProfile, QualityPresetId, SurfaceFormat,
-    VideoCodec,
+    negotiate_video_profile, CapabilityManifest, CodecProfile, QualityPresetId, ResolutionPreset,
+    SurfaceFormat, VideoCodec, VideoQualityLevel,
 };
 pub use config::{
     AppConfig, ApplicationConfig, AudioSettings, ClipboardSettings, EffectivePolicy,

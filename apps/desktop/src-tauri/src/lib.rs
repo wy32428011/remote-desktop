@@ -237,6 +237,33 @@ fn set_quality_preset(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn set_video_params(
+    state: State<'_, AppState>,
+    max_width: u32,
+    max_height: u32,
+    target_fps: u32,
+    max_bitrate_kbps: u32,
+    adaptive: bool,
+    resolution_mode: Option<String>,
+    quality_level: Option<String>,
+) -> Result<(), String> {
+    state
+        .node
+        .set_video_params(
+            max_width,
+            max_height,
+            target_fps,
+            max_bitrate_kbps,
+            adaptive,
+            resolution_mode.as_deref(),
+            quality_level.as_deref(),
+            None,
+        )
+        .map_err(map_err)
+}
+
+#[tauri::command]
 fn set_viewport_options(
     state: State<'_, AppState>,
     fit_mode: String,
@@ -636,6 +663,7 @@ pub fn run() {
             emergency_stop,
             switch_display,
             set_quality_preset,
+            set_video_params,
             set_viewport_options,
             focus_native_viewport,
             toggle_native_fullscreen,

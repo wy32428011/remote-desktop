@@ -35,11 +35,72 @@ Texture2D srcTex : register(t0);
 SamplerState smp : register(s0);
 cbuffer Params : register(b0) {
     float2 invSrcSize;
+    float2 srcSize;
     float  fullRange;
-    float  _pad;
+    float  useBicubic;
+    float2 _pad;
 };
 float main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     float3 rgb = srcTex.Sample(smp, uv).rgb;
+    float y_full = dot(rgb, float3(0.2126, 0.7152, 0.0722));
+    if (fullRange > 0.5) {
+        return saturate(y_full);
+    }
+    return saturate((16.0 / 255.0) + y_full * (219.0 / 255.0));
+}
+"#;
+
+/// Sharp 5-tap Catmull-Rom bicubic luma downscaler/resampler for crisp 1px desktop/IDE fonts
+/// whenever capture resolution differs from encode resolution.
+const PS_BT709_Y_BICUBIC: &str = r#"
+Texture2D srcTex : register(t0);
+SamplerState smp : register(s0);
+cbuffer Params : register(b0) {
+    float2 invSrcSize;
+    float2 srcSize;
+    float  fullRange;
+    float  useBicubic;
+    float2 _pad;
+};
+float3 sampleCatmullRom5(float2 uv) {
+    float2 samplePos = uv * srcSize;
+    float2 texPos1 = floor(samplePos - 0.5) + 0.5;
+    float2 f = samplePos - texPos1;
+    float2 f2 = f * f;
+    float2 f3 = f2 * f;
+
+    float2 w0 = f2 - 0.5 * (f3 + f);
+    float2 w1 = 1.5 * f3 - 2.5 * f2 + 1.0;
+    float2 w3 = 0.5 * (f3 - f2);
+    float2 w2 = 1.0 - w0 - w1 - w3;
+
+    float2 w12 = w1 + w2;
+    float2 offset12 = w2 / max(w12, float2(1e-5, 1e-5));
+
+    float2 minUv = invSrcSize * 0.5;
+    float2 maxUv = 1.0 - minUv;
+    float2 texPos0  = clamp((texPos1 - 1.0) * invSrcSize, minUv, maxUv);
+    float2 texPos3  = clamp((texPos1 + 2.0) * invSrcSize, minUv, maxUv);
+    float2 texPos12 = clamp((texPos1 + offset12) * invSrcSize, minUv, maxUv);
+
+    float wTop = w12.x * w0.y;
+    float wLft = w0.x  * w12.y;
+    float wCtr = w12.x * w12.y;
+    float wRgt = w3.x  * w12.y;
+    float wBot = w12.x * w3.y;
+
+    float3 acc = 0.0;
+    acc += srcTex.Sample(smp, float2(texPos12.x, texPos0.y)).rgb  * wTop;
+    acc += srcTex.Sample(smp, float2(texPos0.x,  texPos12.y)).rgb * wLft;
+    acc += srcTex.Sample(smp, float2(texPos12.x, texPos12.y)).rgb * wCtr;
+    acc += srcTex.Sample(smp, float2(texPos3.x,  texPos12.y)).rgb * wRgt;
+    acc += srcTex.Sample(smp, float2(texPos12.x, texPos3.y)).rgb  * wBot;
+
+    float wSum = wTop + wLft + wCtr + wRgt + wBot;
+    return saturate(acc / max(wSum, 1e-5));
+}
+float main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
+    float3 rgb = sampleCatmullRom5(uv);
     float y_full = dot(rgb, float3(0.2126, 0.7152, 0.0722));
     if (fullRange > 0.5) {
         return saturate(y_full);
@@ -53,8 +114,10 @@ Texture2D srcTex : register(t0);
 SamplerState smp : register(s0);
 cbuffer Params : register(b0) {
     float2 invSrcSize;
+    float2 srcSize;
     float  fullRange;
-    float  _pad;
+    float  useBicubic;
+    float2 _pad;
 };
 float2 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     float2 halfPx = invSrcSize * 0.5;
@@ -80,8 +143,12 @@ float2 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
 struct CscCbParams {
     inv_src_w: f32,
     inv_src_h: f32,
+    src_w: f32,
+    src_h: f32,
     full_range: f32,
-    _pad: f32,
+    use_bicubic: f32,
+    _pad0: f32,
+    _pad1: f32,
 }
 
 fn compile_hlsl(source: &str, entry: &str, target: &str) -> Result<Vec<u8>> {
@@ -151,8 +218,10 @@ impl HlslBt709Converter {
         let dst_w = (dst_width & !1).max(2);
         let dst_h = (dst_height & !1).max(2);
 
+        let is_scaling = src_width != dst_w || src_height != dst_h;
         let vs_bc = compile_hlsl(VS_FULLSCREEN, "main", "vs_5_0")?;
-        let ps_y_bc = compile_hlsl(PS_BT709_Y, "main", "ps_5_0")?;
+        let ps_y_src = if is_scaling { PS_BT709_Y_BICUBIC } else { PS_BT709_Y };
+        let ps_y_bc = compile_hlsl(ps_y_src, "main", "ps_5_0")?;
         let ps_uv_bc = compile_hlsl(PS_BT709_UV, "main", "ps_5_0")?;
 
         let mut vs = None;
@@ -164,10 +233,11 @@ impl HlslBt709Converter {
             device.CreatePixelShader(&ps_uv_bc, None, Some(&mut ps_uv))?;
         }
 
-        let y_filter = if src_width == dst_w && src_height == dst_h {
-            D3D11_FILTER_MIN_MAG_MIP_POINT
-        } else {
+        let y_filter = if is_scaling {
+            // 5-tap Catmull-Rom requires linear hardware interpolation for combined center taps
             D3D11_FILTER_MIN_MAG_MIP_LINEAR
+        } else {
+            D3D11_FILTER_MIN_MAG_MIP_POINT
         };
         let smp_y_desc = D3D11_SAMPLER_DESC {
             Filter: y_filter,
@@ -193,8 +263,12 @@ impl HlslBt709Converter {
         let cb_params = CscCbParams {
             inv_src_w: 1.0 / (src_width.max(1) as f32),
             inv_src_h: 1.0 / (src_height.max(1) as f32),
+            src_w: src_width.max(1) as f32,
+            src_h: src_height.max(1) as f32,
             full_range: if full_range { 1.0 } else { 0.0 },
-            _pad: 0.0,
+            use_bicubic: if is_scaling { 1.0 } else { 0.0 },
+            _pad0: 0.0,
+            _pad1: 0.0,
         };
         let cb_desc = D3D11_BUFFER_DESC {
             ByteWidth: std::mem::size_of::<CscCbParams>() as u32,

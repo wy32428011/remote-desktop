@@ -259,8 +259,14 @@ export const DiagnosticsPage: React.FC = () => {
               <span>EffectivePolicy 有效运行策略</span>
             </h2>
             {policy && (
-              <span className="px-2 py-0.5 rounded bg-slate-800 border border-slate-700 text-[11px] font-mono text-slate-300">
-                无人值守: {policy.unattended_allowed ? "开启" : "V1.0 禁止"}
+              <span
+                className={`px-2 py-0.5 rounded border text-[11px] font-mono ${
+                  policy.unattended_allowed
+                    ? "bg-amber-500/15 border-amber-500/40 text-amber-200"
+                    : "bg-slate-800 border-slate-700 text-slate-300"
+                }`}
+              >
+                无人值守: {policy.unattended_allowed ? "已开启" : "已关闭（默认）"}
               </span>
             )}
           </div>

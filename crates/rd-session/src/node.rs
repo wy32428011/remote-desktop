@@ -171,10 +171,18 @@ impl RemoteDesktopNode {
             }
             def
         };
-        // V1.0 policy enforces unattended_access = false
-        config.security.unattended_access = false;
-
-        let pwd_hash = storage.get_setting("host_password_hash").ok().flatten();
+        let pwd_hash = storage
+            .get_setting("host_password_hash")
+            .ok()
+            .flatten()
+            .filter(|s| !s.is_empty());
+        // Security baseline: unattended access MUST stay OFF unless an Argon2id host password exists
+        if config.security.unattended_access && pwd_hash.is_none() {
+            config.security.unattended_access = false;
+            if let Ok(toml_str) = config.to_toml_string() {
+                let _ = std::fs::write(&cfg_path, toml_str);
+            }
+        }
         let (events_tx, _) = broadcast::channel(256);
         let rate_limiter = Arc::new(AuthRateLimiter::new(config.security.max_auth_attempts));
         let resume_ttl_ms = config.network.reconnect_window_ms.min(30_000);
@@ -323,10 +331,29 @@ impl RemoteDesktopNode {
     pub fn clear_host_password(&self) -> Result<()> {
         self.core.storage.set_setting("host_password_hash", "")?;
         *self.core.local_password_hash.write() = None;
+        let disabled_unattended = {
+            let mut cfg = self.core.config.write();
+            if cfg.security.unattended_access {
+                cfg.security.unattended_access = false;
+                if let Ok(toml_str) = cfg.to_toml_string() {
+                    let _ = std::fs::write(&self.core.config_path, toml_str);
+                }
+                true
+            } else {
+                false
+            }
+        };
         let _ = self
             .core
             .storage
             .append_security_audit("password_cleared", "local", "cleared host password");
+        if disabled_unattended {
+            let _ = self.core.storage.append_security_audit(
+                "unattended_disabled_password_cleared",
+                "local",
+                "automatically disabled unattended access because host password was cleared",
+            );
+        }
         Ok(())
     }
 
@@ -482,12 +509,6 @@ impl RemoteDesktopNode {
     }
 
     pub fn set_quality_preset(&self, preset_id: &str, adaptive: bool) -> Result<()> {
-        let ctrl = self
-            .core
-            .controller_handle
-            .lock()
-            .clone()
-            .ok_or_else(|| RdError::Protocol("当前没有活跃的控制端会话".into()))?;
         let preset = match preset_id.trim().to_ascii_lowercase().as_str() {
             "ultra_low" => QualityPresetId::UltraLowBandwidth,
             "smooth" => QualityPresetId::Smooth,
@@ -499,23 +520,94 @@ impl RemoteDesktopNode {
             _ => QualityPresetId::Hd60,
         };
         let (w, h, fps, _, max_br) = preset.target_spec();
+        let res_mode = match h {
+            2160 => "2160p",
+            1440 => "1440p",
+            1080 => "1080p",
+            720 => "720p",
+            540 => "540p",
+            _ => "native",
+        };
+        let qual_lvl = if max_br <= 3000 {
+            "low"
+        } else if max_br <= 7000 {
+            "standard"
+        } else if max_br <= 18000 {
+            "high"
+        } else {
+            "ultra"
+        };
+        self.set_video_params(
+            w,
+            h,
+            fps,
+            max_br,
+            adaptive,
+            Some(res_mode),
+            Some(qual_lvl),
+            Some(preset_id),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_video_params(
+        &self,
+        max_width: u32,
+        max_height: u32,
+        target_fps: u32,
+        max_bitrate_kbps: u32,
+        adaptive: bool,
+        resolution_mode: Option<&str>,
+        quality_level: Option<&str>,
+        preset_id: Option<&str>,
+    ) -> Result<()> {
+        let ctrl = self
+            .core
+            .controller_handle
+            .lock()
+            .clone()
+            .ok_or_else(|| RdError::Protocol("当前没有活跃的控制端会话".into()))?;
+        let fps = target_fps.clamp(15, 240);
+        let br = max_bitrate_kbps.clamp(400, 100_000);
+        let res_mode = resolution_mode
+            .map(|s| rd_core::ResolutionPreset::from_str_opt(s).as_str().to_string())
+            .unwrap_or_else(|| {
+                if max_width == 0 || max_height == 0 {
+                    "native".to_string()
+                } else {
+                    format!("{max_height}p")
+                }
+            });
+        let qual_lvl = quality_level
+            .map(|s| rd_core::VideoQualityLevel::from_str_opt(s).as_str().to_string())
+            .unwrap_or_else(|| "high".to_string());
+        let wire_preset = preset_id
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| format!("{res_mode}:{qual_lvl}:{fps}fps"));
+
         let ep = ctrl.session_epoch.load(Ordering::Relaxed);
         let cf = ControlFrame::from_proto(
             MessageType::SetQuality,
             0,
             ep,
             &pb::SetQuality {
-                preset_id: preset_id.to_string(),
-                max_width: w,
-                max_height: h,
+                preset_id: wire_preset.clone(),
+                max_width,
+                max_height,
                 target_fps: fps,
-                max_bitrate_kbps: max_br,
+                max_bitrate_kbps: br,
                 adaptive,
             },
         )?;
         ctrl.send_control(cf);
         let mut snap = self.core.snapshot.write();
-        snap.quality_preset = preset_id.to_string();
+        snap.quality_preset = wire_preset;
+        snap.resolution_mode = res_mode;
+        snap.quality_level = qual_lvl;
+        snap.target_width = max_width;
+        snap.target_height = max_height;
+        snap.target_fps = fps;
+        snap.target_bitrate_kbps = br;
         snap.adaptive_bitrate = adaptive;
         Ok(())
     }
@@ -795,8 +887,12 @@ impl RemoteDesktopNode {
         permissions: SessionPermissions,
     ) -> Result<()> {
         let mut clamped = permissions;
-        clamped.unattended = false;
-        self.core.storage.upsert_trusted_device(&TrustedDeviceRow {
+        // Only explicitly Trusted devices may store the unattended exemption flag;
+        // runtime authorization still requires host `unattended_access == true` + host password.
+        if trust_level != TrustStatus::Trusted {
+            clamped.unattended = false;
+        }
+        let res = self.core.storage.upsert_trusted_device(&TrustedDeviceRow {
             endpoint_id: endpoint_id.to_string(),
             alias: alias.to_string(),
             trust_level,
@@ -804,7 +900,12 @@ impl RemoteDesktopNode {
             platform: platform.to_string(),
             last_seen: unix_ms() as i64,
             permissions: clamped,
-        })
+        });
+        if res.is_ok() && trust_level == TrustStatus::Trusted {
+            // Host explicitly trusted this peer: clear any prior auth rate-limit cooldown so it can connect immediately.
+            self.core.rate_limiter.record_success(endpoint_id);
+        }
+        res
     }
 
     pub fn remove_trusted_device(&self, endpoint_id: &str) -> Result<()> {
@@ -868,9 +969,16 @@ impl RemoteDesktopNode {
             .lock()
             .as_ref()
             .and_then(|c| c.viewport.lock().as_ref().map(|v| v.stats()));
+        let mut effective_policy = self.core.config.read().effective_policy();
+        if effective_policy.unattended_allowed && !self.has_host_password() {
+            effective_policy.unattended_allowed = false;
+            effective_policy
+                .notices
+                .push("未配置本机连接密码，无人值守访问已自动禁用".into());
+        }
         DiagnosticsSummary {
             identity: self.identity(),
-            effective_policy: self.core.config.read().effective_policy(),
+            effective_policy,
             network: net,
             telemetry: self.telemetry_snapshot(),
             host_stats,
@@ -898,14 +1006,38 @@ impl RemoteDesktopNode {
         self.core.config.read().clone()
     }
 
-    pub async fn update_config(&self, mut cfg: AppConfig) -> Result<AppConfig> {
-        cfg.security.unattended_access = false;
+    pub async fn update_config(&self, cfg: AppConfig) -> Result<AppConfig> {
+        if cfg.security.unattended_access && !self.has_host_password() {
+            return Err(RdError::Auth(
+                "开启无人值守访问前，必须先设置本机 Argon2id 连接密码".into(),
+            ));
+        }
         cfg.validate()?;
+        let prev_sec = self.core.config.read().security.clone();
         let toml_str = cfg.to_toml_string()?;
         std::fs::write(&self.core.config_path, toml_str)
             .map_err(|e| RdError::Config(format!("保存配置失败: {e}")))?;
         let net_changed = cfg.network != self.core.config.read().network;
         *self.core.config.write() = cfg.clone();
+        if prev_sec.unattended_access != cfg.security.unattended_access
+            || prev_sec.unattended_require_trusted_device
+                != cfg.security.unattended_require_trusted_device
+        {
+            let ev_type = if cfg.security.unattended_access {
+                "unattended_access_enabled"
+            } else {
+                "unattended_access_disabled"
+            };
+            let _ = self.core.storage.append_security_audit(
+                ev_type,
+                "local",
+                &format!(
+                    "unattended_access={}, require_trusted_device={}",
+                    cfg.security.unattended_access,
+                    cfg.security.unattended_require_trusted_device
+                ),
+            );
+        }
         info!("updated app config on disk");
         if net_changed && self.core.node_started.load(Ordering::Relaxed) {
             self.start().await?;

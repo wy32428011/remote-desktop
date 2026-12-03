@@ -607,6 +607,21 @@ fn read_friendly_name(activate: &IMFActivate) -> String {
     "MediaFoundation Video MFT".to_string()
 }
 
+fn compute_encoder_quality(bitrate_bps: u32) -> u32 {
+    let kbps = bitrate_bps / 1000;
+    if kbps >= 22_000 {
+        96
+    } else if kbps >= 12_000 {
+        93
+    } else if kbps >= 6_000 {
+        90
+    } else if kbps >= 3_000 {
+        86
+    } else {
+        82
+    }
+}
+
 fn apply_codec_api_settings(
     api: &ICodecAPI,
     fps: u32,
@@ -616,12 +631,16 @@ fn apply_codec_api_settings(
     is_hw: bool,
 ) {
     let max_bps = if is_hw {
-        (bitrate_bps.saturating_mul(3) / 2).max(bitrate_bps.saturating_add(1_500_000))
+        bitrate_bps
+            .saturating_mul(2)
+            .max(bitrate_bps.saturating_add(3_000_000))
+            .min(120_000_000)
     } else {
         bitrate_bps
     };
-    let vbv_buf_bytes = (bitrate_bps / 3).max(192_000);
-    let quality_vs_speed = if is_hw { 70 } else { 30 };
+    let vbv_buf_bytes = (bitrate_bps / 3).max(256_000);
+    let quality_vs_speed = if is_hw { 78 } else { 35 };
+    let quality_val = compute_encoder_quality(bitrate_bps);
     let gop_frames = (fps * gop_seconds.clamp(1, 10)).max(30);
     unsafe {
         let _ = api.SetValue(&CODECAPI_AVLowLatencyMode, &variant_bool(low_latency));
@@ -644,7 +663,7 @@ fn apply_codec_api_settings(
         let _ = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &variant_u32(bitrate_bps));
         let _ = api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &variant_u32(max_bps));
         let _ = api.SetValue(&CODECAPI_AVEncCommonBufferSize, &variant_u32(vbv_buf_bytes));
-        let _ = api.SetValue(&CODECAPI_AVEncCommonQuality, &variant_u32(85));
+        let _ = api.SetValue(&CODECAPI_AVEncCommonQuality, &variant_u32(quality_val));
         // B frames = 0 per spec section 6.5
         let _ = api.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &variant_u32(0));
         let _ = api.SetValue(&CODECAPI_AVEncMPVGOPSize, &variant_u32(gop_frames));
@@ -1380,23 +1399,32 @@ impl MfVideoEncoder {
         if let Some(api) = self.backend().codec_api.clone() {
             let bitrate_bps = self.config.bitrate_kbps.max(200) * 1000;
             if req.still_refine {
-                let refine_max =
-                    (bitrate_bps.saturating_mul(3) / 2).max(bitrate_bps.saturating_add(1_500_000));
+                // Temporarily boost BOTH MeanBitRate + MaxBitRate + Quality on the single static-screen
+                // refinement frame so NVENC/QSV drops QP and renders 1px text razor-sharp.
+                let refine_mean = ((bitrate_bps as u64 * 7) / 4)
+                    .max(bitrate_bps as u64 + 4_000_000)
+                    .min(80_000_000) as u32;
+                let refine_max = ((bitrate_bps as u64 * 5) / 2)
+                    .max(refine_mean as u64 + 4_000_000)
+                    .min(120_000_000) as u32;
                 unsafe {
-                    let _ = api.SetValue(&CODECAPI_AVEncCommonQuality, &variant_u32(94));
+                    let _ = api.SetValue(&CODECAPI_AVEncCommonQuality, &variant_u32(98));
+                    let _ = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &variant_u32(refine_mean));
                     let _ = api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &variant_u32(refine_max));
                 }
                 self.last_was_still_refine = true;
-            } else {
-                if self.last_was_still_refine {
-                    let normal_max =
-                        (bitrate_bps.saturating_mul(3) / 2).max(bitrate_bps.saturating_add(1_500_000));
-                    unsafe {
-                        let _ = api.SetValue(&CODECAPI_AVEncCommonQuality, &variant_u32(85));
-                        let _ = api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &variant_u32(normal_max));
-                    }
-                    self.last_was_still_refine = false;
+            } else if self.last_was_still_refine {
+                let normal_max = bitrate_bps
+                    .saturating_mul(2)
+                    .max(bitrate_bps.saturating_add(3_000_000))
+                    .min(120_000_000);
+                let normal_q = compute_encoder_quality(bitrate_bps);
+                unsafe {
+                    let _ = api.SetValue(&CODECAPI_AVEncCommonQuality, &variant_u32(normal_q));
+                    let _ = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &variant_u32(bitrate_bps));
+                    let _ = api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &variant_u32(normal_max));
                 }
+                self.last_was_still_refine = false;
             }
             // Always honor force_keyframe even when still_refine is set, so static-screen IDR requests never get dropped.
             if req.force_keyframe {
@@ -1519,16 +1547,21 @@ impl VideoEncoder for MfVideoEncoder {
     fn set_bitrate(&mut self, bitrate_kbps: u32) -> Result<()> {
         self.config.bitrate_kbps = bitrate_kbps;
         let bitrate_bps = bitrate_kbps.max(200) * 1000;
-        let max_bps =
-            (bitrate_bps.saturating_mul(3) / 2).max(bitrate_bps.saturating_add(1_500_000));
-        let vbv = (bitrate_bps / 3).max(192_000);
+        let max_bps = bitrate_bps
+            .saturating_mul(2)
+            .max(bitrate_bps.saturating_add(3_000_000))
+            .min(120_000_000);
+        let vbv = (bitrate_bps / 3).max(256_000);
+        let quality = compute_encoder_quality(bitrate_bps);
         if let Some(api) = self.backend().codec_api.clone() {
             unsafe {
                 let _ = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &variant_u32(bitrate_bps));
                 let _ = api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &variant_u32(max_bps));
                 let _ = api.SetValue(&CODECAPI_AVEncCommonBufferSize, &variant_u32(vbv));
+                let _ = api.SetValue(&CODECAPI_AVEncCommonQuality, &variant_u32(quality));
             }
         }
+        self.last_was_still_refine = false;
         Ok(())
     }
 
@@ -1637,5 +1670,36 @@ mod tests {
         assert!(nals.iter().any(|n| n.nal_type == NAL_SPS));
         assert!(nals.iter().any(|n| n.nal_type == NAL_PPS));
         assert!(nals.iter().any(|n| n.nal_type == NAL_SLICE_IDR));
+    }
+
+    #[test]
+    fn hlsl_bicubic_downscale_and_still_refine_encode_succeeds() {
+        let mut cap = create_capture_backend("synthetic", None).unwrap();
+        cap.initialize().unwrap();
+        // Capture is 1920x1080 synthetic, encode at 1280x720 to exercise Catmull-Rom 5-tap GPU downscale
+        let cfg = EncoderConfig::new(VideoCodec::H264, 1280, 720, 30, 6_000);
+        let mut enc = MfVideoEncoder::new(cfg).expect("H264 downscale encoder init");
+
+        let mut got_refine = false;
+        let mut got_post_refine = false;
+        for i in 0..16 {
+            let f = cap.capture_frame().unwrap().unwrap();
+            let req = EncodeRequest {
+                force_keyframe: i == 0,
+                still_refine: i == 5,
+            };
+            if let Some(pkt) = enc.encode_ex(&f, req).unwrap() {
+                assert_eq!(pkt.width, 1280);
+                assert_eq!(pkt.height, 720);
+                if (pkt.flags & VIDEO_FLAG_STILL_REFINE) != 0 {
+                    got_refine = true;
+                } else if got_refine {
+                    got_post_refine = true;
+                    break;
+                }
+            }
+        }
+        assert!(got_refine, "still_refine frame should encode cleanly");
+        assert!(got_post_refine, "normal frame after still_refine should restore rate control cleanly");
     }
 }

@@ -81,6 +81,120 @@ pub struct CapabilityManifest {
     pub hdr: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ResolutionPreset {
+    /// Use host active display native resolution (0x0 sentinel, capped at 3840x2160).
+    #[default]
+    Native,
+    Uhd4k,
+    Qhd2k,
+    Fhd1080,
+    Hd900,
+    Hd720,
+    Sd540,
+}
+
+impl ResolutionPreset {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::Uhd4k => "2160p",
+            Self::Qhd2k => "1440p",
+            Self::Fhd1080 => "1080p",
+            Self::Hd900 => "900p",
+            Self::Hd720 => "720p",
+            Self::Sd540 => "540p",
+        }
+    }
+
+    pub fn from_str_opt(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "2160p" | "4k" | "3840x2160" => Self::Uhd4k,
+            "1440p" | "2k" | "2560x1440" => Self::Qhd2k,
+            "1080p" | "fhd" | "1920x1080" => Self::Fhd1080,
+            "900p" | "1600x900" => Self::Hd900,
+            "720p" | "hd" | "1280x720" => Self::Hd720,
+            "540p" | "960x540" => Self::Sd540,
+            _ => Self::Native,
+        }
+    }
+
+    /// Returns `(max_width, max_height)` where `(0, 0)` means "fit host native resolution".
+    pub fn dimensions(self) -> (u32, u32) {
+        match self {
+            Self::Native => (0, 0),
+            Self::Uhd4k => (3840, 2160),
+            Self::Qhd2k => (2560, 1440),
+            Self::Fhd1080 => (1920, 1080),
+            Self::Hd900 => (1600, 900),
+            Self::Hd720 => (1280, 720),
+            Self::Sd540 => (960, 540),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoQualityLevel {
+    Low,
+    Standard,
+    #[default]
+    High,
+    Ultra,
+    CrispText,
+}
+
+impl VideoQualityLevel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Standard => "standard",
+            Self::High => "high",
+            Self::Ultra => "ultra",
+            Self::CrispText => "crisp",
+        }
+    }
+
+    pub fn from_str_opt(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "low" | "saving" | "ultra_low" => Self::Low,
+            "standard" | "balanced" | "smooth" => Self::Standard,
+            "ultra" | "super" => Self::Ultra,
+            "crisp" | "crisp_text" | "lossless" | "lossless_text" => Self::CrispText,
+            _ => Self::High,
+        }
+    }
+
+    /// Baseline `(initial_kbps, target_max_kbps)` for 1920x1080 @ 60fps.
+    pub fn base_1080p60_kbps(self) -> (u32, u32) {
+        match self {
+            Self::Low => (1_500, 2_500),
+            Self::Standard => (4_500, 6_000),
+            Self::High => (8_000, 12_000),
+            Self::Ultra => (14_000, 22_000),
+            Self::CrispText => (20_000, 35_000),
+        }
+    }
+
+    /// Computes resolution- and frame-rate-scaled `(initial_kbps, target_max_kbps)` so
+    /// independent Resolution / Quality / FPS choices yield crisp text without wasting bandwidth.
+    pub fn bitrate_for(self, width: u32, height: u32, fps: u32) -> (u32, u32) {
+        let w = if width == 0 { 1920 } else { width.clamp(320, 3840) };
+        let h = if height == 0 { 1080 } else { height.clamp(240, 2160) };
+        let f = fps.clamp(15, 240);
+        let (base_init, base_max) = self.base_1080p60_kbps();
+
+        let area_ratio = ((w as f64 * h as f64) / (1920.0 * 1080.0)).clamp(0.18, 4.5);
+        let fps_ratio = (f as f64 / 60.0).clamp(0.25, 2.5);
+        let scale = area_ratio.powf(0.75) * fps_ratio.powf(0.55);
+
+        let init = ((base_init as f64 * scale).round() as u32).clamp(400, 80_000);
+        let max = ((base_max as f64 * scale).round() as u32).clamp(init.max(600), 100_000);
+        (init, max)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum QualityPresetId {
@@ -233,6 +347,22 @@ mod tests {
         assert_eq!(chosen.codec, VideoCodec::H264);
         assert_eq!(chosen.width, 1920);
         assert_eq!(chosen.height, 1080);
+    }
+
+    #[test]
+    fn independent_resolution_quality_fps_bitrate_scaling() {
+        assert_eq!(ResolutionPreset::from_str_opt("native").dimensions(), (0, 0));
+        assert_eq!(ResolutionPreset::from_str_opt("1440p").dimensions(), (2560, 1440));
+        assert_eq!(ResolutionPreset::from_str_opt("900p").dimensions(), (1600, 900));
+
+        let (_, br_720_30_std) = VideoQualityLevel::Standard.bitrate_for(1280, 720, 30);
+        let (_, br_1080_60_high) = VideoQualityLevel::High.bitrate_for(1920, 1080, 60);
+        let (_, br_1440_60_high) = VideoQualityLevel::High.bitrate_for(2560, 1440, 60);
+        let (_, br_1440_60_crisp) = VideoQualityLevel::CrispText.bitrate_for(2560, 1440, 60);
+
+        assert!(br_720_30_std < br_1080_60_high);
+        assert!(br_1080_60_high < br_1440_60_high);
+        assert!(br_1440_60_high < br_1440_60_crisp);
     }
 }
 

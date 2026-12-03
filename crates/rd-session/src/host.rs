@@ -61,11 +61,12 @@ pub struct ActiveHostHandle {
 
 impl ActiveHostHandle {
     pub fn update_permissions(&self, core: &SharedNodeCore, mut new_perms: SessionPermissions) {
-        new_perms.unattended = false;
-        let was_input_allowed = {
+        let (was_input_allowed, prev_unattended) = {
             let cur = self.permissions.read();
-            cur.control_mouse || cur.control_keyboard
+            (cur.control_mouse || cur.control_keyboard, cur.unattended)
         };
+        // Never escalate an interactive session to unattended mid-session.
+        new_perms.unattended = new_perms.unattended && prev_unattended;
         *self.permissions.write() = new_perms;
 
         // Always release all held inputs immediately when permissions change or revoke
@@ -309,6 +310,13 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
         .unwrap_or_default();
     let client_caps = caps_from_proto(client_hello.capabilities.as_ref());
 
+    let has_host_pwd = core
+        .local_password_hash
+        .read()
+        .as_deref()
+        .is_some_and(|s| !s.is_empty());
+    let unattended_active = cfg_snap.security.unattended_access && has_host_pwd;
+
     let host_hello = pb::HostHello {
         protocol_version: PROTOCOL_VERSION as u32,
         host_endpoint_id: host_ep_id.clone(),
@@ -317,7 +325,7 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
         capabilities: Some(caps_to_proto(&host_caps)),
         displays: displays.iter().map(display_to_proto).collect(),
         active_display_numeric_id: active_display_num,
-        unattended_allowed: false,
+        unattended_allowed: unattended_active,
         audio_supported: cfg_snap.audio.enabled && !core.headless_audio.load(Ordering::Relaxed),
     };
     if let Ok(cf) = ControlFrame::from_proto(
@@ -331,17 +339,19 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
         }
     }
 
-    // Check blocked status before accepting AuthRequest
-    if let Ok(Some(dev)) = core.storage.get_trusted_device(&remote_id) {
-        if dev.trust_level == TrustStatus::Blocked {
-            let _ = core.storage.append_security_audit(
-                "blocked_peer_rejected",
-                &remote_id,
-                "blocked device attempted connection",
-            );
-            conn.close(7, b"blocked");
-            return;
-        }
+    // Load trusted device row & check blocked status before accepting AuthRequest
+    let existing_dev = core.storage.get_trusted_device(&remote_id).ok().flatten();
+    if existing_dev
+        .as_ref()
+        .is_some_and(|dev| dev.trust_level == TrustStatus::Blocked)
+    {
+        let _ = core.storage.append_security_audit(
+            "blocked_peer_rejected",
+            &remote_id,
+            "blocked device attempted connection",
+        );
+        conn.close(7, b"blocked");
+        return;
     }
 
     // 2. Read AuthRequest (reject any non-AuthRequest pre-auth message!)
@@ -414,11 +424,12 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
         file_upload: cfg_snap.file_transfer.enabled,
         file_download: cfg_snap.file_transfer.enabled,
         switch_display: true,
-        unattended: false,
+        unattended: unattended_active,
     };
 
     let mut session_id = crate::wire::random_hex_id();
-    let granted_perms: SessionPermissions;
+    let mut granted_perms: SessionPermissions;
+    let mut granted_via_unattended = false;
 
     match auth_req.auth_method.trim().to_ascii_lowercase().as_str() {
         "invite" => {
@@ -440,6 +451,7 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
             }
             core.rate_limiter.record_success(&remote_id);
             granted_perms = requested_perms.clamp_to(&host_policy_max);
+            granted_perms.unattended = false;
         }
         "password" => {
             let stored_hash = core.local_password_hash.read().clone();
@@ -466,6 +478,100 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
             }
             core.rate_limiter.record_success(&remote_id);
             granted_perms = requested_perms.clamp_to(&host_policy_max);
+            granted_perms.unattended = false;
+        }
+        "unattended" => {
+            if !unattended_active {
+                let _ = core.storage.append_security_audit(
+                    "unattended_rejected",
+                    &remote_id,
+                    "unattended access disabled or host password missing",
+                );
+                send_auth_error(
+                    &mut ctrl_send,
+                    auth_frame.request_id,
+                    0,
+                    "被控端未开启无人值守访问",
+                    0,
+                )
+                .await;
+                conn.close(11, b"unattended disabled");
+                return;
+            }
+            if cfg_snap.security.unattended_require_trusted_device
+                && !existing_dev
+                    .as_ref()
+                    .is_some_and(|d| d.trust_level == TrustStatus::Trusted)
+            {
+                let retry_ms = core.rate_limiter.record_failure(&remote_id);
+                let _ = core.storage.append_security_audit(
+                    "unattended_untrusted_rejected",
+                    &remote_id,
+                    "host requires trusted device for unattended access",
+                );
+                send_auth_error(
+                    &mut ctrl_send,
+                    auth_frame.request_id,
+                    0,
+                    "被控端已限制仅受信任设备可进行无人值守连接，请先在被控端添加本设备为受信任设备",
+                    retry_ms,
+                )
+                .await;
+                conn.close(11, b"untrusted device");
+                return;
+            }
+            let stored_hash = core.local_password_hash.read().clone();
+            let valid = stored_hash
+                .as_deref()
+                .is_some_and(|h| rd_security::PasswordGuard::verify_password(&auth_req.password, h));
+            if !valid {
+                let retry_ms = core.rate_limiter.record_failure(&remote_id);
+                let _ = core.storage.append_security_audit(
+                    "unattended_password_rejected",
+                    &remote_id,
+                    "invalid host password for unattended access",
+                );
+                send_auth_error(
+                    &mut ctrl_send,
+                    auth_frame.request_id,
+                    0,
+                    "无人值守访问密码错误",
+                    retry_ms,
+                )
+                .await;
+                conn.close(11, b"bad unattended password");
+                return;
+            }
+            core.rate_limiter.record_success(&remote_id);
+            let clamped = if let Some(dev) = existing_dev
+                .as_ref()
+                .filter(|d| d.trust_level == TrustStatus::Trusted)
+            {
+                requested_perms
+                    .clamp_to(&dev.permissions)
+                    .clamp_to(&host_policy_max)
+            } else {
+                requested_perms.clamp_to(&host_policy_max)
+            };
+            granted_perms = clamped;
+            granted_perms.unattended = true;
+            granted_via_unattended = true;
+            let _ = core.storage.append_security_audit(
+                "unattended_session_granted",
+                &remote_id,
+                &format!("device={}, method=unattended_password", client_hello.device_name),
+            );
+            core.emit(SessionEvent::Notice {
+                level: "warn".into(),
+                message: format!(
+                    "无人值守会话已接入：{}（可随时点击「紧急停止」中断控制）",
+                    if client_hello.device_name.is_empty() {
+                        &remote_id
+                    } else {
+                        &client_hello.device_name
+                    }
+                ),
+            });
         }
         "resume" => {
             match core.resume_mgr.consume_and_rotate(
@@ -495,51 +601,89 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
             }
         }
         "trusted" | "interactive" => {
-            // V1.0 policy enforces unattended_access = false: interactive/trusted requests MUST be approved
-            let auto_test = *core.auto_approve_for_test.read();
-            if let Some(test_perms) = auto_test {
-                granted_perms = requested_perms.clamp_to(&test_perms).clamp_to(&host_policy_max);
+            let is_trusted_method = auth_req.auth_method.trim().eq_ignore_ascii_case("trusted");
+            let trusted_unattended_dev = if is_trusted_method && unattended_active {
+                existing_dev
+                    .as_ref()
+                    .filter(|d| d.trust_level == TrustStatus::Trusted && d.permissions.unattended)
             } else {
-                let req_id = crate::wire::random_hex_id();
-                let (tx, rx) = tokio::sync::oneshot::channel();
-                core.pending_auth.lock().insert(req_id.clone(), tx);
-                core.emit(SessionEvent::AuthPromptRequested(PendingAuthPrompt {
-                    request_id: req_id.clone(),
-                    peer_endpoint_id: remote_id.clone(),
-                    peer_device_name: client_hello.device_name.clone(),
-                    peer_platform: client_hello.platform.clone(),
-                    auth_method: auth_req.auth_method.clone(),
-                    requested_preset: auth_req.requested_preset.clone(),
-                    requested_permissions: requested_perms.clamp_to(&host_policy_max),
-                    created_at_unix_ms: unix_ms(),
-                }));
-                let decision = tokio::time::timeout(Duration::from_secs(45), rx).await;
-                core.pending_auth.lock().remove(&req_id);
-                match decision {
-                    Ok(Ok(AuthDecision::Approve(approved))) => {
-                        granted_perms = approved.clamp_to(&host_policy_max);
-                    }
-                    Ok(Ok(AuthDecision::Reject(reason))) => {
-                        let _ = core.storage.append_security_audit(
-                            "interactive_rejected",
-                            &remote_id,
-                            &reason,
-                        );
-                        send_auth_error(&mut ctrl_send, auth_frame.request_id, 0, reason, 0).await;
-                        conn.close(13, b"rejected by host");
-                        return;
-                    }
-                    _ => {
-                        send_auth_error(
-                            &mut ctrl_send,
-                            auth_frame.request_id,
-                            0,
-                            "等待被控端确认超时",
-                            0,
-                        )
-                        .await;
-                        conn.close(13, b"approval timeout");
-                        return;
+                None
+            };
+
+            if let Some(dev) = trusted_unattended_dev {
+                // Explicitly trusted device with unattended permission on a host that enabled unattended access
+                core.rate_limiter.record_success(&remote_id);
+                granted_perms = requested_perms
+                    .clamp_to(&dev.permissions)
+                    .clamp_to(&host_policy_max);
+                granted_perms.unattended = true;
+                granted_via_unattended = true;
+                let _ = core.storage.append_security_audit(
+                    "unattended_trusted_granted",
+                    &remote_id,
+                    &format!("device={}, method=trusted_unattended", client_hello.device_name),
+                );
+                core.emit(SessionEvent::Notice {
+                    level: "warn".into(),
+                    message: format!(
+                        "受信任设备已通过无人值守免确认接入：{}（可随时点击「紧急停止」断开）",
+                        if dev.alias.is_empty() {
+                            &client_hello.device_name
+                        } else {
+                            &dev.alias
+                        }
+                    ),
+                });
+            } else {
+                let auto_test = *core.auto_approve_for_test.read();
+                if let Some(test_perms) = auto_test {
+                    granted_perms = requested_perms.clamp_to(&test_perms).clamp_to(&host_policy_max);
+                    granted_perms.unattended = false;
+                } else {
+                    let req_id = crate::wire::random_hex_id();
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    core.pending_auth.lock().insert(req_id.clone(), tx);
+                    let mut prompt_perms = requested_perms.clamp_to(&host_policy_max);
+                    prompt_perms.unattended = false;
+                    core.emit(SessionEvent::AuthPromptRequested(PendingAuthPrompt {
+                        request_id: req_id.clone(),
+                        peer_endpoint_id: remote_id.clone(),
+                        peer_device_name: client_hello.device_name.clone(),
+                        peer_platform: client_hello.platform.clone(),
+                        auth_method: auth_req.auth_method.clone(),
+                        requested_preset: auth_req.requested_preset.clone(),
+                        requested_permissions: prompt_perms,
+                        created_at_unix_ms: unix_ms(),
+                    }));
+                    let decision = tokio::time::timeout(Duration::from_secs(45), rx).await;
+                    core.pending_auth.lock().remove(&req_id);
+                    match decision {
+                        Ok(Ok(AuthDecision::Approve(approved))) => {
+                            granted_perms = approved.clamp_to(&host_policy_max);
+                            granted_perms.unattended = false;
+                        }
+                        Ok(Ok(AuthDecision::Reject(reason))) => {
+                            let _ = core.storage.append_security_audit(
+                                "interactive_rejected",
+                                &remote_id,
+                                &reason,
+                            );
+                            send_auth_error(&mut ctrl_send, auth_frame.request_id, 0, reason, 0).await;
+                            conn.close(13, b"rejected by host");
+                            return;
+                        }
+                        _ => {
+                            send_auth_error(
+                                &mut ctrl_send,
+                                auth_frame.request_id,
+                                0,
+                                "等待被控端确认超时",
+                                0,
+                            )
+                            .await;
+                            conn.close(13, b"approval timeout");
+                            return;
+                        }
                     }
                 }
             }
@@ -571,25 +715,39 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
         (String::new(), 0)
     };
 
+    // Preserve user-configured alias, favorite flag, trust level, and saved Trusted permissions
+    // instead of overwriting them on subsequent sessions.
+    let preserved_alias = existing_dev
+        .as_ref()
+        .filter(|r| !r.alias.trim().is_empty())
+        .map(|r| r.alias.clone())
+        .unwrap_or_else(|| client_hello.device_name.clone());
+    let preserved_trust = existing_dev
+        .as_ref()
+        .map(|r| r.trust_level)
+        .unwrap_or(TrustStatus::AskEachTime);
+    let preserved_fav = existing_dev.as_ref().is_some_and(|r| r.favorite);
+    let preserved_perms = existing_dev
+        .as_ref()
+        .filter(|r| r.trust_level == TrustStatus::Trusted)
+        .map(|r| r.permissions)
+        .unwrap_or(granted_perms);
+
     let _ = core.storage.upsert_trusted_device(&TrustedDeviceRow {
         endpoint_id: remote_id.clone(),
-        alias: client_hello.device_name.clone(),
-        trust_level: core
-            .storage
-            .get_trusted_device(&remote_id)
-            .ok()
-            .flatten()
-            .map(|r| r.trust_level)
-            .unwrap_or(TrustStatus::AskEachTime),
-        favorite: false,
+        alias: preserved_alias,
+        trust_level: preserved_trust,
+        favorite: preserved_fav,
         platform: client_hello.platform.clone(),
         last_seen: unix_ms() as i64,
-        permissions: granted_perms,
+        permissions: preserved_perms,
     });
     let _ = core.storage.append_security_audit(
         "auth_granted",
         &remote_id,
-        &format!("session={session_id},epoch={session_epoch}"),
+        &format!(
+            "session={session_id},epoch={session_epoch},unattended={granted_via_unattended}"
+        ),
     );
 
     let auth_ok = pb::AuthResult {
@@ -635,36 +793,39 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
         }
     };
 
-    let (pref_disp_num, req_w, req_h, req_fps, req_bitrate_kbps) =
+    let (pref_disp_num, req_w_raw, req_h_raw, req_fps_raw, req_bitrate_kbps, has_explicit_req) =
         if start_frame.message_type == MessageType::SessionStart {
             if let Ok(s) = start_frame.decode_proto::<pb::SessionStart>() {
                 (
                     s.preferred_display_numeric_id,
-                    if s.requested_width > 0 { s.requested_width } else { cfg_snap.video.width },
-                    if s.requested_height > 0 { s.requested_height } else { cfg_snap.video.height },
+                    s.requested_width,
+                    s.requested_height,
                     if s.requested_fps > 0 { s.requested_fps } else { cfg_snap.video.fps },
                     if s.requested_bitrate_kbps > 0 {
                         s.requested_bitrate_kbps
                     } else {
                         cfg_snap.video.initial_bitrate_kbps
                     },
+                    s.requested_fps > 0 || s.requested_bitrate_kbps > 0,
                 )
             } else {
                 (
                     active_display_num,
-                    cfg_snap.video.width,
-                    cfg_snap.video.height,
+                    0,
+                    0,
                     cfg_snap.video.fps,
                     cfg_snap.video.initial_bitrate_kbps,
+                    false,
                 )
             }
         } else {
             (
                 active_display_num,
-                cfg_snap.video.width,
-                cfg_snap.video.height,
+                0,
+                0,
                 cfg_snap.video.fps,
                 cfg_snap.video.initial_bitrate_kbps,
+                false,
             )
         };
 
@@ -675,30 +836,51 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
         .cloned()
         .unwrap_or_else(synthetic_display);
 
+    // `0x0` means "Native" (use selected host display's native resolution capped at 4K).
+    let req_w = if req_w_raw > 0 {
+        req_w_raw.min(3840)
+    } else {
+        selected_disp.width.clamp(640, 3840)
+    };
+    let req_h = if req_h_raw > 0 {
+        req_h_raw.min(2160)
+    } else {
+        selected_disp.height.clamp(360, 2160)
+    };
+    let req_fps = req_fps_raw.clamp(15, 240);
+
+    // Negotiate mutually supported codec & hardware capability ceiling (up to 4K / requested FPS)
+    // without quantizing custom/intermediate targets like 1600x900 or 2560x1600 down to a lower tier.
+    let cap_probe_w = req_w.max(selected_disp.width).clamp(640, 3840);
+    let cap_probe_h = req_h.max(selected_disp.height).clamp(360, 2160);
     let negotiated_profile: Option<CodecProfile> = negotiate_video_profile(
         &host_caps.video_encode,
         &client_caps.video_decode,
         None,
-        req_w.max(640),
-        req_h.max(360),
-        req_fps.max(15),
+        cap_probe_w,
+        cap_probe_h,
+        req_fps.max(60),
     );
     let initial_codec = negotiated_profile
         .as_ref()
         .map(|p| p.codec)
         .unwrap_or(VideoCodec::H264);
-    let init_w = negotiated_profile
+    let codec_cap_w = negotiated_profile
         .as_ref()
         .map(|p| p.width)
-        .unwrap_or_else(|| req_w.min(selected_disp.width).max(320));
-    let init_h = negotiated_profile
+        .unwrap_or(3840);
+    let codec_cap_h = negotiated_profile
         .as_ref()
         .map(|p| p.height)
-        .unwrap_or_else(|| req_h.min(selected_disp.height).max(240));
-    let init_fps = negotiated_profile
+        .unwrap_or(2160);
+    let codec_cap_fps = negotiated_profile
         .as_ref()
-        .map(|p| p.fps.min(req_fps))
-        .unwrap_or_else(|| req_fps.clamp(15, 240));
+        .map(|p| p.fps)
+        .unwrap_or(240);
+
+    let init_w = req_w.min(selected_disp.width).min(codec_cap_w).max(320) & !1;
+    let init_h = req_h.min(selected_disp.height).min(codec_cap_h).max(240) & !1;
+    let init_fps = req_fps.min(codec_cap_fps.max(15)).clamp(15, 240);
 
     // Close any superseded host session first so input/capture cleanly resets
     if let Some(prev) = core.host_handle.lock().take() {
@@ -730,7 +912,21 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
         init_fps,
         initial_path,
     )));
-    let abr_init = abr.lock().current_decision("initial");
+    let abr_init = if has_explicit_req && initial_path.is_direct() {
+        // On direct links, start directly at the user's chosen resolution/FPS with crisp initial bitrate
+        // (capped safely on frame 1 at 16 Mbps while ABR/user override ramps or maintains clarity;
+        // `on_idr_send_failure` still fast-downshifts if an unexpectedly constrained link drops IDR).
+        let direct_start_kbps = req_bitrate_kbps.clamp(2_000, 35_000);
+        abr.lock().apply_user_override(
+            init_w,
+            init_h,
+            init_fps,
+            direct_start_kbps,
+            cfg_snap.video.adaptive_bitrate,
+        )
+    } else {
+        abr.lock().current_decision("initial")
+    };
 
     // Start Capture+Encode pipeline
     let cap_handle_box = match HostCaptureEncodeHandle::start(HostVideoPipelineConfig {
@@ -744,9 +940,7 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
         width: abr_init.target_width,
         height: abr_init.target_height,
         fps: abr_init.target_fps,
-        // Respect ABR conservative initial bitrate (e.g. 4 Mbps direct / 1.5 Mbps relay)
-        // instead of bursting at full 15+ Mbps on frame 1.
-        bitrate_kbps: req_bitrate_kbps.min(abr_init.target_bitrate_kbps).max(400),
+        bitrate_kbps: abr_init.target_bitrate_kbps.max(400),
         full_range: false,
         allow_hardware: true,
         topology_epoch: topology_epoch.load(Ordering::Relaxed),
@@ -1063,12 +1257,48 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
                 }
                 MessageType::SetQuality => {
                     if let Ok(q) = cf.decode_proto::<pb::SetQuality>() {
+                        let (disp_w, disp_h) = {
+                            let active_num = ctrl_read_act_disp.load(Ordering::Relaxed);
+                            let dlist = ctrl_read_disps.read();
+                            dlist
+                                .iter()
+                                .find(|d| d.numeric_id == active_num)
+                                .or_else(|| dlist.first())
+                                .map(|d| (d.width.clamp(640, 3840), d.height.clamp(360, 2160)))
+                                .unwrap_or((1920, 1080))
+                        };
+                        // `0` width/height means "Native" (host active display resolution, capped at 4K)
+                        let w = if q.max_width > 0 {
+                            q.max_width.min(disp_w).clamp(320, 3840)
+                        } else {
+                            disp_w
+                        };
+                        let h = if q.max_height > 0 {
+                            q.max_height.min(disp_h).clamp(240, 2160)
+                        } else {
+                            disp_h
+                        };
+                        let fps = if q.target_fps > 0 {
+                            q.target_fps.clamp(15, 240)
+                        } else {
+                            60
+                        };
+                        let br = if q.max_bitrate_kbps > 0 {
+                            q.max_bitrate_kbps.clamp(400, 100_000)
+                        } else {
+                            12_000
+                        };
+                        // Update ABR controller FIRST so subsequent ReceiverReport ticks never revert user settings!
+                        let dec = ctrl_read_abr
+                            .lock()
+                            .apply_user_override(w, h, fps, br, q.adaptive);
                         if let Some(cap) = ctrl_read_cap.lock().as_ref() {
-                            let w = if q.max_width > 0 { q.max_width } else { 1920 };
-                            let h = if q.max_height > 0 { q.max_height } else { 1080 };
-                            let fps = if q.target_fps > 0 { q.target_fps } else { 60 };
-                            let br = if q.max_bitrate_kbps > 0 { q.max_bitrate_kbps } else { 8000 };
-                            cap.set_quality(w, h, fps, br);
+                            cap.set_quality(
+                                dec.target_width,
+                                dec.target_height,
+                                dec.target_fps,
+                                dec.target_bitrate_kbps,
+                            );
                         }
                     }
                 }

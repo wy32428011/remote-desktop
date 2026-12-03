@@ -1,7 +1,10 @@
 use parking_lot::Mutex;
 use rd_audio::{check_datagram_audio_support, ControllerAudioPlayer};
 use rd_clipboard::ClipboardSyncManager;
-use rd_core::{unix_ms, DisplayInfo, QualityPresetId, RdError, Result, SessionPermissions};
+use rd_core::{
+    unix_ms, DisplayInfo, QualityPresetId, RdError, ResolutionPreset, Result, SessionPermissions,
+    VideoQualityLevel,
+};
 use rd_file_transfer::{
     prepare_incoming_receive, recv_file_stream, send_file_stream, IncomingTransferPlan,
     TransferProgress,
@@ -93,6 +96,120 @@ fn quality_preset_from_str(s: &str) -> QualityPresetId {
         "4k60" => QualityPresetId::Uhd4k60,
         "4k120" => QualityPresetId::Uhd4k120,
         _ => QualityPresetId::Hd60,
+    }
+}
+
+struct ResolvedVideoTargets {
+    resolution_mode: String,
+    quality_level: String,
+    /// `0` means host native resolution.
+    wire_width: u32,
+    /// `0` means host native resolution.
+    wire_height: u32,
+    /// Effective concrete width used for bitrate sizing & initial window hint.
+    effective_width: u32,
+    effective_height: u32,
+    target_fps: u32,
+    target_bitrate_kbps: u32,
+    adaptive: bool,
+    has_explicit_override: bool,
+}
+
+fn resolve_connect_video_targets(
+    opts: &ConnectOptions,
+    host_w: u32,
+    host_h: u32,
+    cfg_snap: &rd_core::AppConfig,
+) -> ResolvedVideoTargets {
+    let has_independent = opts.resolution_mode.is_some()
+        || opts.quality_level.is_some()
+        || opts.target_width.is_some()
+        || opts.target_height.is_some()
+        || opts.target_fps.is_some()
+        || opts.target_bitrate_kbps.is_some()
+        || opts.adaptive_bitrate.is_some();
+
+    let adaptive = opts
+        .adaptive_bitrate
+        .unwrap_or(cfg_snap.video.adaptive_bitrate);
+
+    if has_independent {
+        let res_mode_str = opts
+            .resolution_mode
+            .as_deref()
+            .unwrap_or(&cfg_snap.video.resolution_mode);
+        let res_preset = ResolutionPreset::from_str_opt(res_mode_str);
+        let (preset_w, preset_h) = res_preset.dimensions();
+
+        let wire_w = opts.target_width.unwrap_or(preset_w);
+        let wire_h = opts.target_height.unwrap_or(preset_h);
+        let eff_w = if wire_w == 0 {
+            host_w.clamp(640, 3840)
+        } else {
+            wire_w.min(host_w.max(640)).clamp(320, 3840)
+        };
+        let eff_h = if wire_h == 0 {
+            host_h.clamp(360, 2160)
+        } else {
+            wire_h.min(host_h.max(360)).clamp(240, 2160)
+        };
+
+        let fps = opts.target_fps.unwrap_or(cfg_snap.video.fps).clamp(15, 240);
+        let qual_str = opts
+            .quality_level
+            .as_deref()
+            .unwrap_or(&cfg_snap.video.quality_level);
+        let qual_lvl = VideoQualityLevel::from_str_opt(qual_str);
+        let (_, rec_max_kbps) = qual_lvl.bitrate_for(eff_w, eff_h, fps);
+        let target_br = opts
+            .target_bitrate_kbps
+            .filter(|&v| v > 0)
+            .unwrap_or(rec_max_kbps)
+            .clamp(400, 100_000);
+
+        return ResolvedVideoTargets {
+            resolution_mode: res_preset.as_str().to_string(),
+            quality_level: qual_lvl.as_str().to_string(),
+            wire_width: wire_w,
+            wire_height: wire_h,
+            effective_width: eff_w,
+            effective_height: eff_h,
+            target_fps: fps,
+            target_bitrate_kbps: target_br,
+            adaptive,
+            has_explicit_override: true,
+        };
+    }
+
+    let (w, h, fps, _, max_kbps) = quality_preset_from_str(&opts.quality_preset).target_spec();
+    let res_mode = match h {
+        2160 => "2160p",
+        1440 => "1440p",
+        1080 => "1080p",
+        720 => "720p",
+        540 => "540p",
+        _ => "native",
+    };
+    let qual_lvl = if max_kbps <= 3000 {
+        "low"
+    } else if max_kbps <= 7000 {
+        "standard"
+    } else if max_kbps <= 18000 {
+        "high"
+    } else {
+        "ultra"
+    };
+    ResolvedVideoTargets {
+        resolution_mode: res_mode.to_string(),
+        quality_level: qual_lvl.to_string(),
+        wire_width: w,
+        wire_height: h,
+        effective_width: w.min(host_w.max(640)),
+        effective_height: h.min(host_h.max(360)),
+        target_fps: fps,
+        target_bitrate_kbps: max_kbps.min(cfg_snap.video.max_bitrate_kbps.max(max_kbps)),
+        adaptive,
+        has_explicit_override: false,
     }
 }
 
@@ -287,6 +404,8 @@ pub async fn run_controller_session(
         .map(|d| d.height)
         .unwrap_or(1080);
 
+    let resolved_video = resolve_connect_video_targets(&opts, init_w, init_h, &cfg_snap);
+
     let (input_tx, input_rx) = mpsc::channel::<ViewportInputEvent>(256);
     *active_handle.input_tx.lock() = input_tx.clone();
 
@@ -304,8 +423,8 @@ pub async fn run_controller_session(
         let vp = NativeViewportHandle::spawn(
             NativeViewportConfig {
                 title,
-                initial_width: init_w.clamp(960, 1920),
-                initial_height: init_h.clamp(540, 1080),
+                initial_width: resolved_video.effective_width.clamp(640, 3840),
+                initial_height: resolved_video.effective_height.clamp(360, 2160),
                 display_numeric_id: active_disp_num,
                 topology_epoch: 1,
                 view_only: granted.is_view_only(),
@@ -331,8 +450,8 @@ pub async fn run_controller_session(
         &mut ctrl_send,
         &auth_ok,
         &host_hello,
-        &opts,
         &cfg_snap,
+        &resolved_video,
         None,
     )
     .await
@@ -342,6 +461,18 @@ pub async fn run_controller_session(
         }
         first_conn.close(16, b"session start send failed");
         return Err(e);
+    }
+
+    {
+        let mut snap = core.snapshot.write();
+        snap.resolution_mode = resolved_video.resolution_mode.clone();
+        snap.quality_level = resolved_video.quality_level.clone();
+        snap.target_width = resolved_video.wire_width;
+        snap.target_height = resolved_video.wire_height;
+        snap.target_fps = resolved_video.target_fps;
+        snap.target_bitrate_kbps = resolved_video.target_bitrate_kbps;
+        snap.adaptive_bitrate = resolved_video.adaptive;
+        snap.cas_sharpening = opts.cas_sharpening.clamp(0.0, 1.0);
     }
 
     // Optional audio player (spawned asynchronously so WASAPI init never blocks VideoConfigAck / first frame!)
@@ -558,12 +689,14 @@ pub async fn run_controller_session(
                     .await
                     {
                         Ok((mut s, r, ar, hh, disps)) => {
+                            let resume_resolved =
+                                resolve_connect_video_targets(&sup_opts, init_w, init_h, &sup_cfg);
                             match send_controller_session_start(
                                 &mut s,
                                 &ar,
                                 &hh,
-                                &sup_opts,
                                 &sup_cfg,
+                                &resume_resolved,
                                 Some(resume_info),
                             )
                             .await
@@ -757,8 +890,8 @@ async fn send_controller_session_start(
     ctrl_send: &mut SendStream,
     auth_res: &pb::AuthResult,
     host_hello: &pb::HostHello,
-    opts: &ConnectOptions,
     cfg_snap: &rd_core::AppConfig,
+    resolved: &ResolvedVideoTargets,
     resume_info: Option<(&str, &str, u64)>,
 ) -> Result<()> {
     let epoch = auth_res.session_epoch;
@@ -774,14 +907,13 @@ async fn send_controller_session_start(
         )
         .await?;
     } else {
-        let (w, h, fps, _, max_kbps) = quality_preset_from_str(&opts.quality_preset).target_spec();
         let msg = pb::SessionStart {
             session_id: auth_res.session_id.clone(),
             preferred_display_numeric_id: host_hello.active_display_numeric_id,
-            requested_width: w.min(cfg_snap.video.width.max(w)),
-            requested_height: h.min(cfg_snap.video.height.max(h)),
-            requested_fps: fps,
-            requested_bitrate_kbps: max_kbps.min(cfg_snap.video.max_bitrate_kbps),
+            requested_width: resolved.wire_width,
+            requested_height: resolved.wire_height,
+            requested_fps: resolved.target_fps,
+            requested_bitrate_kbps: resolved.target_bitrate_kbps,
             prefer_view_only: auth_res
                 .granted_permissions
                 .as_ref()
@@ -802,6 +934,27 @@ async fn send_controller_session_start(
             &ControlFrame::from_proto(MessageType::SessionStart, 3, epoch, &msg)?,
         )
         .await?;
+
+        // Immediately propagate explicit independent video targets & ABR toggle so the host
+        // AbrController applies the exact user choice (especially `adaptive = false` or native 2K/4K).
+        if resolved.has_explicit_override || !resolved.adaptive {
+            let sq = pb::SetQuality {
+                preset_id: format!(
+                    "{}:{}:{}fps",
+                    resolved.resolution_mode, resolved.quality_level, resolved.target_fps
+                ),
+                max_width: resolved.wire_width,
+                max_height: resolved.wire_height,
+                target_fps: resolved.target_fps,
+                max_bitrate_kbps: resolved.target_bitrate_kbps,
+                adaptive: resolved.adaptive,
+            };
+            stream::send_control(
+                ctrl_send,
+                &ControlFrame::from_proto(MessageType::SetQuality, 4, epoch, &sq)?,
+            )
+            .await?;
+        }
     }
     Ok(())
 }

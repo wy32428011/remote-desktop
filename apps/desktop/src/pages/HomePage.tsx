@@ -18,10 +18,21 @@ import { QrCodeSvg } from "../components/QrCodeSvg";
 import { api } from "../services/tauri";
 import { useAppStore } from "../stores/appStore";
 import type { ConnectOptions } from "../types";
+import {
+  computeRecommendedBitrateKbps,
+  FPS_OPTIONS,
+  getResolutionDimensions,
+  QUALITY_OPTIONS,
+  RESOLUTION_OPTIONS,
+  type ResolutionMode,
+  type VideoQualityLevel,
+} from "../utils/videoOptions";
 
 export const HomePage: React.FC = () => {
   const identity = useAppStore((s) => s.identity);
   const capabilities = useAppStore((s) => s.capabilities);
+  const config = useAppStore((s) => s.config);
+  const hasHostPassword = useAppStore((s) => s.hasHostPassword);
   const session = useAppStore((s) => s.session);
   const isElevated = useAppStore((s) => s.isElevated);
   const bootstrapped = useAppStore((s) => s.bootstrapped);
@@ -31,14 +42,32 @@ export const HomePage: React.FC = () => {
   const setTab = useAppStore((s) => s.setTab);
 
   const [rawTarget, setRawTarget] = useState("");
-  const [authMethod, setAuthMethod] = useState<"invite" | "password" | "interactive">("invite");
+  const [authMethod, setAuthMethod] = useState<
+    "invite" | "password" | "unattended" | "trusted" | "interactive"
+  >("invite");
   const [password, setPassword] = useState("");
   const [preset, setPreset] = useState<"view_only" | "standard" | "full">("standard");
-  const [qualityPreset, setQualityPreset] = useState("hd60");
+  const [resolutionMode, setResolutionMode] = useState<ResolutionMode>(
+    ((config?.video.resolution_mode as ResolutionMode) || "native")
+  );
+  const [qualityLevel, setQualityLevel] = useState<VideoQualityLevel>(
+    ((config?.video.quality_level as VideoQualityLevel) || "high")
+  );
+  const [targetFps, setTargetFps] = useState<number>(config?.video.fps || 60);
+  const [adaptiveBitrate, setAdaptiveBitrate] = useState<boolean>(
+    config?.video.adaptive_bitrate ?? true
+  );
   const [connecting, setConnecting] = useState(false);
   const [relaunching, setRelaunching] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [showQr, setShowQr] = useState(true);
+
+  const unattendedActive = Boolean(config?.security.unattended_access && hasHostPassword);
+  const previewBitrateKbps = computeRecommendedBitrateKbps(
+    resolutionMode,
+    qualityLevel,
+    targetFps
+  );
 
   const handleRelaunchAsAdmin = async () => {
     setRelaunching(true);
@@ -76,6 +105,12 @@ export const HomePage: React.FC = () => {
     }
     setConnecting(true);
     try {
+      const dims = getResolutionDimensions(resolutionMode);
+      const targetBitrateKbps = computeRecommendedBitrateKbps(
+        resolutionMode,
+        qualityLevel,
+        targetFps
+      );
       let opts: ConnectOptions = {
         endpoint_id: trimmed,
         relay_urls: [],
@@ -87,8 +122,15 @@ export const HomePage: React.FC = () => {
         requested_preset: preset,
         requested_permissions: null,
         preferred_codec: null,
-        quality_preset: qualityPreset,
-        cas_sharpening: 0.35,
+        quality_preset: `${resolutionMode}:${qualityLevel}:${targetFps}fps`,
+        resolution_mode: resolutionMode,
+        quality_level: qualityLevel,
+        target_width: dims.width,
+        target_height: dims.height,
+        target_fps: targetFps,
+        target_bitrate_kbps: targetBitrateKbps,
+        adaptive_bitrate: adaptiveBitrate,
+        cas_sharpening: 0.45,
         headless_viewport: false,
       };
 
@@ -144,8 +186,14 @@ export const HomePage: React.FC = () => {
               <Shield className="w-4 h-4 text-cyan-400" />
               <h2 className="text-sm font-semibold text-slate-100">本机节点身份</h2>
             </div>
-            <span className="px-2 py-0.5 rounded bg-slate-800 border border-slate-700 text-[11px] font-mono text-slate-300">
-              {identity?.platform ?? "windows"} · 无人值守已禁用
+            <span
+              className={`px-2 py-0.5 rounded border text-[11px] font-mono ${
+                unattendedActive
+                  ? "bg-amber-500/15 border-amber-500/40 text-amber-200"
+                  : "bg-slate-800 border-slate-700 text-slate-300"
+              }`}
+            >
+              {identity?.platform ?? "windows"} · {unattendedActive ? "无人值守已开启" : "无人值守已关闭"}
             </span>
           </div>
 
@@ -290,19 +338,28 @@ export const HomePage: React.FC = () => {
               />
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
                 <label className="block text-xs text-slate-400 mb-1">认证方式</label>
                 <select
                   value={authMethod}
                   onChange={(e) =>
-                    setAuthMethod(e.target.value as "invite" | "password" | "interactive")
+                    setAuthMethod(
+                      e.target.value as
+                        | "invite"
+                        | "password"
+                        | "unattended"
+                        | "trusted"
+                        | "interactive"
+                    )
                   }
                   className="w-full rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 text-xs text-slate-100 focus:border-cyan-400/60 focus:outline-none"
                 >
                   <option value="invite">自动识别邀请 / 弹窗审批</option>
                   <option value="interactive">被控端人工弹窗同意</option>
                   <option value="password">Argon2id 访问密码</option>
+                  <option value="unattended">无人值守（密码直连）</option>
+                  <option value="trusted">受信任设备无人值守免确认</option>
                 </select>
               </div>
 
@@ -320,34 +377,82 @@ export const HomePage: React.FC = () => {
                   <option value="full">全功能 (含剪贴板/文件)</option>
                 </select>
               </div>
+            </div>
 
-              <div>
-                <label className="block text-xs text-slate-400 mb-1">初始画质档位</label>
-                <select
-                  value={qualityPreset}
-                  onChange={(e) => setQualityPreset(e.target.value)}
-                  className="w-full rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 text-xs text-slate-100 focus:border-cyan-400/60 focus:outline-none"
-                >
-                  <option value="ultra_low">极低带宽 (540p15)</option>
-                  <option value="smooth">流畅优先 (720p30)</option>
-                  <option value="balanced">清晰均衡 (1080p30)</option>
-                  <option value="hd60">标准高清高刷 (1080p60)</option>
-                  <option value="2k60">2K60 超清</option>
-                  <option value="2k144">2K144 电竞高刷</option>
-                  <option value="4k60">4K60 原生超清</option>
-                  <option value="4k120">4K120 极限实验档</option>
-                </select>
+            <div className="rounded-xl bg-slate-950/60 border border-slate-800/80 p-3 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                <span className="text-slate-300 font-medium">独立画面参数（分辨率 / 画质 / 帧频）</span>
+                <div className="flex items-center gap-3">
+                  <span className="font-mono text-cyan-300">
+                    目标码率 ≈ {(previewBitrateKbps / 1000).toFixed(1)} Mbps
+                  </span>
+                  <label className="inline-flex items-center gap-1.5 text-slate-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={adaptiveBitrate}
+                      onChange={(e) => setAdaptiveBitrate(e.target.checked)}
+                      className="accent-cyan-400"
+                    />
+                    <span>自适应降码 (ABR)</span>
+                  </label>
+                </div>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">分辨率</label>
+                  <select
+                    value={resolutionMode}
+                    onChange={(e) => setResolutionMode(e.target.value as ResolutionMode)}
+                    className="w-full rounded-lg bg-slate-950 border border-slate-800 px-2.5 py-2 text-xs text-slate-100 focus:border-cyan-400/60 focus:outline-none"
+                  >
+                    {RESOLUTION_OPTIONS.map((opt) => (
+                      <option key={opt.id} value={opt.id}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">画质 / 清晰度</label>
+                  <select
+                    value={qualityLevel}
+                    onChange={(e) => setQualityLevel(e.target.value as VideoQualityLevel)}
+                    className="w-full rounded-lg bg-slate-950 border border-slate-800 px-2.5 py-2 text-xs text-slate-100 focus:border-cyan-400/60 focus:outline-none"
+                  >
+                    {QUALITY_OPTIONS.map((opt) => (
+                      <option key={opt.id} value={opt.id}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">帧频 (FPS)</label>
+                  <select
+                    value={targetFps}
+                    onChange={(e) => setTargetFps(Number(e.target.value))}
+                    className="w-full rounded-lg bg-slate-950 border border-slate-800 px-2.5 py-2 text-xs text-slate-100 focus:border-cyan-400/60 focus:outline-none"
+                  >
+                    {FPS_OPTIONS.map((fps) => (
+                      <option key={fps} value={fps}>
+                        {fps} FPS
+                      </option>
+                    ))}
+                  </select>
+                </div>
               </div>
             </div>
 
-            {authMethod === "password" && (
+            {(authMethod === "password" || authMethod === "unattended") && (
               <div>
-                <label className="block text-xs text-slate-400 mb-1">主机访问密码</label>
+                <label className="block text-xs text-slate-400 mb-1">
+                  {authMethod === "unattended" ? "无人值守访问密码（被控端需已开启无人值守）" : "主机访问密码"}
+                </label>
                 <input
                   type="password"
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
-                  placeholder="输入被控端设置的访问密码"
+                  placeholder="输入被控端设置的 Argon2id 访问密码"
                   className="w-full rounded-lg bg-slate-950 border border-slate-800 px-3 py-2 text-xs text-slate-100 focus:border-cyan-400/60 focus:outline-none"
                 />
               </div>

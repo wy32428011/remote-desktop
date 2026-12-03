@@ -142,6 +142,8 @@ pub struct VideoConfigSettings {
     pub decoder_backend: String,
     pub codec: String,
     pub hardware_acceleration: bool,
+    pub resolution_mode: String,
+    pub quality_level: String,
     pub width: u32,
     pub height: u32,
     pub fps: u32,
@@ -167,12 +169,14 @@ impl Default for VideoConfigSettings {
             decoder_backend: "auto".to_string(),
             codec: "auto".to_string(),
             hardware_acceleration: true,
-            width: 1920,
-            height: 1080,
+            resolution_mode: "native".to_string(),
+            quality_level: "high".to_string(),
+            width: 3840,
+            height: 2160,
             fps: 60,
             initial_fps: 30,
-            initial_bitrate_kbps: 4000,
-            max_bitrate_kbps: 15000,
+            initial_bitrate_kbps: 6000,
+            max_bitrate_kbps: 35000,
             low_latency: true,
             adaptive_bitrate: true,
             adaptive_resolution: true,
@@ -267,6 +271,9 @@ impl Default for FileTransferSettings {
 pub struct SecuritySettings {
     pub require_connection_confirmation: bool,
     pub unattended_access: bool,
+    /// When `unattended_access` is enabled, optionally restrict unattended access to
+    /// devices explicitly marked as `TrustStatus::Trusted` in the host trust store.
+    pub unattended_require_trusted_device: bool,
     pub invite_expiry_seconds: u64,
     pub max_auth_attempts: u32,
 }
@@ -276,6 +283,7 @@ impl Default for SecuritySettings {
         Self {
             require_connection_confirmation: true,
             unattended_access: false,
+            unattended_require_trusted_device: false,
             invite_expiry_seconds: 300,
             max_auth_attempts: 5,
         }
@@ -439,7 +447,11 @@ impl AppConfig {
             };
 
         if self.security.unattended_access {
-            notices.push("V1.0 安全基线要求默认关闭无人值守访问，已强制锁定为关闭".into());
+            if self.security.unattended_require_trusted_device {
+                notices.push("已开启无人值守访问（仅限受信任设备 + Argon2id 口令），可随时一键关闭或紧急停止".into());
+            } else {
+                notices.push("已开启无人值守访问（需通过本机 Argon2id 密码或受信任设备免确认授权），请确保强口令安全".into());
+            }
         }
 
         let active_custom_relays = if custom_relay_active {
@@ -463,7 +475,7 @@ impl AppConfig {
             active_custom_relays,
             public_candidates_allowed,
             portmapper_enabled,
-            unattended_allowed: false,
+            unattended_allowed: self.security.unattended_access,
             notices,
         }
     }
@@ -476,6 +488,11 @@ mod tests {
     #[test]
     fn parses_spec_default_toml_and_enforces_mode_policies() {
         let cfg = AppConfig::default();
+        assert!(
+            !cfg.security.unattended_access,
+            "unattended access MUST default to OFF"
+        );
+        assert!(!cfg.effective_policy().unattended_allowed);
         let toml_str = cfg.to_toml_string().unwrap();
         let reparsed = AppConfig::from_toml_str(&toml_str).unwrap();
         assert_eq!(cfg, reparsed);
@@ -489,7 +506,8 @@ mod tests {
         assert!(!eff.custom_relay_active);
         assert!(!eff.public_candidates_allowed);
         assert!(!eff.portmapper_enabled);
-        assert!(!eff.unattended_allowed);
+        assert!(eff.unattended_allowed);
+        assert!(eff.notices.iter().any(|n| n.contains("无人值守")));
     }
 
     #[test]

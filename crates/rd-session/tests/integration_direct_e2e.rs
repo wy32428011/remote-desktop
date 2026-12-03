@@ -253,7 +253,14 @@ async fn direct_p2p_session_media_input_and_clean_release() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn security_boundary_unattended_disabled_and_sanitized_export() {
-    // 1. V1.0 policy disables unattended access (effective policy + update_config clamping)
+    // 1. Security baseline: unattended access MUST default to OFF, and enabling requires a host password
+    let default_cfg = AppConfig::default();
+    assert!(
+        !default_cfg.security.unattended_access,
+        "default config must keep unattended_access=false"
+    );
+    assert!(!default_cfg.effective_policy().unattended_allowed);
+
     let cfg = AppConfig {
         network: lan_only_net(),
         security: rd_core::SecuritySettings {
@@ -262,17 +269,21 @@ async fn security_boundary_unattended_disabled_and_sanitized_export() {
         },
         ..Default::default()
     };
-    let pol = cfg.effective_policy();
-    assert!(
-        !pol.unattended_allowed,
-        "V1.0 effective policy must force unattended_allowed=false"
-    );
 
     let recorder = Arc::new(Mutex::new(RecorderState::default()));
     let (root, host, _hid, _ctrl, _cid) = setup_pair("sec_export", Arc::clone(&recorder)).await;
-    let saved_cfg = host.update_config(cfg).await.unwrap();
-    assert!(!saved_cfg.security.unattended_access, "update_config must clamp unattended_access=false");
+    assert!(
+        host.update_config(cfg.clone()).await.is_err(),
+        "enabling unattended_access without a configured Argon2id host password MUST be rejected"
+    );
+    assert!(!host.get_config().security.unattended_access);
+
     host.set_host_password("UltraSecretPass!99").unwrap();
+    let saved_cfg = host.update_config(cfg).await.unwrap();
+    assert!(
+        saved_cfg.security.unattended_access,
+        "enabling unattended_access with a host password should persist"
+    );
     let inv = host.create_invite(Some(120)).unwrap();
 
     // 2. Sanitized diagnostics must redact sensitive tokens/passwords
@@ -491,13 +502,167 @@ async fn relay_policy_and_stream_fallback_path() {
     tx_net.shutdown().await;
     rx_net.shutdown().await;
 
-    // Also confirm SessionPermissions clamps unattended cleanly
-    let mut perms = SessionPermissions::from_preset(PermissionPreset::FullControl);
-    assert!(!perms.unattended);
-    perms.unattended = true;
-    assert!(!perms.clamp_to(&perms).unattended);
+    // Also confirm SessionPermissions clamps unattended cleanly against host policy
+    let mut req = SessionPermissions::from_preset(PermissionPreset::FullControl);
+    assert!(!req.unattended);
+    req.unattended = true;
+    let policy_off = SessionPermissions::from_preset(PermissionPreset::FullControl);
+    assert!(!req.clamp_to(&policy_off).unattended);
+    let mut policy_on = policy_off;
+    policy_on.unattended = true;
+    assert!(req.clamp_to(&policy_on).unattended);
     assert_eq!(
         RdError::Auth("test".into()).to_string(),
         "认证失败: test"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unattended_access_and_independent_video_params_e2e() {
+    let recorder = Arc::new(Mutex::new(RecorderState::default()));
+    let (root, host, hid, ctrl, cid) = setup_pair("unattended_e2e", Arc::clone(&recorder)).await;
+    let host_addr: EndpointAddr = serde_json::from_str(&host.local_address().unwrap()).unwrap();
+    let direct_addrs: Vec<String> = host_addr.ip_addrs().map(|a| a.to_string()).collect();
+
+    // 1. Default OFF: unattended auth MUST be rejected before opt-in
+    let err_off = ctrl
+        .connect(ConnectOptions {
+            endpoint_id: hid.endpoint_id.clone(),
+            direct_addrs: direct_addrs.clone(),
+            auth_method: "unattended".into(),
+            password: "Unattended#Pass2026".into(),
+            requested_preset: "standard".into(),
+            headless_viewport: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        err_off.to_string().contains("未开启无人值守"),
+        "expected unattended disabled error, got: {err_off}"
+    );
+
+    // 2. Enable unattended with strong password + require_trusted_device=true
+    host.set_host_password("Unattended#Pass2026").unwrap();
+    let mut cfg = host.get_config();
+    cfg.security.unattended_access = true;
+    cfg.security.unattended_require_trusted_device = true;
+    host.update_config(cfg).await.unwrap();
+
+    // Untrusted controller MUST be rejected when unattended_require_trusted_device=true
+    let err_untrusted = ctrl
+        .connect(ConnectOptions {
+            endpoint_id: hid.endpoint_id.clone(),
+            direct_addrs: direct_addrs.clone(),
+            auth_method: "unattended".into(),
+            password: "Unattended#Pass2026".into(),
+            requested_preset: "standard".into(),
+            headless_viewport: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        err_untrusted.to_string().contains("受信任设备"),
+        "expected trusted-device restriction error, got: {err_untrusted}"
+    );
+
+    // 3. Trust controller with unattended permission enabled -> unattended password connect succeeds WITHOUT interactive prompt
+    let mut trusted_perms = SessionPermissions::from_preset(PermissionPreset::StandardControl);
+    trusted_perms.unattended = true;
+    host.upsert_trusted_device(
+        &cid.endpoint_id,
+        "AdminLaptop",
+        rd_core::TrustStatus::Trusted,
+        true,
+        "windows",
+        trusted_perms,
+    )
+    .unwrap();
+
+    ctrl.connect(ConnectOptions {
+        endpoint_id: hid.endpoint_id.clone(),
+        direct_addrs: direct_addrs.clone(),
+        auth_method: "unattended".into(),
+        password: "Unattended#Pass2026".into(),
+        requested_preset: "standard".into(),
+        resolution_mode: Some("1080p".into()),
+        quality_level: Some("high".into()),
+        target_width: Some(1920),
+        target_height: Some(1080),
+        target_fps: Some(30),
+        target_bitrate_kbps: Some(10_000),
+        adaptive_bitrate: Some(false),
+        headless_viewport: true,
+        ..Default::default()
+    })
+    .await
+    .expect("unattended password auth should succeed for trusted device");
+
+    let snap = ctrl.session_snapshot();
+    assert!(snap.permissions.unattended);
+    assert_eq!(snap.resolution_mode, "1080p");
+    assert_eq!(snap.quality_level, "high");
+    assert_eq!(snap.target_fps, 30);
+    assert!(!snap.adaptive_bitrate);
+
+    // Dynamically change resolution/quality/FPS independently mid-session
+    ctrl.set_video_params(1280, 720, 60, 8_000, false, Some("720p"), Some("standard"), None)
+        .unwrap();
+    let snap2 = ctrl.session_snapshot();
+    assert_eq!(snap2.resolution_mode, "720p");
+    assert_eq!(snap2.quality_level, "standard");
+    assert_eq!(snap2.target_fps, 60);
+    assert_eq!(snap2.target_bitrate_kbps, 8_000);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    while ctrl.received_video_frames_count() < 2 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    assert!(ctrl.received_video_frames_count() >= 2);
+    ctrl.disconnect();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // 4. Trusted device unattended exemption (`auth_method="trusted"`, no password, no interactive approval)
+    ctrl.connect(ConnectOptions {
+        endpoint_id: hid.endpoint_id.clone(),
+        direct_addrs: direct_addrs.clone(),
+        auth_method: "trusted".into(),
+        requested_preset: "standard".into(),
+        headless_viewport: true,
+        ..Default::default()
+    })
+    .await
+    .expect("trusted device with unattended permission should connect without prompt");
+    assert!(ctrl.session_snapshot().permissions.unattended);
+    ctrl.disconnect();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // 5. Clearing host password MUST automatically disable unattended access and block future unattended attempts
+    host.clear_host_password().unwrap();
+    assert!(!host.get_config().security.unattended_access);
+    let err_after_clear = ctrl
+        .connect(ConnectOptions {
+            endpoint_id: hid.endpoint_id.clone(),
+            direct_addrs,
+            auth_method: "unattended".into(),
+            password: "Unattended#Pass2026".into(),
+            requested_preset: "standard".into(),
+            headless_viewport: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert!(err_after_clear.to_string().contains("未开启无人值守"));
+
+    let audits = host.security_audit(50).unwrap();
+    assert!(audits.iter().any(|a| a.event_type == "unattended_session_granted"));
+    assert!(audits.iter().any(|a| a.event_type == "unattended_trusted_granted"));
+    assert!(audits
+        .iter()
+        .any(|a| a.event_type == "unattended_disabled_password_cleared"));
+
+    host.shutdown().await;
+    ctrl.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
 }

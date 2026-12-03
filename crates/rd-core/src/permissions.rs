@@ -71,7 +71,9 @@ impl SessionPermissions {
         }
     }
 
-    /// Intersects requested permissions with host maximum allowed policy (and enforces V1.0 unattended=false).
+    /// Intersects requested permissions with host maximum allowed policy.
+    /// Note: default presets keep `unattended = false`; `unattended` is only true when
+    /// explicitly enabled on both sides and permitted by host policy.
     pub fn clamp_to(&self, policy_max: &Self) -> Self {
         Self {
             view_desktop: self.view_desktop && policy_max.view_desktop,
@@ -83,7 +85,7 @@ impl SessionPermissions {
             file_upload: self.file_upload && policy_max.file_upload,
             file_download: self.file_download && policy_max.file_download,
             switch_display: self.switch_display && policy_max.switch_display,
-            unattended: false,
+            unattended: self.unattended && policy_max.unattended,
         }
     }
 

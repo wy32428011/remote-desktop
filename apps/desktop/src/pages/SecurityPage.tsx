@@ -30,9 +30,44 @@ export const SecurityPage: React.FC = () => {
   const [newPassword, setNewPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
   const [busyPassword, setBusyPassword] = useState(false);
+  const [busyUnattended, setBusyUnattended] = useState(false);
   const [confirmResetKey, setConfirmResetKey] = useState(false);
   const [resettingKey, setResettingKey] = useState(false);
   const [auditFilter, setAuditFilter] = useState("");
+
+  const unattendedEnabled = Boolean(config?.security.unattended_access && hasHostPassword);
+  const requireTrustedDevice = Boolean(config?.security.unattended_require_trusted_device);
+
+  const handleUpdateUnattended = async (nextEnabled: boolean, nextRequireTrusted: boolean) => {
+    if (!config) return;
+    if (nextEnabled && !hasHostPassword) {
+      pushToast("warn", "开启无人值守访问前，请先设置本机 Argon2id 连接密码");
+      return;
+    }
+    setBusyUnattended(true);
+    try {
+      await api.updateConfig({
+        ...config,
+        security: {
+          ...config.security,
+          unattended_access: nextEnabled,
+          unattended_require_trusted_device: nextRequireTrusted,
+        },
+      });
+      await loadBootstrap();
+      await refreshSecurityLists();
+      pushToast(
+        nextEnabled ? "warn" : "success",
+        nextEnabled
+          ? "已开启无人值守访问：请妥善保管连接密码并定期检查安全审计日志"
+          : "已关闭无人值守访问"
+      );
+    } catch (err) {
+      pushToast("error", `更新无人值守策略失败: ${String(err)}`);
+    } finally {
+      setBusyUnattended(false);
+    }
+  };
 
   useEffect(() => {
     void refreshSecurityLists();
@@ -140,23 +175,97 @@ export const SecurityPage: React.FC = () => {
         </button>
       </div>
 
-      <div className="rounded-xl bg-emerald-500/8 border border-emerald-500/30 p-4 flex flex-wrap items-center justify-between gap-3">
+      <div
+        className={`rounded-xl p-4 flex flex-wrap items-center justify-between gap-3 border ${
+          unattendedEnabled
+            ? "bg-amber-500/8 border-amber-500/35"
+            : "bg-emerald-500/8 border-emerald-500/30"
+        }`}
+      >
         <div className="flex items-start gap-3">
-          <Lock className="w-5 h-5 text-emerald-400 shrink-0 mt-0.5" />
+          <Lock
+            className={`w-5 h-5 shrink-0 mt-0.5 ${
+              unattendedEnabled ? "text-amber-400" : "text-emerald-400"
+            }`}
+          />
           <div className="text-xs space-y-1">
-            <div className="font-semibold text-emerald-200">
-              V1.0 安全基线已强制生效：默认关闭无人值守访问（unattended_access ={" "}
-              {String(config?.security.unattended_access ?? false)}）
+            <div
+              className={`font-semibold ${
+                unattendedEnabled ? "text-amber-200" : "text-emerald-200"
+              }`}
+            >
+              {unattendedEnabled
+                ? `无人值守访问已开启（Argon2id 口令保护${requireTrustedDevice ? " · 仅限受信任设备" : ""}）`
+                : "安全基线默认关闭无人值守访问（unattended_access = false）"}
             </div>
             <div className="text-slate-300">
               禁止业务级 0-RTT；所有远程控制端必须通过 Iroh Ed25519 签名握手与应用层授权，断连与失焦自动执行
-              ReleaseAllInputs。
+              ReleaseAllInputs，无人值守接入将写入审计日志并弹出本机告警。
             </div>
           </div>
         </div>
-        <span className="px-2.5 py-1 rounded-md bg-emerald-500/20 border border-emerald-400/40 text-[11px] font-mono text-emerald-200">
+        <span className="px-2.5 py-1 rounded-md bg-slate-900/70 border border-slate-700 text-[11px] font-mono text-slate-200">
           TLS + EndpointId + Epoch Gate
         </span>
+      </div>
+
+      {/* 无人值守访问控制卡片 */}
+      <div className="console-card rounded-xl p-5 space-y-3 border border-slate-800">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-sm font-semibold text-slate-100 flex items-center gap-2">
+              <ShieldCheck className="w-4 h-4 text-amber-400" />
+              <span>无人值守访问控制（默认关闭）</span>
+            </h2>
+            <p className="text-xs text-slate-400 mt-1">
+              开启后，控制端可通过「无人值守密码直连」或经本机明确授权的「受信任设备免确认」直接接入，无需被控端人工点选弹窗。
+              清除本机密码时会自动关闭此功能。
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={busyUnattended || (!unattendedEnabled && !hasHostPassword)}
+            onClick={() => handleUpdateUnattended(!unattendedEnabled, requireTrustedDevice)}
+            className={`px-4 py-2 rounded-lg text-xs font-semibold border transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
+              unattendedEnabled
+                ? "bg-amber-500/20 hover:bg-amber-500/30 border-amber-400/50 text-amber-200"
+                : "bg-cyan-500 hover:bg-cyan-400 border-cyan-400 text-slate-950"
+            }`}
+          >
+            {busyUnattended
+              ? "正在更新策略..."
+              : unattendedEnabled
+                ? "一键关闭无人值守"
+                : "开启无人值守访问"}
+          </button>
+        </div>
+
+        {!hasHostPassword && (
+          <div className="rounded-lg bg-amber-950/30 border border-amber-500/30 px-3 py-2 text-xs text-amber-200 flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+            <span>请先在下方「连接密码防护」中设置本机 Argon2id 访问密码后，方可开启无人值守访问。</span>
+          </div>
+        )}
+
+        <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+          <label className="inline-flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+            <input
+              type="checkbox"
+              disabled={busyUnattended || !unattendedEnabled}
+              checked={requireTrustedDevice}
+              onChange={(e) => handleUpdateUnattended(unattendedEnabled, e.target.checked)}
+              className="accent-amber-400"
+            />
+            <span>仅允许设备簿中标记为「受信任设备」的节点进行无人值守密码连接（推荐更高安全性）</span>
+          </label>
+          <button
+            type="button"
+            onClick={() => setTab("devices")}
+            className="text-xs text-cyan-400 hover:underline cursor-pointer"
+          >
+            前往设备管理配置受信任设备 →
+          </button>
+        </div>
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">

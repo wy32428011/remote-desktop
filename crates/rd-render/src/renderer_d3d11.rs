@@ -50,25 +50,65 @@ VSOut main(uint id : SV_VertexID) {
 }
 "#;
 
-/// Single-pass NV12 -> exact ITU-R BT.709 RGB + lightweight AMD FidelityFX CAS sharpening.
-/// Preserves razor-sharp 1px desktop/IDE fonts without ringing artifacts.
+/// Single-pass NV12 -> exact ITU-R BT.709 RGB with:
+/// - Separate luma (`smpY`) & always-linear chroma (`smpUV`) samplers (zero blocky 2x2 ClearType fringes!)
+/// - Crisp 5-tap Catmull-Rom bicubic luma reconstruction when scaling (`useBicubic > 0.5`)
+/// - Lightweight AMD FidelityFX CAS contrast-adaptive sharpening (razor-sharp 1px desktop/IDE fonts).
 const PS_NV12_BT709_CAS: &str = r#"
 Texture2D<float>  yTex  : register(t0);
 Texture2D<float2> uvTex : register(t1);
-SamplerState      smp   : register(s0);
+SamplerState      smpY  : register(s0);
+SamplerState      smpUV : register(s1);
 
 cbuffer RenderParams : register(b0) {
     float2 invTexSize;
     float  casStrength;
     float  fullRange;
     float2 uvMax;
-    float2 _pad;
+    float2 texSize;
+    float  useBicubic;
+    float3 _pad;
 };
 
-float3 sampleBt709(float2 uv) {
-    float2 safeUv = clamp(uv, invTexSize * 0.5, uvMax - invTexSize * 0.5);
-    float  y  = yTex.Sample(smp, safeUv);
-    float2 uvRaw = uvTex.Sample(smp, safeUv);
+float sampleLumaBicubic(float2 uv) {
+    float2 minUv = invTexSize * 0.5;
+    float2 maxUv = max(minUv, uvMax - minUv);
+    float2 samplePos = clamp(uv, minUv, maxUv) * texSize;
+    float2 texPos1 = floor(samplePos - 0.5) + 0.5;
+    float2 f = samplePos - texPos1;
+    float2 f2 = f * f;
+    float2 f3 = f2 * f;
+
+    float2 w0 = f2 - 0.5 * (f3 + f);
+    float2 w1 = 1.5 * f3 - 2.5 * f2 + 1.0;
+    float2 w3 = 0.5 * (f3 - f2);
+    float2 w2 = 1.0 - w0 - w1 - w3;
+
+    float2 w12 = w1 + w2;
+    float2 offset12 = w2 / max(w12, float2(1e-5, 1e-5));
+
+    float2 texPos0  = clamp((texPos1 - 1.0) * invTexSize, minUv, maxUv);
+    float2 texPos3  = clamp((texPos1 + 2.0) * invTexSize, minUv, maxUv);
+    float2 texPos12 = clamp((texPos1 + offset12) * invTexSize, minUv, maxUv);
+
+    float wTop = w12.x * w0.y;
+    float wLft = w0.x  * w12.y;
+    float wCtr = w12.x * w12.y;
+    float wRgt = w3.x  * w12.y;
+    float wBot = w12.x * w3.y;
+
+    float acc = 0.0;
+    acc += yTex.Sample(smpUV, float2(texPos12.x, texPos0.y))  * wTop;
+    acc += yTex.Sample(smpUV, float2(texPos0.x,  texPos12.y)) * wLft;
+    acc += yTex.Sample(smpUV, float2(texPos12.x, texPos12.y)) * wCtr;
+    acc += yTex.Sample(smpUV, float2(texPos3.x,  texPos12.y)) * wRgt;
+    acc += yTex.Sample(smpUV, float2(texPos12.x, texPos3.y))  * wBot;
+
+    float wSum = wTop + wLft + wCtr + wRgt + wBot;
+    return saturate(acc / max(wSum, 1e-5));
+}
+
+float3 yuvToBt709Rgb(float y, float2 uvRaw) {
     float  yNorm;
     float2 c;
     if (fullRange > 0.5) {
@@ -85,18 +125,33 @@ float3 sampleBt709(float2 uv) {
     return saturate(float3(r, g, b));
 }
 
+float3 sampleBt709(float2 uv, bool allowBicubic) {
+    float2 minY  = invTexSize * 0.5;
+    float2 maxY  = max(minY, uvMax - minY);
+    float2 safeY = clamp(uv, minY, maxY);
+
+    // 4:2:0 UV plane has half dimensions of Y plane -> clamp at 1 full Y texel inset
+    float2 minUv  = invTexSize;
+    float2 maxUv  = max(minUv, uvMax - minUv);
+    float2 safeUv = clamp(uv, minUv, maxUv);
+
+    float  y = (allowBicubic && useBicubic > 0.5) ? sampleLumaBicubic(safeY) : yTex.Sample(smpY, safeY);
+    float2 uvRaw = uvTex.Sample(smpUV, safeUv);
+    return yuvToBt709Rgb(y, uvRaw);
+}
+
 float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     float2 suv = uv * uvMax;
-    float3 e = sampleBt709(suv);
+    float3 e = sampleBt709(suv, true);
     if (casStrength <= 0.001) {
         return float4(e, 1.0);
     }
 
     // 5-tap FidelityFX CAS contrast-adaptive sharpening kernel
-    float3 b = sampleBt709(suv + float2(0.0, -invTexSize.y));
-    float3 d = sampleBt709(suv + float2(-invTexSize.x, 0.0));
-    float3 f = sampleBt709(suv + float2( invTexSize.x, 0.0));
-    float3 h = sampleBt709(suv + float2(0.0,  invTexSize.y));
+    float3 b = sampleBt709(suv + float2(0.0, -invTexSize.y), false);
+    float3 d = sampleBt709(suv + float2(-invTexSize.x, 0.0), false);
+    float3 f = sampleBt709(suv + float2( invTexSize.x, 0.0), false);
+    float3 h = sampleBt709(suv + float2(0.0,  invTexSize.y), false);
 
     float3 mn = min(min(min(d, e), min(f, b)), h);
     float3 mx = max(max(max(d, e), max(f, b)), h);
@@ -106,8 +161,8 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     float3 amp = saturate(min(mn, 1.0 - mx) * rcpMx);
     amp = sqrt(amp);
 
-    // Peak negative lobe scales smoothly from -1/8 (subtle) to -1/5 (crisp)
-    float peak = -rcp(lerp(8.0, 5.0, saturate(casStrength)));
+    // Peak negative lobe scales smoothly from -1/8 (subtle) to -1/4.5 (crisp desktop text)
+    float peak = -rcp(lerp(8.0, 4.5, saturate(casStrength)));
     float3 w = amp * peak;
 
     float3 rcpWeight = rcp(1.0 + 4.0 * w);
@@ -125,8 +180,12 @@ struct RenderCbParams {
     full_range: f32,
     uv_max_x: f32,
     uv_max_y: f32,
+    tex_w: f32,
+    tex_h: f32,
+    use_bicubic: f32,
     _pad0: f32,
     _pad1: f32,
+    _pad2: f32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -341,12 +400,16 @@ impl Nv12Bt709CasPipeline {
         let init_cb = RenderCbParams {
             inv_tex_w: 1.0 / 1920.0,
             inv_tex_h: 1.0 / 1080.0,
-            cas_strength: 0.35,
+            cas_strength: 0.45,
             full_range: 0.0,
             uv_max_x: 1.0,
             uv_max_y: 1.0,
+            tex_w: 1920.0,
+            tex_h: 1080.0,
+            use_bicubic: 0.0,
             _pad0: 0.0,
             _pad1: 0.0,
+            _pad2: 0.0,
         };
         let cb_desc = D3D11_BUFFER_DESC {
             ByteWidth: std::mem::size_of::<RenderCbParams>() as u32,
@@ -460,8 +523,12 @@ impl Nv12Bt709CasPipeline {
             full_range: if full_range { 1.0 } else { 0.0 },
             uv_max_x,
             uv_max_y,
+            tex_w: tex_w.max(1) as f32,
+            tex_h: tex_h.max(1) as f32,
+            use_bicubic: if exact_1to1 { 0.0 } else { 1.0 },
             _pad0: 0.0,
             _pad1: 0.0,
+            _pad2: 0.0,
         };
         unsafe {
             self.context
@@ -476,11 +543,13 @@ impl Nv12Bt709CasPipeline {
             MinDepth: 0.0,
             MaxDepth: 1.0,
         };
-        let smp = if exact_1to1 {
+        let smp_y = if exact_1to1 {
             &self.point_sampler
         } else {
             &self.linear_sampler
         };
+        // Chroma UV (4:2:0) ALWAYS uses linear filtering so 1:1 ClearType text never gets blocky 2x2 fringes.
+        let smp_uv = &self.linear_sampler;
         let clear = [0.02f32, 0.03f32, 0.05f32, 1.0f32];
 
         unsafe {
@@ -492,7 +561,8 @@ impl Nv12Bt709CasPipeline {
             self.context.PSSetShader(&self.ps, None);
             self.context
                 .PSSetConstantBuffers(0, Some(&[Some(self.cb.clone())]));
-            self.context.PSSetSamplers(0, Some(&[Some(smp.clone())]));
+            self.context
+                .PSSetSamplers(0, Some(&[Some(smp_y.clone()), Some(smp_uv.clone())]));
             self.context
                 .PSSetShaderResources(0, Some(&[Some(y_srv), Some(uv_srv)]));
             self.context.RSSetViewports(Some(&[vp]));

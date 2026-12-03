@@ -76,6 +76,18 @@ pub struct SessionSnapshot {
     pub clipboard_enabled: bool,
     pub adaptive_bitrate: bool,
     pub quality_preset: String,
+    #[serde(default)]
+    pub resolution_mode: String,
+    #[serde(default)]
+    pub quality_level: String,
+    #[serde(default)]
+    pub target_width: u32,
+    #[serde(default)]
+    pub target_height: u32,
+    #[serde(default)]
+    pub target_fps: u32,
+    #[serde(default)]
+    pub target_bitrate_kbps: u32,
     pub native_viewport_open: bool,
     pub fit_mode: String,
     pub cas_sharpening: f32,
@@ -101,9 +113,15 @@ impl Default for SessionSnapshot {
             clipboard_enabled: false,
             adaptive_bitrate: true,
             quality_preset: "hd60".into(),
+            resolution_mode: "native".into(),
+            quality_level: "high".into(),
+            target_width: 0,
+            target_height: 0,
+            target_fps: 60,
+            target_bitrate_kbps: 12000,
             native_viewport_open: false,
             fit_mode: "fit".into(),
-            cas_sharpening: 0.35,
+            cas_sharpening: 0.45,
             view_only: false,
             last_error: None,
         }
@@ -155,7 +173,7 @@ pub struct ConnectOptions {
     pub endpoint_id: String,
     pub relay_urls: Vec<String>,
     pub direct_addrs: Vec<String>,
-    /// `"invite" | "password" | "trusted" | "interactive"`
+    /// `"invite" | "password" | "unattended" | "trusted" | "interactive"`
     pub auth_method: String,
     pub invite_id: String,
     pub invite_token: String,
@@ -165,6 +183,22 @@ pub struct ConnectOptions {
     pub requested_permissions: Option<SessionPermissions>,
     pub preferred_codec: Option<String>,
     pub quality_preset: String,
+    /// Optional independent resolution mode: `"native" | "2160p" | "1440p" | "1080p" | "900p" | "720p" | "540p"`.
+    #[serde(default)]
+    pub resolution_mode: Option<String>,
+    /// Optional independent quality tier: `"low" | "standard" | "high" | "ultra" | "crisp"`.
+    #[serde(default)]
+    pub quality_level: Option<String>,
+    #[serde(default)]
+    pub target_width: Option<u32>,
+    #[serde(default)]
+    pub target_height: Option<u32>,
+    #[serde(default)]
+    pub target_fps: Option<u32>,
+    #[serde(default)]
+    pub target_bitrate_kbps: Option<u32>,
+    #[serde(default)]
+    pub adaptive_bitrate: Option<bool>,
     pub cas_sharpening: f32,
     pub headless_viewport: bool,
 }
@@ -183,7 +217,14 @@ impl Default for ConnectOptions {
             requested_permissions: None,
             preferred_codec: None,
             quality_preset: "hd60".into(),
-            cas_sharpening: 0.35,
+            resolution_mode: None,
+            quality_level: None,
+            target_width: None,
+            target_height: None,
+            target_fps: None,
+            target_bitrate_kbps: None,
+            adaptive_bitrate: None,
+            cas_sharpening: 0.45,
             headless_viewport: false,
         }
     }

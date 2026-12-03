@@ -98,6 +98,12 @@ export interface SessionSnapshot {
   clipboard_enabled: boolean;
   adaptive_bitrate: boolean;
   quality_preset: string;
+  resolution_mode?: string;
+  quality_level?: string;
+  target_width?: number;
+  target_height?: number;
+  target_fps?: number;
+  target_bitrate_kbps?: number;
   native_viewport_open: boolean;
   fit_mode: string;
   cas_sharpening: number;
@@ -304,6 +310,8 @@ export interface AppConfig {
   };
   video: {
     codec: VideoCodec;
+    resolution_mode?: string;
+    quality_level?: string;
     width: number;
     height: number;
     fps: number;
@@ -349,6 +357,7 @@ export interface AppConfig {
   security: {
     require_connection_confirmation: boolean;
     unattended_access: boolean;
+    unattended_require_trusted_device?: boolean;
     invite_expiry_seconds: number;
     max_auth_attempts: number;
   };
@@ -408,7 +417,7 @@ export interface ConnectOptions {
   endpoint_id: string;
   relay_urls: string[];
   direct_addrs: string[];
-  auth_method: "invite" | "password" | "trusted" | "interactive";
+  auth_method: "invite" | "password" | "unattended" | "trusted" | "interactive";
   invite_id: string;
   invite_token: string;
   password: string;
@@ -416,6 +425,13 @@ export interface ConnectOptions {
   requested_permissions?: SessionPermissions | null;
   preferred_codec?: string | null;
   quality_preset: string;
+  resolution_mode?: string | null;
+  quality_level?: string | null;
+  target_width?: number | null;
+  target_height?: number | null;
+  target_fps?: number | null;
+  target_bitrate_kbps?: number | null;
+  adaptive_bitrate?: boolean | null;
   cas_sharpening: number;
   headless_viewport: boolean;
 }
