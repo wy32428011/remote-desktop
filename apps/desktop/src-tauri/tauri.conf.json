@@ -27,7 +27,10 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["nsis", "msi"],
+    "targets": [
+      "nsis",
+      "msi"
+    ],
     "publisher": "RemoteDesktop",
     "shortDescription": "基于 Iroh + QUIC 的高性能原生远程桌面控制台",
     "longDescription": "采用 Iroh QUIC P2P 直连/Relay 混合传输与 Windows Media Foundation + D3D11VA + FidelityFX CAS 原生零拷贝渲染的高性能远程桌面系统。",
@@ -46,7 +49,10 @@
         "language": "zh-CN"
       },
       "nsis": {
-        "languages": ["SimpChinese", "English"],
+        "languages": [
+          "SimpChinese",
+          "English"
+        ],
         "displayLanguageSelector": false,
         "installMode": "both",
         "installerIcon": "icons/icon.ico",
