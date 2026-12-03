@@ -2,6 +2,13 @@
 
 本文件记录 RemoteDesktop 的版本发布历史与每次更新内容（由 GitHub Actions 自动维护）。
 
+## [v1.0.4] - 2026-12-03
+
+#### ✨ 新功能
+- feat: add dynamic video quality controls and opt-in unattended access (v1.0.4) ([`aa8df78`](https://github.com/wy32428011/remote-desktop/commit/aa8df78246d1df6cb726dbfa3d187ec951601cd7)) — wangyun
+
+**完整变更对比**: https://github.com/wy32428011/remote-desktop/compare/v1.0.3...v1.0.4
+
 ## [v1.0.3] - 2026-12-03
 
 #### 🐛 问题修复
