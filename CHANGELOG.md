@@ -2,6 +2,13 @@
 
 本文件记录 RemoteDesktop 的版本发布历史与每次更新内容（由 GitHub Actions 自动维护）。
 
+## [v1.0.2] - 2026-12-03
+
+#### ✨ 新功能
+- feat: add GitHub auto-updater and improve network, input, and rendering stability (v1.0.2) ([`870ab4a`](https://github.com/wy32428011/remote-desktop/commit/870ab4ac2fa4d7a21e812d70dd1c95ee5158b703)) — wangyun
+
+**完整变更对比**: https://github.com/wy32428011/remote-desktop/compare/v1.0.1...v1.0.2
+
 ## [v1.0.1] - 2026-12-03
 
 #### ✨ 新功能
