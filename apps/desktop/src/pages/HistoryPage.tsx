@@ -40,7 +40,7 @@ function pathLabel(kind: string): { text: string; cls: string } {
   const k = kind.toLowerCase();
   if (k.includes("direct")) {
     return {
-      text: k === "direct_lan" ? "LAN 直连" : "WAN 直连",
+      text: k.includes("lan") ? "LAN 直连" : "P2P 直连",
       cls: "bg-emerald-500/15 text-emerald-300 border-emerald-500/30",
     };
   }

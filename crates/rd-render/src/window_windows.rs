@@ -130,9 +130,15 @@ impl WindowUserState {
         } else {
             ""
         };
-        let fps_tag = live_fps
-            .map(|f| format!(" [{f} FPS]"))
-            .unwrap_or_default();
+        let st_snap = self.shared.stats.read().clone();
+        let effective_fps = live_fps.unwrap_or_else(|| st_snap.render_fps.round() as u32);
+        let fps_tag = if st_snap.decoded_frames == 0 {
+            " [等待首帧 · 0 FPS]".to_string()
+        } else if effective_fps == 0 {
+            format!(" [静态画面 · 已渲染{}帧]", st_snap.decoded_frames)
+        } else {
+            format!(" [{effective_fps} FPS]")
+        };
         let badge = self.shared.path_badge.read().clone();
         let badge_tag = if badge.is_empty() {
             String::new()
@@ -144,8 +150,13 @@ impl WindowUserState {
         } else {
             ""
         };
+        let mode_tag = if st_snap.decoded_frames == 0 || st_snap.zero_copy_gpu {
+            "D3D11零拷贝"
+        } else {
+            "D3D11软解回退"
+        };
         let title = format!(
-            "{} | D3D11零拷贝{badge_tag}{fps_tag} [{fit}] [CAS {:.0}%]{view_tag}{lock_hint} — Alt+Enter全屏 · Ctrl+Alt+S锐化 · Ctrl+Alt+1/2/3比例",
+            "{} | {mode_tag}{badge_tag}{fps_tag} [{fit}] [CAS {:.0}%]{view_tag}{lock_hint} — Alt+Enter全屏 · Ctrl+Alt+S锐化 · Ctrl+Alt+1/2/3比例",
             self.base_title,
             cas * 100.0
         );
@@ -894,11 +905,16 @@ fn run_viewport_thread(
     let mut last_fit = *shared.fit_mode.read();
     let mut last_cas = *shared.cas_strength.read();
     let mut last_badge = shared.path_badge.read().clone();
+    let mut last_view_only = shared.view_only.load(Ordering::Relaxed);
     let mut fps_times: VecDeque<Instant> = VecDeque::with_capacity(160);
     let mut decoded_total = 0u64;
     let mut last_title_fps: Option<u32> = None;
+    let mut last_title_decoded: u64 = u64::MAX;
     let mut last_title_update = Instant::now() - Duration::from_secs(1);
-    let mut last_prime_kf_at = Instant::now() - Duration::from_secs(1);
+    let mut last_prime_kf_at = Instant::now() - Duration::from_secs(2);
+    let mut prime_kf_attempts: u32 = 0;
+    let mut consecutive_decode_errors: u32 = 0;
+    let mut force_sw_decoder = false;
 
     loop {
         let mut msg = MSG::default();
@@ -924,17 +940,24 @@ fn run_viewport_thread(
             }
         }
 
+        let cur_fit = *shared.fit_mode.read();
+        let cur_cas = *shared.cas_strength.read();
         let mut need_redraw = user.needs_paint.swap(false, Ordering::Relaxed);
         if let Some((rw, rh)) = user.pending_resize.lock().take() {
             if let Err(err) = renderer.resize(rw, rh) {
                 warn!(error = %err, "D3D11 resize failed");
             } else {
+                if last_nv12.is_none() {
+                    let st = shared.stats.read();
+                    let vw = if st.width > 0 { st.width } else { rw };
+                    let vh = if st.height > 0 { st.height } else { rh };
+                    *user.video_rect.write() =
+                        crate::renderer_d3d11::compute_video_rect(rw, rh, vw, vh, cur_fit);
+                }
                 need_redraw = true;
             }
         }
 
-        let cur_fit = *shared.fit_mode.read();
-        let cur_cas = *shared.cas_strength.read();
         if cur_fit != last_fit || (cur_cas - last_cas).abs() > 0.001 {
             last_fit = cur_fit;
             last_cas = cur_cas;
@@ -950,27 +973,28 @@ fn run_viewport_thread(
             let config_changed = last_config_id != Some(pkt.config_id);
             let need_recreate = match &decoder {
                 None => true,
-                Some(dec) => dec.codec() != codec,
+                Some(dec) => dec.codec() != codec || (force_sw_decoder && dec.is_d3d11va()),
             };
             if need_recreate {
-                decoder = match MfHardwareDecoder::new(
-                    device.clone(),
-                    context.clone(),
-                    codec,
-                    fw,
-                    fh,
-                ) {
+                let created = if force_sw_decoder {
+                    MfHardwareDecoder::new_software(device.clone(), context.clone(), codec, fw, fh)
+                } else {
+                    MfHardwareDecoder::new(device.clone(), context.clone(), codec, fw, fh)
+                };
+                decoder = match created {
                     Ok(d) => {
                         let mut st = shared.stats.write();
                         st.decoder_name = d.decoder_name().to_string();
                         st.codec = codec_label(codec);
                         st.width = pkt.width;
                         st.height = pkt.height;
+                        st.zero_copy_gpu = d.is_d3d11va();
                         last_config_id = Some(pkt.config_id);
+                        consecutive_decode_errors = 0;
                         Some(d)
                     }
                     Err(err) => {
-                        warn!(?codec, error = %err, "failed to create native MF decoder");
+                        warn!(?codec, force_sw_decoder, error = %err, "failed to create native MF decoder");
                         None
                     }
                 };
@@ -988,6 +1012,8 @@ fn run_viewport_thread(
 
                 match dec_res {
                     Ok(Some(df)) => {
+                        consecutive_decode_errors = 0;
+                        prime_kf_attempts = 0;
                         let t_ren = Instant::now();
                         let render_res = renderer.render_and_present(
                             &df.nv12_texture,
@@ -1029,18 +1055,35 @@ fn run_viewport_thread(
                     }
                     Ok(None) => {
                         // Some decoders buffer 1-2 initial frames before outputting the first decoded frame.
-                        // On a static host screen, request another refresh frame so the viewport never stays black.
+                        // Rate-limit priming keyframe requests so slow links don't suffer IDR storms.
                         if decoded_total == 0
-                            && last_prime_kf_at.elapsed() >= Duration::from_millis(300)
+                            && prime_kf_attempts < 4
+                            && last_prime_kf_at.elapsed() >= Duration::from_millis(1200)
                         {
                             last_prime_kf_at = Instant::now();
+                            prime_kf_attempts += 1;
                             (on_request_keyframe)();
                         }
                     }
                     Err(err) => {
-                        warn!(error = %err, "MF decoder error; flushing and requesting IDR");
-                        dec.flush();
-                        (on_request_keyframe)();
+                        consecutive_decode_errors = consecutive_decode_errors.saturating_add(1);
+                        warn!(
+                            error = %err,
+                            consecutive_decode_errors,
+                            is_d3d11va = dec.is_d3d11va(),
+                            "MF decoder error; flushing and requesting IDR"
+                        );
+                        if consecutive_decode_errors >= 3 && dec.is_d3d11va() && !force_sw_decoder {
+                            warn!("D3D11VA hardware decoder repeatedly failed; falling back to software MF decoder");
+                            force_sw_decoder = true;
+                            decoder = None;
+                        } else {
+                            dec.flush();
+                        }
+                        if last_prime_kf_at.elapsed() >= Duration::from_millis(800) {
+                            last_prime_kf_at = Instant::now();
+                            (on_request_keyframe)();
+                        }
                     }
                 }
             }
@@ -1070,13 +1113,19 @@ fn run_viewport_thread(
             shared.stats.write().render_fps = cur_fps as f32;
         }
         let cur_badge = shared.path_badge.read().clone();
+        let cur_view_only = shared.view_only.load(Ordering::Relaxed);
+        let decoded_changed = (decoded_total == 0) != (last_title_decoded == 0)
+            || (cur_fps == 0 && decoded_total != last_title_decoded);
         if (last_title_update.elapsed() >= Duration::from_millis(500)
-            && last_title_fps != Some(cur_fps))
+            && (last_title_fps != Some(cur_fps) || decoded_changed))
             || cur_badge != last_badge
+            || cur_view_only != last_view_only
         {
             last_title_update = now_tick;
             last_title_fps = Some(cur_fps);
+            last_title_decoded = decoded_total;
             last_badge = cur_badge;
+            last_view_only = cur_view_only;
             user.update_title_bar(Some(cur_fps));
         }
 

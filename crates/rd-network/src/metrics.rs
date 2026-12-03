@@ -44,7 +44,11 @@ pub struct NetworkDiagnostics {
     pub home_relay_connected: bool,
     pub ipv4_available: bool,
     pub ipv6_available: bool,
+    pub datagram_enabled: bool,
     pub proxy_suspected: bool,
+    pub proxy_bypass_active: bool,
+    pub bound_physical_nic: Option<String>,
+    pub proxy_tun_names: Vec<String>,
     pub mdns_active: bool,
     pub lan_peers_count: usize,
 }
@@ -52,22 +56,32 @@ pub struct NetworkDiagnostics {
 pub fn classify_transport_addr(addr: &TransportAddr) -> PathKind {
     match addr {
         TransportAddr::Relay(_) => PathKind::Relay,
-        TransportAddr::Ip(sa) => match sa.ip() {
-            IpAddr::V4(v4) => {
-                if v4.is_loopback() || v4.is_private() || v4.is_link_local() {
-                    PathKind::LanDirect
-                } else {
-                    PathKind::Ipv4Direct
+        TransportAddr::Ip(sa) => {
+            if rd_platform_windows::network::is_proxy_tun_ip(sa.ip()) {
+                return PathKind::Unknown;
+            }
+            match sa.ip() {
+                IpAddr::V4(v4) => {
+                    if v4.is_link_local() || v4.is_unspecified() || v4.is_multicast() {
+                        PathKind::Unknown
+                    } else if v4.is_loopback() || v4.is_private() {
+                        PathKind::LanDirect
+                    } else {
+                        PathKind::Ipv4Direct
+                    }
+                }
+                IpAddr::V6(v6) => {
+                    if v6.is_unspecified() || v6.is_multicast() {
+                        PathKind::Unknown
+                    } else if v6.is_loopback() || v6.is_unique_local() || v6.is_unicast_link_local()
+                    {
+                        PathKind::LanDirect
+                    } else {
+                        PathKind::Ipv6Direct
+                    }
                 }
             }
-            IpAddr::V6(v6) => {
-                if v6.is_loopback() || v6.is_unique_local() || v6.is_unicast_link_local() {
-                    PathKind::LanDirect
-                } else {
-                    PathKind::Ipv6Direct
-                }
-            }
-        },
+        }
         _ => PathKind::Unknown,
     }
 }
@@ -216,27 +230,19 @@ impl Drop for PathWatcherHandle {
 }
 
 pub fn detect_proxy_env_or_tun() -> bool {
-    for var in [
-        "HTTP_PROXY",
-        "HTTPS_PROXY",
-        "ALL_PROXY",
-        "http_proxy",
-        "https_proxy",
-        "all_proxy",
-    ] {
-        if std::env::var(var)
-            .map(|v| !v.trim().is_empty())
-            .unwrap_or(false)
-        {
-            return true;
-        }
+    if crate::proxy::original_env_proxy_detected()
+        || rd_platform_windows::network::detect_env_proxy()
+    {
+        return true;
+    }
+    let plan = rd_platform_windows::network::probe_direct_network_plan();
+    if plan.proxy_tun_detected {
+        return true;
     }
     if let Ok(ifaces) = if_addrs::get_if_addrs() {
         for iface in ifaces {
-            let lower = iface.name.to_ascii_lowercase();
-            if ["mihomo", "clash", "sing-box", "tun2socks", "nekobox"]
-                .iter()
-                .any(|kw| lower.contains(kw))
+            if rd_platform_windows::network::is_proxy_tun_ip(iface.ip())
+                || rd_platform_windows::network::is_proxy_tun_name(&iface.name, "")
             {
                 return true;
             }
@@ -250,9 +256,16 @@ pub fn build_endpoint_diagnostics(
     mode_label: &str,
     mdns_active: bool,
     lan_peers_count: usize,
+    datagram_enabled: bool,
+    proxy_bypass_active: bool,
+    bound_physical_nic: Option<String>,
 ) -> NetworkDiagnostics {
     let ep_addr = endpoint.addr();
-    let direct_addresses: Vec<String> = ep_addr.ip_addrs().map(|a| a.to_string()).collect();
+    let direct_addresses: Vec<String> = ep_addr
+        .ip_addrs()
+        .filter(|sa| !rd_platform_windows::network::is_proxy_tun_ip(sa.ip()))
+        .map(|a| a.to_string())
+        .collect();
     let bound_sockets: Vec<String> = endpoint
         .bound_sockets()
         .into_iter()
@@ -265,10 +278,14 @@ pub fn build_endpoint_diagnostics(
         None => (ep_addr.relay_urls().next().map(|u| u.to_string()), false),
     };
 
-    let mut ipv4_available = false;
-    let mut ipv6_available = false;
+    let plan = rd_platform_windows::network::probe_direct_network_plan();
+    let mut ipv4_available = plan.primary_ipv4.is_some();
+    let mut ipv6_available = plan.primary_ipv6.is_some();
     if let Ok(ifaces) = if_addrs::get_if_addrs() {
         for iface in ifaces {
+            if rd_platform_windows::network::is_proxy_tun_ip(iface.ip()) {
+                continue;
+            }
             match iface.ip() {
                 IpAddr::V4(v4) if !v4.is_loopback() && !v4.is_link_local() => {
                     ipv4_available = true;
@@ -281,6 +298,10 @@ pub fn build_endpoint_diagnostics(
         }
     }
 
+    let proxy_suspected = plan.proxy_tun_detected
+        || crate::proxy::original_env_proxy_detected()
+        || rd_platform_windows::network::detect_env_proxy();
+
     NetworkDiagnostics {
         mode: mode_label.to_string(),
         endpoint_id: endpoint.id().to_string(),
@@ -290,7 +311,11 @@ pub fn build_endpoint_diagnostics(
         home_relay_connected,
         ipv4_available,
         ipv6_available,
-        proxy_suspected: detect_proxy_env_or_tun(),
+        datagram_enabled,
+        proxy_suspected,
+        proxy_bypass_active,
+        bound_physical_nic,
+        proxy_tun_names: plan.proxy_tun_names,
         mdns_active,
         lan_peers_count,
     }

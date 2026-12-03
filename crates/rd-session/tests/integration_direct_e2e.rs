@@ -189,6 +189,36 @@ async fn direct_p2p_session_media_input_and_clean_release() {
         "LanOnly connection should select Direct path, got {:?}",
         diag.telemetry.path_kind
     );
+    assert!(
+        !ctrl.session_snapshot().view_only,
+        "FullControl session must not be latched into view_only"
+    );
+    if let Some(net) = &diag.network {
+        assert!(
+            net.proxy_bypass_active,
+            "default ProxyMode::Direct must report proxy_bypass_active=true"
+        );
+        for addr in &net.direct_addresses {
+            assert!(
+                !addr.starts_with("198.18.") && !addr.starts_with("198.19.") && !addr.starts_with("169.254."),
+                "direct_addresses must not contain proxy TUN or APIPA addresses: {addr}"
+            );
+        }
+    }
+    // Wait briefly for controller 250ms telemetry tick to sync rx_fps / bitrate / frames_decoded
+    tokio::time::sleep(Duration::from_millis(320)).await;
+    let tsnap = ctrl.telemetry_snapshot();
+    assert!(
+        tsnap.frames_decoded >= 2,
+        "controller telemetry frames_decoded must advance, got {}",
+        tsnap.frames_decoded
+    );
+    assert!(
+        tsnap.bitrate_kbps > 0 || tsnap.rx_fps > 0.0,
+        "controller telemetry should reflect live received throughput/fps (bitrate_kbps={}, rx_fps={})",
+        tsnap.bitrate_kbps,
+        tsnap.rx_fps
+    );
 
     // Hold a key remotely and verify clean release on disconnect
     ctrl.inject_test_input(ViewportInputEvent::Key {

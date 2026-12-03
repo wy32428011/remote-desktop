@@ -1,15 +1,20 @@
 use iroh::address_lookup::{AddrFilter, DnsAddressLookup, PkarrPublisher, PkarrResolver};
-use iroh::endpoint::{presets, Connection, PortmapperConfig, QuicTransportConfig, VarInt};
+use iroh::endpoint::{
+    presets, BindOpts, Connection, PortmapperConfig, QuicTransportConfig, VarInt,
+};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayUrl, SecretKey, TransportAddr};
 use parking_lot::Mutex;
 use rd_core::{
     CapabilityManifest, DeviceIdentity, NetworkConfig, NetworkMode, ProxyMode, RdError, Result,
     SecuritySettings, TrustStatus,
 };
+use rd_platform_windows::network::{
+    is_proxy_tun_ip, probe_direct_network_plan, DirectNetworkPlan,
+};
 use rd_protocol::{ChannelId, ALPN};
 use std::borrow::Cow;
-use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -21,6 +26,7 @@ use crate::metrics::{
     build_endpoint_diagnostics, collect_path_snapshot, NetworkDiagnostics, PathSnapshot,
     PathWatcherHandle,
 };
+use crate::proxy::{apply_process_proxy_policy, build_direct_dns_resolver};
 use crate::relay::build_relay_mode;
 
 #[derive(Debug, Clone)]
@@ -59,25 +65,170 @@ impl EndpointConnectTarget {
     }
 }
 
+fn is_allowed_direct_ip(ip: IpAddr, excluded: &HashSet<IpAddr>) -> bool {
+    if is_proxy_tun_ip(ip) || excluded.contains(&ip) {
+        return false;
+    }
+    match ip {
+        IpAddr::V4(v4) => {
+            !v4.is_link_local()
+                && !v4.is_unspecified()
+                && !v4.is_multicast()
+                && !v4.is_broadcast()
+        }
+        IpAddr::V6(v6) => !v6.is_unspecified() && !v6.is_multicast(),
+    }
+}
+
 fn is_lan_candidate(addr: &SocketAddr) -> bool {
+    if is_proxy_tun_ip(addr.ip()) {
+        return false;
+    }
     match addr.ip() {
-        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private(),
         IpAddr::V6(v6) => v6.is_loopback() || v6.is_unique_local() || v6.is_unicast_link_local(),
     }
 }
 
-fn lan_only_addr_filter() -> AddrFilter {
-    AddrFilter::new(|addrs| {
+fn build_addr_filter(mode: NetworkMode, excluded: Arc<HashSet<IpAddr>>) -> AddrFilter {
+    AddrFilter::new(move |addrs| {
         let filtered: Vec<TransportAddr> = addrs
             .iter()
             .filter(|a| match a {
-                TransportAddr::Ip(sa) => is_lan_candidate(sa),
+                TransportAddr::Ip(sa) => {
+                    if !is_allowed_direct_ip(sa.ip(), &excluded) {
+                        return false;
+                    }
+                    match mode {
+                        NetworkMode::LanOnly => is_lan_candidate(sa),
+                        _ => true,
+                    }
+                }
+                TransportAddr::Relay(_) => {
+                    !matches!(mode, NetworkMode::LanOnly | NetworkMode::DirectOnly)
+                }
                 _ => false,
             })
             .cloned()
             .collect();
         Cow::Owned(filtered)
     })
+}
+
+fn apply_physical_nic_bindings(
+    mut builder: iroh::endpoint::Builder,
+    net_cfg: &NetworkConfig,
+    plan: &DirectNetworkPlan,
+) -> std::result::Result<(iroh::endpoint::Builder, Option<String>), String> {
+    let want_v4 = net_cfg.ipv4_enabled && plan.primary_ipv4.is_some();
+    let want_v6 = net_cfg.ipv6_enabled && plan.primary_ipv6.is_some();
+    if !want_v4 && !want_v6 {
+        return Ok((builder, None));
+    }
+
+    builder = builder.clear_ip_transports();
+    let mut bound_label: Option<String> = None;
+
+    if net_cfg.ipv4_enabled {
+        if let Some(primary) = &plan.primary_ipv4 {
+            // Iroh 1.5 requires non-default IPv4 sockets to be registered BEFORE the default-route
+            // IPv4 socket, otherwise `bind_addr_with_opts` rejects with `DuplicateDefaultAddr`.
+            builder = builder
+                .bind_addr_with_opts(
+                    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+                    BindOpts::default()
+                        .set_prefix_len(8)
+                        .set_is_default_route(false)
+                        .set_is_required(false),
+                )
+                .map_err(|e| format!("绑定 IPv4 Loopback 失败: {e}"))?;
+
+            let mut seen_v4 = HashSet::new();
+            seen_v4.insert(primary.ip);
+            seen_v4.insert(IpAddr::V4(Ipv4Addr::LOCALHOST));
+
+            for iface in plan
+                .physical_interfaces
+                .iter()
+                .chain(plan.secondary_interfaces.iter())
+            {
+                if matches!(iface.ip, IpAddr::V4(_)) && seen_v4.insert(iface.ip) {
+                    let prefix = if iface.prefix_len == 0 {
+                        24
+                    } else {
+                        iface.prefix_len.min(32)
+                    };
+                    builder = builder
+                        .bind_addr_with_opts(
+                            SocketAddr::new(iface.ip, 0),
+                            BindOpts::default()
+                                .set_prefix_len(prefix)
+                                .set_is_default_route(false)
+                                .set_is_required(false),
+                        )
+                        .map_err(|e| format!("绑定备选 IPv4 网卡 {} 失败: {e}", iface.ip))?;
+                }
+            }
+
+            let primary_prefix = if primary.prefix_len == 0 {
+                24
+            } else {
+                primary.prefix_len.min(32)
+            };
+            builder = builder
+                .bind_addr_with_opts(
+                    SocketAddr::new(primary.ip, 0),
+                    BindOpts::default()
+                        .set_prefix_len(primary_prefix)
+                        .set_is_default_route(true)
+                        .set_is_required(false),
+                )
+                .map_err(|e| format!("绑定主物理 IPv4 网卡 {} 失败: {e}", primary.ip))?;
+            bound_label = Some(format!("{} ({})", primary.name, primary.ip));
+        } else {
+            builder = builder
+                .bind_addr("0.0.0.0:0")
+                .map_err(|e| format!("绑定 IPv4 通配符地址失败: {e}"))?;
+        }
+    }
+
+    if net_cfg.ipv6_enabled {
+        if let Some(primary6) = &plan.primary_ipv6 {
+            builder = builder
+                .bind_addr_with_opts(
+                    SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0),
+                    BindOpts::default()
+                        .set_prefix_len(128)
+                        .set_is_default_route(false)
+                        .set_is_required(false),
+                )
+                .map_err(|e| format!("绑定 IPv6 Loopback 失败: {e}"))?;
+
+            let prefix6 = if primary6.prefix_len == 0 {
+                64
+            } else {
+                primary6.prefix_len.min(128)
+            };
+            builder = builder
+                .bind_addr_with_opts(
+                    SocketAddr::new(primary6.ip, 0),
+                    BindOpts::default()
+                        .set_prefix_len(prefix6)
+                        .set_is_default_route(true)
+                        .set_is_required(false),
+                )
+                .map_err(|e| format!("绑定主物理 IPv6 网卡 {} 失败: {e}", primary6.ip))?;
+            if bound_label.is_none() {
+                bound_label = Some(format!("{} ({})", primary6.name, primary6.ip));
+            }
+        } else {
+            builder = builder
+                .bind_addr_with_opts("[::]:0", BindOpts::default().set_is_required(false))
+                .map_err(|e| format!("绑定 IPv6 通配符地址失败: {e}"))?;
+        }
+    }
+
+    Ok((builder, bound_label))
 }
 
 fn build_quic_transport_config(net_cfg: &NetworkConfig) -> QuicTransportConfig {
@@ -104,6 +255,9 @@ struct RunningState {
     device_name: String,
     capabilities: CapabilityManifest,
     net_cfg: NetworkConfig,
+    excluded_ips: Arc<HashSet<IpAddr>>,
+    proxy_bypass_active: bool,
+    bound_physical_nic: Option<String>,
     connections: HashMap<usize, PeerConnection>,
 }
 
@@ -135,6 +289,11 @@ impl NetworkEngine {
     ) -> Result<DeviceIdentity> {
         self.shutdown().await;
 
+        let proxy_report = apply_process_proxy_policy(net_cfg.proxy_mode);
+        let net_plan = probe_direct_network_plan();
+        let excluded_ips = Arc::new(net_plan.excluded_ips.clone());
+        let proxy_bypass_active = net_cfg.proxy_mode == ProxyMode::Direct;
+
         let app_cfg = rd_core::AppConfig {
             network: net_cfg.clone(),
             security: sec_cfg,
@@ -143,57 +302,126 @@ impl NetworkEngine {
         let policy = app_cfg.effective_policy();
         let relay_mode = build_relay_mode(&policy)?;
 
-        // Always start from Minimal or N0 per spec section 4.1
-        let mut builder = match policy.mode {
-            NetworkMode::Auto => {
-                let mut b = Endpoint::builder(presets::Minimal);
-                if policy.official_discovery_active {
-                    b = b
-                        .address_lookup(PkarrPublisher::n0_dns())
-                        .address_lookup(PkarrResolver::n0_dns())
-                        .address_lookup(DnsAddressLookup::n0_dns());
+        let build_endpoint = |use_physical_bind: bool| -> Result<(iroh::endpoint::Builder, Option<String>)> {
+            let mut builder = match policy.mode {
+                NetworkMode::Auto => {
+                    let mut b = Endpoint::builder(presets::Minimal);
+                    if policy.official_discovery_active {
+                        b = b
+                            .address_lookup(PkarrPublisher::n0_dns())
+                            .address_lookup(PkarrResolver::n0_dns())
+                            .address_lookup(DnsAddressLookup::n0_dns());
+                    }
+                    b
                 }
-                b
+                NetworkMode::LanOnly => Endpoint::builder(presets::Minimal)
+                    .portmapper_config(PortmapperConfig::Disabled),
+                NetworkMode::Private | NetworkMode::DirectOnly => Endpoint::builder(presets::Minimal),
+            };
+
+            // Filter out proxy TUN (198.18.0.0/15), APIPA (169.254.0.0/16), and virtual noise NICs
+            builder = builder.addr_filter(build_addr_filter(policy.mode, excluded_ips.clone()));
+
+            if !policy.portmapper_enabled {
+                builder = builder.portmapper_config(PortmapperConfig::Disabled);
             }
-            NetworkMode::LanOnly => Endpoint::builder(presets::Minimal)
-                .portmapper_config(PortmapperConfig::Disabled)
-                .addr_filter(lan_only_addr_filter()),
-            NetworkMode::Private | NetworkMode::DirectOnly => Endpoint::builder(presets::Minimal),
+
+            if net_cfg.proxy_mode == ProxyMode::SystemEnv
+                && policy.mode != NetworkMode::LanOnly
+            {
+                builder = builder.proxy_from_env();
+            } else if net_cfg.proxy_mode == ProxyMode::Direct
+                && policy.mode != NetworkMode::LanOnly
+            {
+                // Defeat local proxy TUN port-53 Fake-IP hijacking via anti-Fake-IP DoT resolver
+                builder = builder.dns_resolver(build_direct_dns_resolver(net_plan.proxy_tun_detected));
+            }
+
+            builder = builder
+                .secret_key(secret_key.clone())
+                .alpns(vec![ALPN.to_vec()])
+                .relay_mode(relay_mode.clone())
+                .transport_config(build_quic_transport_config(&net_cfg));
+
+            let mut bound_nic: Option<String> = None;
+            if use_physical_bind
+                && net_cfg.proxy_mode == ProxyMode::Direct
+                && net_plan.proxy_tun_detected
+                && (net_plan.primary_ipv4.is_some() || net_plan.primary_ipv6.is_some())
+            {
+                match apply_physical_nic_bindings(builder, &net_cfg, &net_plan) {
+                    Ok((b, nic)) => {
+                        builder = b;
+                        bound_nic = nic;
+                    }
+                    Err(err_msg) => {
+                        return Err(RdError::Network(err_msg));
+                    }
+                }
+            } else if !net_cfg.ipv6_enabled && net_cfg.ipv4_enabled {
+                builder = builder
+                    .clear_ip_transports()
+                    .bind_addr("0.0.0.0:0")
+                    .map_err(|e| RdError::Network(format!("绑定 IPv4 地址失败: {e}")))?;
+            } else if !net_cfg.ipv4_enabled && net_cfg.ipv6_enabled {
+                builder = builder
+                    .clear_ip_transports()
+                    .bind_addr("[::]:0")
+                    .map_err(|e| RdError::Network(format!("绑定 IPv6 地址失败: {e}")))?;
+            }
+            Ok((builder, bound_nic))
         };
 
-        if !policy.portmapper_enabled {
-            builder = builder.portmapper_config(PortmapperConfig::Disabled);
-        }
+        let prefer_physical_bind = net_cfg.proxy_mode == ProxyMode::Direct
+            && net_plan.proxy_tun_detected
+            && (net_plan.primary_ipv4.is_some() || net_plan.primary_ipv6.is_some());
 
-        if net_cfg.proxy_mode == ProxyMode::SystemEnv
-            && policy.mode != NetworkMode::LanOnly
-        {
-            builder = builder.proxy_from_env();
-        }
-
-        builder = builder
-            .secret_key(secret_key)
-            .alpns(vec![ALPN.to_vec()])
-            .relay_mode(relay_mode)
-            .transport_config(build_quic_transport_config(&net_cfg));
-
-        // Respect IPv4/IPv6 preferences via explicit bind addresses if one family is disabled
-        if !net_cfg.ipv6_enabled && net_cfg.ipv4_enabled {
-            builder = builder
-                .clear_ip_transports()
-                .bind_addr("0.0.0.0:0")
-                .map_err(|e| RdError::Network(format!("绑定 IPv4 地址失败: {e}")))?;
-        } else if !net_cfg.ipv4_enabled && net_cfg.ipv6_enabled {
-            builder = builder
-                .clear_ip_transports()
-                .bind_addr("[::]:0")
-                .map_err(|e| RdError::Network(format!("绑定 IPv6 地址失败: {e}")))?;
-        }
-
-        let endpoint = builder
-            .bind()
-            .await
-            .map_err(|e| RdError::Network(format!("启动 Iroh Endpoint 失败: {e}")))?;
+        let (endpoint, bound_physical_nic) = if prefer_physical_bind {
+            match build_endpoint(true) {
+                Ok((builder, nic)) => match builder.bind().await {
+                    Ok(ep) => {
+                        info!(
+                            bound_nic = ?nic,
+                            proxy_tuns = ?net_plan.proxy_tun_names,
+                            cleared_env_proxy = ?proxy_report.env_vars_cleared,
+                            "NetworkEngine bound directly to physical NIC to bypass proxy TUN"
+                        );
+                        (ep, nic)
+                    }
+                    Err(e) => {
+                        warn!(
+                            error = %e,
+                            "physical NIC direct bind failed; falling back to standard bind"
+                        );
+                        let (fallback_builder, _) = build_endpoint(false)?;
+                        let ep = fallback_builder
+                            .bind()
+                            .await
+                            .map_err(|fe| RdError::Network(format!("启动 Iroh Endpoint 失败: {fe}")))?;
+                        (ep, None)
+                    }
+                },
+                Err(e) => {
+                    warn!(
+                        error = %e,
+                        "physical NIC bind configuration failed; falling back to standard bind"
+                    );
+                    let (fallback_builder, _) = build_endpoint(false)?;
+                    let ep = fallback_builder
+                        .bind()
+                        .await
+                        .map_err(|fe| RdError::Network(format!("启动 Iroh Endpoint 失败: {fe}")))?;
+                    (ep, None)
+                }
+            }
+        } else {
+            let (builder, nic) = build_endpoint(false)?;
+            let ep = builder
+                .bind()
+                .await
+                .map_err(|e| RdError::Network(format!("启动 Iroh Endpoint 失败: {e}")))?;
+            (ep, nic)
+        };
 
         let discovery = if policy.lan_discovery_active {
             match LanDiscoveryHandle::start_on_endpoint(
@@ -231,6 +459,9 @@ impl NetworkEngine {
             device_name,
             capabilities,
             net_cfg,
+            excluded_ips,
+            proxy_bypass_active,
+            bound_physical_nic,
             connections: HashMap::new(),
         });
 
@@ -269,17 +500,26 @@ impl NetworkEngine {
         let st = guard
             .as_ref()
             .ok_or_else(|| RdError::Network("网络引擎尚未启动".into()))?;
-        let mut addr = st.endpoint.addr();
-        if st.net_cfg.mode == NetworkMode::LanOnly {
-            let lan_only: Vec<TransportAddr> = addr
-                .ip_addrs()
-                .filter(|sa| is_lan_candidate(sa))
-                .copied()
-                .map(TransportAddr::Ip)
-                .collect();
-            addr = EndpointAddr::from_parts(addr.id, lan_only);
+        let raw = st.endpoint.addr();
+        let mut parts: Vec<TransportAddr> = Vec::new();
+        if !matches!(
+            st.net_cfg.mode,
+            NetworkMode::LanOnly | NetworkMode::DirectOnly
+        ) {
+            for r in raw.relay_urls() {
+                parts.push(TransportAddr::Relay(r.clone()));
+            }
         }
-        Ok(addr)
+        for sa in raw.ip_addrs() {
+            if !is_allowed_direct_ip(sa.ip(), &st.excluded_ips) {
+                continue;
+            }
+            if st.net_cfg.mode == NetworkMode::LanOnly && !is_lan_candidate(sa) {
+                continue;
+            }
+            parts.push(TransportAddr::Ip(*sa));
+        }
+        Ok(EndpointAddr::from_parts(raw.id, parts))
     }
 
     pub fn list_lan_peers(&self) -> Vec<LanPeer> {
@@ -292,7 +532,7 @@ impl NetworkEngine {
 
     /// Connects to remote endpoint after full TLS 1.3 / QUIC handshake (no business 0-RTT).
     pub async fn connect(&self, target: EndpointConnectTarget) -> Result<PeerConnection> {
-        let (ep, timeout_ms, mode) = {
+        let (ep, timeout_ms, mode, lan_peers) = {
             let guard = self.state.lock();
             let st = guard
                 .as_ref()
@@ -301,27 +541,62 @@ impl NetworkEngine {
                 st.endpoint.clone(),
                 st.net_cfg.connection_timeout_ms.max(2000),
                 st.net_cfg.mode,
+                st.discovery.list(),
             )
         };
 
-        let mut addr = target.into_endpoint_addr();
-        let expected_id = addr.id;
-        if mode == NetworkMode::LanOnly {
-            let filtered: Vec<TransportAddr> = addr
-                .ip_addrs()
-                .filter(|sa| is_lan_candidate(sa))
-                .copied()
-                .map(TransportAddr::Ip)
-                .collect();
-            addr = EndpointAddr::from_parts(expected_id, filtered);
-        } else if mode == NetworkMode::DirectOnly {
-            let filtered: Vec<TransportAddr> = addr
-                .ip_addrs()
-                .copied()
-                .map(TransportAddr::Ip)
-                .collect();
-            addr = EndpointAddr::from_parts(expected_id, filtered);
+        let raw_addr = target.into_endpoint_addr();
+        let expected_id = raw_addr.id;
+        let expected_id_str = expected_id.to_string();
+        let empty_excluded = HashSet::new();
+
+        let mut parts: Vec<TransportAddr> = Vec::new();
+        let mut seen_ips: HashSet<SocketAddr> = HashSet::new();
+
+        if !matches!(mode, NetworkMode::LanOnly | NetworkMode::DirectOnly) {
+            for r in raw_addr.relay_urls() {
+                parts.push(TransportAddr::Relay(r.clone()));
+            }
         }
+        for sa in raw_addr.ip_addrs() {
+            if !is_allowed_direct_ip(sa.ip(), &empty_excluded) {
+                continue;
+            }
+            if mode == NetworkMode::LanOnly && !is_lan_candidate(sa) {
+                continue;
+            }
+            if seen_ips.insert(*sa) {
+                parts.push(TransportAddr::Ip(*sa));
+            }
+        }
+
+        // Automatically enrich bare EndpointId / invite with LAN mDNS direct addresses when discovered
+        if let Some(peer) = lan_peers.iter().find(|p| p.endpoint_id == expected_id_str) {
+            let mut merged = 0usize;
+            for s in &peer.direct_addrs {
+                if let Ok(sa) = s.parse::<SocketAddr>() {
+                    if !is_allowed_direct_ip(sa.ip(), &empty_excluded) {
+                        continue;
+                    }
+                    if mode == NetworkMode::LanOnly && !is_lan_candidate(&sa) {
+                        continue;
+                    }
+                    if seen_ips.insert(sa) {
+                        parts.push(TransportAddr::Ip(sa));
+                        merged += 1;
+                    }
+                }
+            }
+            if merged > 0 {
+                info!(
+                    endpoint_id = %expected_id_str,
+                    merged_lan_addrs = merged,
+                    "merged LAN mDNS direct addresses for faster direct connect"
+                );
+            }
+        }
+
+        let addr = EndpointAddr::from_parts(expected_id, parts);
 
         let conn: Connection = tokio::time::timeout(
             Duration::from_millis(timeout_ms),
@@ -408,6 +683,9 @@ impl NetworkEngine {
             &mode_label,
             st.net_cfg.lan_discovery,
             lan_peers.len(),
+            st.net_cfg.quic.datagram_enabled,
+            st.proxy_bypass_active,
+            st.bound_physical_nic.clone(),
         ))
     }
 
@@ -435,6 +713,49 @@ impl NetworkEngine {
 mod tests {
     use super::*;
     use rd_core::CapabilityManifest;
+
+    #[test]
+    fn addr_filter_rejects_proxy_tun_apipa_and_excluded_ips() {
+        let mut excluded = HashSet::new();
+        excluded.insert(IpAddr::V4(Ipv4Addr::new(172, 30, 192, 1)));
+        let excluded = Arc::new(excluded);
+
+        assert!(!is_allowed_direct_ip(
+            IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1)),
+            &excluded
+        ));
+        assert!(!is_allowed_direct_ip(
+            IpAddr::V4(Ipv4Addr::new(198, 19, 12, 34)),
+            &excluded
+        ));
+        assert!(!is_allowed_direct_ip(
+            IpAddr::V4(Ipv4Addr::new(169, 254, 173, 86)),
+            &excluded
+        ));
+        assert!(!is_allowed_direct_ip(
+            IpAddr::V4(Ipv4Addr::new(172, 30, 192, 1)),
+            &excluded
+        ));
+        assert!(is_allowed_direct_ip(
+            IpAddr::V4(Ipv4Addr::new(192, 168, 50, 18)),
+            &excluded
+        ));
+        assert!(is_allowed_direct_ip(
+            IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
+            &excluded
+        ));
+        assert!(is_allowed_direct_ip(
+            IpAddr::V4(Ipv4Addr::new(172, 16, 3, 23)),
+            &excluded
+        ));
+
+        let apipa: SocketAddr = "169.254.1.2:4433".parse().unwrap();
+        let tun: SocketAddr = "198.18.0.1:4433".parse().unwrap();
+        let lan: SocketAddr = "192.168.50.18:4433".parse().unwrap();
+        assert!(!is_lan_candidate(&apipa));
+        assert!(!is_lan_candidate(&tun));
+        assert!(is_lan_candidate(&lan));
+    }
 
     #[tokio::test]
     async fn dual_instance_iroh_lan_only_connects_and_exchanges_stream_and_datagram() {

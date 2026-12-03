@@ -169,11 +169,11 @@ export const DevicesPage: React.FC = () => {
                   {peer.endpoint_id}
                 </div>
                 <div className="font-mono text-[10px] text-slate-400 truncate">
-                  {peer.addrs.slice(0, 2).join(", ") || "自动解析中"}
+                  {(peer.direct_addrs ?? []).slice(0, 2).join(", ") || "自动解析中"}
                 </div>
                 <button
                   disabled={connectingId === peer.endpoint_id}
-                  onClick={() => handleConnect(peer.endpoint_id, peer.addrs)}
+                  onClick={() => handleConnect(peer.endpoint_id, peer.direct_addrs ?? [])}
                   className="w-full py-1.5 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold text-xs flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
                 >
                   <Play className="w-3.5 h-3.5" />

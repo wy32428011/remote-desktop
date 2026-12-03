@@ -247,4 +247,13 @@ mod tests {
         assert!(!guard.allow_absolute_motion(2, 15));
         assert!(guard.allow_absolute_motion(2, 21));
     }
+
+    #[test]
+    fn input_injector_lifecycle_starts_and_releases_cleanly() {
+        let mut inj = create_input_injector();
+        assert_eq!(inj.active_pressed_count(), 0);
+        // Releasing with zero held inputs must succeed synchronously without injecting OS keys
+        assert!(inj.release_all_inputs().is_ok());
+        drop(inj);
+    }
 }

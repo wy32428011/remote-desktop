@@ -16,12 +16,19 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 anyhow.workspace = true
+futures-util.workspace = true
+hex.workspace = true
 parking_lot.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+semver.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tauri = { version = "2", features = [] }
 tokio.workspace = true
 tracing.workspace = true
+url.workspace = true
 
 rd-core = { path = "../../../crates/rd-core" }
 rd-network = { path = "../../../crates/rd-network" }

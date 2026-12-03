@@ -148,6 +148,13 @@ jobs:
             --changelog "CHANGELOG.md"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+          if (-not (Test-Path "release-artifacts/latest.json")) {
+            throw "Update manifest release-artifacts/latest.json was not generated"
+          }
+          if (-not (Test-Path "release-artifacts/SHA256SUMS.txt")) {
+            throw "Checksum manifest release-artifacts/SHA256SUMS.txt was not generated"
+          }
+
       - name: Commit version bump, push tag, and publish GitHub Release
         if: steps.plan.outputs.should_release == 'true'
         shell: pwsh
@@ -194,5 +201,5 @@ jobs:
             throw "No release assets found in release-artifacts/"
           }
 
-          gh release create "$tag" @assets --title "RemoteDesktop $tag" --notes-file "release-notes.md"
+          gh release create "$tag" @assets --latest --title "RemoteDesktop $tag" --notes-file "release-notes.md"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

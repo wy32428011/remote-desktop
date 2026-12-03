@@ -76,6 +76,7 @@ pub struct VideoRxPipeline {
     last_observed_reassembler_drops: u64,
     config_applied_at: Option<Instant>,
     last_kf_req_at: Option<Instant>,
+    awaiting_idr_attempts: u32,
     last_report_at: Instant,
     fps_window: VecDeque<(Instant, usize)>,
     stats: VideoRxStats,
@@ -95,6 +96,7 @@ impl VideoRxPipeline {
             last_observed_reassembler_drops: 0,
             config_applied_at: None,
             last_kf_req_at: None,
+            awaiting_idr_attempts: 0,
             last_report_at: Instant::now(),
             fps_window: VecDeque::with_capacity(180),
             stats: VideoRxStats::default(),
@@ -137,6 +139,7 @@ impl VideoRxPipeline {
         self.last_complete_frame_id = 0;
         self.config_applied_at = Some(Instant::now());
         self.last_kf_req_at = None;
+        self.awaiting_idr_attempts = 0;
 
         pb::VideoConfigAck {
             config_id,
@@ -220,6 +223,7 @@ impl VideoRxPipeline {
 
         if is_keyframe {
             self.waiting_for_idr = false;
+            self.awaiting_idr_attempts = 0;
             self.last_complete_frame_id = reassembled.frame_id;
         } else {
             let broken_chain = self.waiting_for_idr
@@ -298,13 +302,28 @@ impl VideoRxPipeline {
             return self.maybe_request_keyframe("periodic_fragment_expire");
         }
         // If we are still waiting for an initial/recovery IDR after applying a VideoConfig,
-        // actively request one so a static host screen or lost initial IDR never stays black.
+        // request the first refresh after 450ms and apply exponential backoff (1500ms -> 3000ms)
+        // for subsequent retries so slow/relay paths never suffer RequestKeyframe storms.
         if self.waiting_for_idr
             && self
                 .config_applied_at
                 .is_some_and(|t| t.elapsed() >= Duration::from_millis(450))
         {
-            return self.maybe_request_keyframe("awaiting_idr_timeout");
+            let backoff = match self.awaiting_idr_attempts {
+                0 => Duration::ZERO,
+                1 => Duration::from_millis(1500),
+                _ => Duration::from_millis(3000),
+            };
+            let due = self
+                .last_kf_req_at
+                .map(|t| now.duration_since(t) >= backoff)
+                .unwrap_or(true);
+            if due {
+                if let Some(req) = self.maybe_request_keyframe("awaiting_idr_timeout") {
+                    self.awaiting_idr_attempts = self.awaiting_idr_attempts.saturating_add(1);
+                    return Some(req);
+                }
+            }
         }
         None
     }
@@ -315,6 +334,7 @@ impl VideoRxPipeline {
         decode_time_ms: f64,
         decode_queue_depth: u32,
         estimated_e2e_ms: f64,
+        packet_loss_rate: f64,
     ) -> Option<pb::ReceiverReport> {
         let now = Instant::now();
         if now.duration_since(self.last_report_at) < self.cfg.receiver_report_interval {
@@ -331,7 +351,7 @@ impl VideoRxPipeline {
             rx_fps: self.stats.rx_fps,
             render_fps,
             frame_loss_rate: self.stats.frame_loss_rate,
-            packet_loss_rate: 0.0,
+            packet_loss_rate: packet_loss_rate.clamp(0.0, 1.0),
             goodput_kbps: self.stats.goodput_kbps,
             decode_time_ms,
             decode_queue_depth,
@@ -341,5 +361,50 @@ impl VideoRxPipeline {
 
     pub fn stats(&self) -> VideoRxStats {
         self.stats.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn awaiting_idr_uses_backoff_and_receiver_report_records_packet_loss() {
+        let mut rx = VideoRxPipeline::new(VideoRxConfig {
+            receiver_report_interval: Duration::ZERO,
+            ..Default::default()
+        });
+        let ack = rx.apply_video_config(
+            pb::VideoConfig {
+                config_id: 1,
+                codec: "h264".into(),
+                width: 1280,
+                height: 720,
+                fps: 30,
+                bitrate_kbps: 1500,
+                ..Default::default()
+            },
+            1,
+            "test-dec",
+            true,
+        );
+        assert!(ack.accepted);
+        // Immediately after config_applied_at, tick() must NOT spam awaiting_idr_timeout
+        assert!(rx.tick().is_none());
+
+        // Simulate 900ms elapsed without IDR -> first request allowed
+        rx.config_applied_at = Some(Instant::now() - Duration::from_millis(900));
+        let first = rx.tick();
+        assert!(first.is_some());
+        assert_eq!(rx.awaiting_idr_attempts, 1);
+
+        // Immediately after first request, backoff (1500ms) suppresses duplicate storm
+        assert!(rx.tick().is_none());
+
+        // ReceiverReport preserves real packet_loss_rate passed from PathSnapshot
+        let rep = rx
+            .maybe_build_receiver_report(30.0, 2.5, 0, 12.0, 0.045)
+            .expect("receiver report");
+        assert!((rep.packet_loss_rate - 0.045).abs() < 1e-6);
     }
 }

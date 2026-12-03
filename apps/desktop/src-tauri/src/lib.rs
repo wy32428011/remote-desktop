@@ -1,3 +1,5 @@
+mod updater;
+
 use rd_core::{
     AppConfig, CapabilityManifest, DeviceIdentity, DisplayInfo, SessionPermissions, TrustStatus,
 };
@@ -17,9 +19,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tracing::{info, warn};
+use updater::{
+    parse_release_version, validate_release_page_url, UpdateManager, UpdateStateSnapshot,
+    DEFAULT_RELEASES_PAGE_URL,
+};
 
 struct AppState {
     node: Arc<RemoteDesktopNode>,
+    updater: Arc<UpdateManager>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -444,6 +451,67 @@ async fn reset_device_identity(state: State<'_, AppState>) -> Result<DeviceIdent
     state.node.reset_device_identity().await.map_err(map_err)
 }
 
+#[tauri::command]
+fn get_update_state(state: State<'_, AppState>) -> UpdateStateSnapshot {
+    state.updater.snapshot()
+}
+
+#[tauri::command]
+async fn check_for_updates(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    manual: Option<bool>,
+) -> Result<UpdateStateSnapshot, String> {
+    let cfg = state.node.get_config();
+    state
+        .updater
+        .check_for_updates(&app, &cfg, manual.unwrap_or(true))
+        .await
+}
+
+#[tauri::command]
+async fn download_and_install_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    state
+        .updater
+        .download_and_install(&app, &state.node)
+        .await
+}
+
+#[tauri::command]
+async fn skip_update_version(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    version: String,
+) -> Result<UpdateStateSnapshot, String> {
+    let normalized = if version.trim().is_empty() {
+        String::new()
+    } else {
+        parse_release_version(&version)
+            .map_err(map_err)?
+            .to_string()
+    };
+    let mut cfg = state.node.get_config();
+    cfg.application.skipped_update_version = normalized;
+    let saved = state.node.update_config(cfg).await.map_err(map_err)?;
+    Ok(state
+        .updater
+        .sync_skipped_version(Some(&app), &saved.application.skipped_update_version))
+}
+
+#[tauri::command]
+fn open_release_page(url: Option<String>) -> Result<(), String> {
+    let target = url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_RELEASES_PAGE_URL);
+    let validated = validate_release_page_url(target).map_err(map_err)?;
+    rd_platform_windows::sysinfo::open_https_url(validated.as_str()).map_err(map_err)
+}
+
 fn emit_session_snapshot(app: &AppHandle, snap: SessionSnapshot) {
     let _ = app.emit("session:snapshot", snap);
 }
@@ -458,6 +526,7 @@ pub fn run() {
             let _ = std::fs::create_dir_all(&data_dir);
 
             let node = Arc::new(RemoteDesktopNode::open(&data_dir, None)?);
+            let updater = Arc::new(UpdateManager::new(data_dir.clone()));
             let cfg = node.get_config();
             init_logging(
                 &data_dir.join("logs"),
@@ -465,7 +534,14 @@ pub fn run() {
                 cfg.logging.max_file_size_mb,
                 cfg.logging.max_files,
             );
-            info!(data_dir = %data_dir.display(), "RemoteDesktop desktop console starting");
+            let proxy_report = rd_network::apply_process_proxy_policy(cfg.network.proxy_mode);
+            info!(
+                data_dir = %data_dir.display(),
+                proxy_mode = ?proxy_report.mode,
+                env_proxy_detected = proxy_report.env_proxy_detected_originally,
+                cleared_proxy_vars = ?proxy_report.env_vars_cleared,
+                "RemoteDesktop desktop console starting"
+            );
 
             let app_handle = app.handle().clone();
             let node_start = Arc::clone(&node);
@@ -516,7 +592,26 @@ pub fn run() {
                 }
             });
 
-            app.manage(AppState { node });
+            // Background startup update check (silent, honors lan_only and auto_check_updates)
+            if cfg.application.auto_check_updates && cfg.network.mode != rd_core::NetworkMode::LanOnly
+            {
+                let app_upd = app.handle().clone();
+                let node_upd = Arc::clone(&node);
+                let updater_bg = Arc::clone(&updater);
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+                    let current_cfg = node_upd.get_config();
+                    if current_cfg.application.auto_check_updates
+                        && current_cfg.network.mode != rd_core::NetworkMode::LanOnly
+                    {
+                        let _ = updater_bg
+                            .check_for_updates(&app_upd, &current_cfg, false)
+                            .await;
+                    }
+                });
+            }
+
+            app.manage(AppState { node, updater });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -557,6 +652,11 @@ pub fn run() {
             get_config,
             update_config,
             reset_device_identity,
+            get_update_state,
+            check_for_updates,
+            download_and_install_update,
+            skip_update_version,
+            open_release_page,
         ])
         .run(tauri::generate_context!())
         .expect("error while running RemoteDesktop Tauri application");

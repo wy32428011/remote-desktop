@@ -2,6 +2,7 @@ import React from "react";
 import { AlertCircle, CheckCircle2, Info, X, AlertTriangle } from "lucide-react";
 import { AuthPromptModal } from "./components/AuthPromptModal";
 import { Sidebar } from "./components/Sidebar";
+import { UpdateModal } from "./components/UpdateModal";
 import { useBackendEvents } from "./hooks/useBackendEvents";
 import { DevicesPage } from "./pages/DevicesPage";
 import { DiagnosticsPage } from "./pages/DiagnosticsPage";
@@ -47,6 +48,7 @@ export const App: React.FC = () => {
 
       <main className="flex-1 overflow-y-auto px-6 py-5">{renderPage()}</main>
 
+      <UpdateModal />
       <AuthPromptModal />
 
       {toasts.length > 0 && (

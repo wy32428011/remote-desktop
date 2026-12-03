@@ -1,6 +1,6 @@
 import React from "react";
 import { Cpu, Gauge, Network, ShieldCheck } from "lucide-react";
-import type { TelemetrySnapshot } from "../types";
+import type { SessionRole, TelemetrySnapshot } from "../types";
 
 const MetricBox: React.FC<{
   label: string;
@@ -25,9 +25,10 @@ const MetricBox: React.FC<{
   );
 };
 
-export const PerformanceMonitor: React.FC<{ telemetry: TelemetrySnapshot | null }> = ({
-  telemetry,
-}) => {
+export const PerformanceMonitor: React.FC<{
+  telemetry: TelemetrySnapshot | null;
+  role?: SessionRole;
+}> = ({ telemetry, role }) => {
   if (!telemetry) {
     return null;
   }
@@ -35,6 +36,28 @@ export const PerformanceMonitor: React.FC<{ telemetry: TelemetrySnapshot | null 
     telemetry.missing_fields.length > 0
       ? `当前端未产生样本字段: ${telemetry.missing_fields.join(", ")}`
       : "全链路遥测字段完整在线";
+
+  const isController = role === "controller";
+  const rxFps = telemetry.rx_fps ?? 0;
+  const fpsLabel = isController ? "接收 / 渲染 FPS" : "采集 / 编码 / 渲染 FPS";
+  const fpsValue = isController
+    ? `${rxFps.toFixed(0)} / ${telemetry.render_fps.toFixed(0)}`
+    : `${telemetry.capture_fps.toFixed(0)} / ${telemetry.encode_fps.toFixed(0)} / ${telemetry.render_fps.toFixed(0)}`;
+
+  let fpsSub: string | undefined;
+  let fpsTone: "cyan" | "emerald" | "amber" | "slate" = "slate";
+  if (isController && telemetry.connected) {
+    if (telemetry.frames_decoded === 0) {
+      fpsSub = "等待首帧关键帧 (IDR)...";
+      fpsTone = "amber";
+    } else if (telemetry.render_fps < 0.5) {
+      fpsSub = `静态画面（已渲染 ${telemetry.frames_decoded} 帧）`;
+      fpsTone = "emerald";
+    } else {
+      fpsSub = "实时画面渲染中";
+      fpsTone = "cyan";
+    }
+  }
 
   return (
     <div className="console-card rounded-2xl p-4 space-y-3.5">
@@ -106,12 +129,13 @@ export const PerformanceMonitor: React.FC<{ telemetry: TelemetrySnapshot | null 
 
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
         <MetricBox
-          label="采集 / 编码 / 渲染 FPS"
-          value={`${telemetry.capture_fps.toFixed(0)} / ${telemetry.encode_fps.toFixed(0)} / ${telemetry.render_fps.toFixed(0)}`}
-          tone="slate"
+          label={fpsLabel}
+          value={fpsValue}
+          sub={fpsSub}
+          tone={fpsTone}
         />
         <MetricBox
-          label="实时码率"
+          label={isController ? "实时接收吞吐" : "实时编码码率"}
           value={`${(telemetry.bitrate_kbps / 1000).toFixed(2)} Mbps`}
           tone="slate"
         />
@@ -122,8 +146,12 @@ export const PerformanceMonitor: React.FC<{ telemetry: TelemetrySnapshot | null 
           tone={telemetry.frame_loss_rate > 0.02 ? "amber" : "slate"}
         />
         <MetricBox
-          label="累计已编 / 已解帧"
-          value={`${telemetry.frames_encoded} / ${telemetry.frames_decoded}`}
+          label={isController ? "累计已解帧数" : "累计已编 / 已解帧"}
+          value={
+            isController
+              ? `${telemetry.frames_decoded}`
+              : `${telemetry.frames_encoded} / ${telemetry.frames_decoded}`
+          }
           tone="slate"
         />
       </div>

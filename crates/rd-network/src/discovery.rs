@@ -82,6 +82,10 @@ impl LanDiscoveryHandle {
                             .unwrap_or_else(|| (format!("Peer-{}", &id[..8.min(id.len())]), "unknown".into()));
                         let addrs: Vec<String> = endpoint_info
                             .ip_addrs()
+                            .filter(|sa: &&SocketAddr| {
+                                !rd_platform_windows::network::is_proxy_tun_ip(sa.ip())
+                                    && !rd_platform_windows::network::is_apipa_or_invalid_ip(sa.ip())
+                            })
                             .map(|sa: &SocketAddr| sa.to_string())
                             .collect();
                         peers_bg.write().insert(

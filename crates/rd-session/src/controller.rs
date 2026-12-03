@@ -806,6 +806,31 @@ async fn send_controller_session_start(
     Ok(())
 }
 
+async fn send_reliable_input_frame(
+    conn: &PeerConnection,
+    kb: &mut SendStream,
+    session_epoch: u32,
+    cf: &ControlFrame,
+) -> bool {
+    if stream::send_control(kb, cf).await.is_ok() {
+        return true;
+    }
+    warn!("Channel 1 input stream write failed; attempting to reopen");
+    match conn
+        .open_channel_uni(ChannelId::KeyboardButton, session_epoch)
+        .await
+    {
+        Ok(new_s) => {
+            *kb = new_s;
+            stream::send_control(kb, cf).await.is_ok()
+        }
+        Err(e) => {
+            warn!(error = %e, "reopening Channel 1 input stream failed");
+            false
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn drive_single_controller_connection(
     core: Arc<SharedNodeCore>,
@@ -848,19 +873,21 @@ async fn drive_single_controller_connection(
         }
     });
 
-    // Reliable Input Sender Task (Channel 1 persistent uni stream + Channel 2 Datagram)
+    // Reliable Input Sender Task (Channel 1 persistent uni stream with auto-reopen + Channel 2 Datagram)
     let in_stop = Arc::clone(&conn_stop);
     let in_conn = conn.clone();
     let in_disp = Arc::clone(&disp_num_arc);
     let in_topo = Arc::clone(&topo_epoch);
     let in_rx = Arc::clone(&input_rx_shared);
+    let in_path_rx = path_watcher.receiver();
     let in_task = tokio::spawn(async move {
         let mut kb_send = match in_conn
             .open_channel_uni(ChannelId::KeyboardButton, session_epoch)
             .await
         {
             Ok(s) => s,
-            Err(_) => {
+            Err(err) => {
+                warn!(error = %err, "failed to open Channel 1 reliable input stream");
                 in_stop.store(true, Ordering::Relaxed);
                 return;
             }
@@ -884,15 +911,26 @@ async fn drive_single_controller_connection(
                     pointer_seq,
                     topology_epoch,
                 } => {
-                    let dg = PointerMotionDatagram {
-                        session_epoch,
-                        pointer_seq,
-                        topology_epoch,
-                        display_numeric_id,
-                        x_norm,
-                        y_norm,
+                    let ps = in_path_rx.borrow().clone();
+                    let prefer_reliable = ps.active_path_kind == PathKind::Relay
+                        || ps.packet_loss_rate > 0.02
+                        || in_conn.max_datagram_size().is_none();
+
+                    let sent_dg = if prefer_reliable {
+                        false
+                    } else {
+                        let dg = PointerMotionDatagram {
+                            session_epoch,
+                            pointer_seq,
+                            topology_epoch,
+                            display_numeric_id,
+                            x_norm,
+                            y_norm,
+                        };
+                        in_conn.send_datagram(dg.encode()).is_ok()
                     };
-                    if in_conn.send_datagram(dg.encode()).is_err()
+
+                    if !sent_dg
                         && last_abs_stream_fallback.elapsed() >= Duration::from_millis(16)
                     {
                         last_abs_stream_fallback = Instant::now();
@@ -911,7 +949,7 @@ async fn drive_single_controller_connection(
                             session_epoch,
                             &msg,
                         ) {
-                            if stream::send_control(&mut kb_send, &cf).await.is_err() {
+                            if !send_reliable_input_frame(&in_conn, &mut kb_send, session_epoch, &cf).await {
                                 break;
                             }
                         }
@@ -924,7 +962,7 @@ async fn drive_single_controller_connection(
                         session_epoch,
                         &pb::InputReset { reason },
                     ) {
-                        let _ = stream::send_control(&mut kb_send, &cf).await;
+                        let _ = send_reliable_input_frame(&in_conn, &mut kb_send, session_epoch, &cf).await;
                     }
                 }
                 other => {
@@ -940,7 +978,7 @@ async fn drive_single_controller_connection(
                             session_epoch,
                             &msg,
                         ) {
-                            if stream::send_control(&mut kb_send, &cf).await.is_err() {
+                            if !send_reliable_input_frame(&in_conn, &mut kb_send, session_epoch, &cf).await {
                                 break;
                             }
                         }
@@ -969,19 +1007,6 @@ async fn drive_single_controller_connection(
             }
 
             if let Some(vp) = handle_v.viewport.lock().as_ref() {
-                let st = vp.stats();
-                core_v.telemetry.record_decode_ms(st.decode_ms, st.render_ms);
-                core_v.telemetry.update_with(|t| {
-                    t.render_fps = st.render_fps;
-                    t.render_ms = Some(st.render_ms);
-                    t.decode_queue_depth = st.decode_queue_depth;
-                    t.frames_decoded = st.decoded_frames;
-                    t.frames_dropped = st.dropped_frames;
-                    t.codec_name = st.codec.clone();
-                    t.width = frame.width;
-                    t.height = frame.height;
-                    t.hardware_accelerated = st.zero_copy_gpu;
-                });
                 let need_kf = vp.push_frame(RenderFrameInput {
                     config_id: frame.config_id,
                     codec: frame.codec,
@@ -996,6 +1021,25 @@ async fn drive_single_controller_connection(
                 if need_kf {
                     kf_v.store(true, Ordering::Relaxed);
                 }
+                let st = vp.stats();
+                if st.decoded_frames > 0 && st.decode_ms > 0.0 {
+                    core_v.telemetry.record_decode_ms(st.decode_ms, st.render_ms);
+                }
+                core_v.telemetry.update_with(|t| {
+                    t.render_fps = st.render_fps;
+                    t.render_ms = Some(st.render_ms);
+                    t.decode_queue_depth = st.decode_queue_depth;
+                    t.frames_decoded = st.decoded_frames;
+                    t.frames_dropped = st.dropped_frames;
+                    t.codec_name = if st.codec.is_empty() {
+                        frame.codec.as_str().to_string()
+                    } else {
+                        st.codec.clone()
+                    };
+                    t.width = frame.width;
+                    t.height = frame.height;
+                    t.hardware_accelerated = st.zero_copy_gpu;
+                });
             } else {
                 core_v.telemetry.update_with(|t| {
                     t.frames_decoded += 1;
@@ -1073,7 +1117,7 @@ async fn drive_single_controller_connection(
                     let disp_fn = uni_dispatch.clone();
                     tokio::spawn(async move {
                         if let Ok(pkt) =
-                            rd_network::stream::recv_video_short_stream(recv, 4 * 1024 * 1024, Duration::from_secs(3))
+                            rd_network::stream::recv_video_short_stream(recv, 4 * 1024 * 1024, Duration::from_secs(6))
                                 .await
                         {
                             let out = rx_p.lock().on_incoming_packet(&pkt, true);
@@ -1199,7 +1243,7 @@ async fn drive_single_controller_connection(
                 if let Some(vp) = tick_handle.viewport.lock().as_ref() {
                     vp.set_path_badge(ps.active_path_kind.label());
                 }
-                tick_core.emit(SessionEvent::PathUpdated(ps));
+                tick_core.emit(SessionEvent::PathUpdated(ps.clone()));
             }
 
             if tick_kf.swap(false, Ordering::Relaxed) {
@@ -1216,7 +1260,7 @@ async fn drive_single_controller_connection(
                 }
             }
 
-            let maybe_rep = {
+            let (vp_stats, rx_stats, maybe_rep) = {
                 let vp_stats = tick_handle.viewport.lock().as_ref().map(|v| v.stats());
                 let (rfps, dec_ms, qdepth) = vp_stats
                     .as_ref()
@@ -1233,8 +1277,56 @@ async fn drive_single_controller_connection(
                         let _ = tick_ctrl.try_send(cf);
                     }
                 }
-                rxp.maybe_build_receiver_report(rfps, dec_ms, qdepth, 0.0)
+                let est_e2e_ms = ps.selected_rtt_ms.unwrap_or(0.0) as f64 * 0.5 + dec_ms;
+                let rep = rxp.maybe_build_receiver_report(
+                    rfps,
+                    dec_ms,
+                    qdepth,
+                    est_e2e_ms,
+                    ps.packet_loss_rate as f64,
+                );
+                let rxs = rxp.stats();
+                (vp_stats, rxs, rep)
             };
+
+            // Continuously synchronize live decode/render/RX metrics into TelemetryHub every 250ms
+            // so FPS, bitrate, and decoded_frames stay accurate even between frame bursts.
+            if let Some(st) = &vp_stats {
+                if st.decoded_frames > 0 && (st.decode_ms > 0.0 || st.render_ms > 0.0) {
+                    tick_core.telemetry.record_decode_ms(st.decode_ms, st.render_ms);
+                }
+            }
+            tick_core.telemetry.update_with(|t| {
+                t.rx_fps = rx_stats.rx_fps as f32;
+                t.bitrate_kbps = rx_stats.goodput_kbps.round() as u32;
+                t.frame_loss_rate = rx_stats.frame_loss_rate as f32;
+                t.packet_loss_rate = ps.packet_loss_rate;
+                if let Some(st) = &vp_stats {
+                    t.render_fps = st.render_fps;
+                    if st.decoded_frames > 0 {
+                        t.render_ms = Some(st.render_ms);
+                    }
+                    t.decode_queue_depth = st.decode_queue_depth;
+                    t.frames_decoded = st.decoded_frames;
+                    t.frames_dropped = st.dropped_frames
+                        + rx_stats.dropped_incomplete_frames
+                        + rx_stats.dropped_ref_chain_frames;
+                    t.hardware_accelerated = st.zero_copy_gpu;
+                    if !st.codec.is_empty() {
+                        t.codec_name = st.codec.clone();
+                    }
+                    if st.width > 0 {
+                        t.width = st.width;
+                    }
+                    if st.height > 0 {
+                        t.height = st.height;
+                    }
+                } else {
+                    t.render_fps = rx_stats.rx_fps as f32;
+                    t.frames_dropped =
+                        rx_stats.dropped_incomplete_frames + rx_stats.dropped_ref_chain_frames;
+                }
+            });
             if let Some(rep) = maybe_rep {
                 if let Ok(cf) =
                     ControlFrame::from_proto(MessageType::ReceiverReport, 0, session_epoch, &rep)
@@ -1493,7 +1585,13 @@ async fn drive_single_controller_connection(
                         if let Some(ap) = handle.audio_player.lock().as_ref() {
                             ap.set_muted(!granted.receive_audio);
                         }
-                        core.snapshot.write().permissions = *granted;
+                        {
+                            let mut snap = core.snapshot.write();
+                            snap.permissions = *granted;
+                            snap.view_only = granted.is_view_only();
+                            snap.clipboard_enabled =
+                                granted.clipboard_read || granted.clipboard_write;
+                        }
                         core.emit(SessionEvent::PermissionsUpdated {
                             session_id: session_id.to_string(),
                             permissions: *granted,

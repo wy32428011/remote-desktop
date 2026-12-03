@@ -392,10 +392,17 @@ function collectInstallers(artifactsDir) {
     const buf = fs.readFileSync(fullPath);
     const sha256 = crypto.createHash("sha256").update(buf).digest("hex");
     const sizeMiB = (buf.length / (1024 * 1024)).toFixed(2);
-    const typeLabel = name.toLowerCase().endsWith(".msi")
-      ? "Windows x64 MSI 安装包"
-      : "Windows x64 NSIS 安装程序";
-    items.push({ name, typeLabel, sizeMiB, sha256 });
+    const installerKind = name.toLowerCase().endsWith(".msi") ? "msi" : "nsis";
+    const typeLabel =
+      installerKind === "msi" ? "Windows x64 MSI 安装包" : "Windows x64 NSIS 安装程序";
+    items.push({
+      name,
+      typeLabel,
+      installerKind,
+      size: buf.length,
+      sizeMiB,
+      sha256,
+    });
     checksumLines.push(`${sha256}  ${name}`);
   }
 
@@ -408,6 +415,54 @@ function collectInstallers(artifactsDir) {
   }
 
   return items;
+}
+
+function writeUpdateManifest(
+  artifactsDir,
+  { version, tag, repo, pubDate, commitMarkdown, installers }
+) {
+  const effectiveRepo = (repo || "").trim() || "wy32428011/remote-desktop";
+  const releaseBase = `https://github.com/${effectiveRepo}/releases`;
+  const downloadBase = `${releaseBase}/download/${encodeURIComponent(tag)}`;
+
+  const toPlatformAsset = (item) => ({
+    url: `${downloadBase}/${encodeURIComponent(item.name)}`,
+    filename: item.name,
+    sha256: item.sha256,
+    size: item.size,
+    installer_kind: item.installerKind,
+  });
+
+  const platforms = {};
+  const nsis = installers.find((item) => item.installerKind === "nsis");
+  const msi = installers.find((item) => item.installerKind === "msi");
+
+  if (nsis) {
+    platforms["windows-x86_64-nsis"] = toPlatformAsset(nsis);
+  }
+  if (msi) {
+    platforms["windows-x86_64-msi"] = toPlatformAsset(msi);
+  }
+  const fallback = nsis || msi;
+  if (fallback) {
+    platforms["windows-x86_64"] = toPlatformAsset(fallback);
+  }
+
+  const manifest = {
+    schema_version: 1,
+    version,
+    tag,
+    pub_date: pubDate,
+    release_url: `${releaseBase}/tag/${encodeURIComponent(tag)}`,
+    notes: commitMarkdown.trim(),
+    platforms,
+  };
+
+  fs.writeFileSync(
+    path.join(artifactsDir, "latest.json"),
+    `${JSON.stringify(manifest, null, 2)}\n`,
+    "utf-8"
+  );
 }
 
 function updateChangelog(changelogPath, version, today, commitMarkdown, compareLine) {
@@ -459,7 +514,8 @@ function cmdNotes(args) {
   const changelogPath = (opts.changelog || "CHANGELOG.md").trim();
 
   const tag = `v${version}`;
-  const today = new Date().toISOString().slice(0, 10);
+  const pubDate = new Date().toISOString();
+  const today = pubDate.slice(0, 10);
   const commits = getCommits(prevTag);
   const commitMarkdown = renderCommitSections(commits, repo);
   const installers = collectInstallers(artifactsDir);
@@ -467,6 +523,15 @@ function cmdNotes(args) {
   if (installers.length === 0) {
     throw new Error(`No .exe or .msi installers found in ${artifactsDir}`);
   }
+
+  writeUpdateManifest(artifactsDir, {
+    version,
+    tag,
+    repo,
+    pubDate,
+    commitMarkdown,
+    installers,
+  });
 
   const compareLine = prevTag && repo
     ? `**完整变更对比**: https://github.com/${repo}/compare/${prevTag}...${tag}`
@@ -497,7 +562,7 @@ function cmdNotes(args) {
 
   notesParts.push(
     "",
-    "> 提示：完整校验文件已附带在 Release 资产 `SHA256SUMS.txt` 中。",
+    "> 提示：完整校验文件 `SHA256SUMS.txt` 与自动更新清单 `latest.json` 已附带在 Release 资产中。",
     "",
     compareLine,
     ""

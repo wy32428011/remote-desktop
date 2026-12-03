@@ -1,6 +1,7 @@
 import React from "react";
 import {
   Activity,
+  ArrowUpCircle,
   FolderSync,
   History,
   Home,
@@ -32,7 +33,15 @@ export const Sidebar: React.FC = () => {
   const identity = useAppStore((s) => s.identity);
   const session = useAppStore((s) => s.session);
   const telemetry = useAppStore((s) => s.telemetry);
+  const updateState = useAppStore((s) => s.updateState);
+  const setUpdateModalOpen = useAppStore((s) => s.setUpdateModalOpen);
   const pushToast = useAppStore((s) => s.pushToast);
+
+  const hasAvailableUpdate = Boolean(updateState?.available);
+  const isUpdating =
+    updateState?.phase === "downloading" ||
+    updateState?.phase === "verifying" ||
+    updateState?.phase === "installing";
 
   const isActive =
     session?.state === "active" ||
@@ -44,7 +53,9 @@ export const Sidebar: React.FC = () => {
     : "启动中...";
 
   const pathBadgeColor =
-    telemetry?.path_kind === "direct_lan" || telemetry?.path_kind === "direct_wan"
+    telemetry?.path_kind === "lan_direct" ||
+    telemetry?.path_kind === "ipv4_direct" ||
+    telemetry?.path_kind === "ipv6_direct"
       ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"
       : telemetry?.path_kind === "relay"
         ? "bg-amber-500/15 text-amber-300 border-amber-500/30"
@@ -81,6 +92,7 @@ export const Sidebar: React.FC = () => {
             const Icon = item.icon;
             const active = tab === item.id;
             const showPulse = item.id === "session" && isActive;
+            const showUpdateDot = item.id === "settings" && hasAvailableUpdate;
             return (
               <button
                 key={item.id}
@@ -98,6 +110,9 @@ export const Sidebar: React.FC = () => {
                 {showPulse && (
                   <span className="w-2 h-2 rounded-full bg-emerald-400 shadow-[0_0_8px_#34d399]" />
                 )}
+                {!showPulse && showUpdateDot && (
+                  <span className="w-2 h-2 rounded-full bg-cyan-400 shadow-[0_0_8px_#22d3ee]" />
+                )}
               </button>
             );
           })}
@@ -112,6 +127,23 @@ export const Sidebar: React.FC = () => {
           >
             <ShieldAlert className="w-4 h-4 text-rose-400" />
             <span>紧急停止并释放输入</span>
+          </button>
+        )}
+
+        {hasAvailableUpdate && updateState?.available && (
+          <button
+            onClick={() => setUpdateModalOpen(true)}
+            className="w-full flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-400/40 text-cyan-100 text-xs font-medium transition-colors cursor-pointer"
+          >
+            <span className="flex items-center gap-1.5 truncate">
+              <ArrowUpCircle className="w-4 h-4 shrink-0 text-cyan-300" />
+              <span className="truncate">
+                {isUpdating
+                  ? `更新中 ${Math.round(updateState.progress_percent || 0)}%`
+                  : `新版本 v${updateState.available.version}`}
+              </span>
+            </span>
+            <span className="text-[10px] font-mono text-cyan-300 shrink-0">查看</span>
           </button>
         )}
 

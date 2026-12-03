@@ -11,9 +11,14 @@ export type NavTab =
 export type NetworkMode = "lan_only" | "auto" | "private" | "direct_only";
 export type ProxyMode = "direct" | "system_env";
 export type TrustStatus = "untrusted" | "ask_each_time" | "trusted" | "blocked";
-export type VideoCodec = "h264" | "hevc" | "av1";
+export type VideoCodec = "auto" | "h264" | "hevc" | "av1";
 export type SurfaceFormat = "nv12" | "bgra8";
-export type PathKind = "direct_lan" | "direct_wan" | "relay" | "unknown";
+export type PathKind =
+  | "ipv4_direct"
+  | "ipv6_direct"
+  | "lan_direct"
+  | "relay"
+  | "unknown";
 export type SessionFsmState =
   | "idle"
   | "connecting"
@@ -122,6 +127,7 @@ export interface TelemetrySnapshot {
   rtt_p95_ms?: number | null;
   capture_fps: number;
   encode_fps: number;
+  rx_fps?: number;
   render_fps: number;
   encode_ms?: number | null;
   encode_p95_ms?: number | null;
@@ -173,7 +179,8 @@ export interface InviteSummary {
 export interface LanPeer {
   endpoint_id: string;
   device_name: string;
-  addrs: string[];
+  platform?: string;
+  direct_addrs: string[];
   last_seen_ms: number;
 }
 
@@ -272,6 +279,8 @@ export interface AppConfig {
     language: string;
     auto_start: boolean;
     minimize_to_tray: boolean;
+    auto_check_updates: boolean;
+    skipped_update_version: string;
   };
   network: {
     mode: NetworkMode;
@@ -378,6 +387,12 @@ export interface NetworkDiagnostics {
   ipv4_available: boolean;
   ipv6_available: boolean;
   datagram_enabled: boolean;
+  proxy_suspected: boolean;
+  proxy_bypass_active: boolean;
+  bound_physical_nic?: string | null;
+  proxy_tun_names: string[];
+  mdns_active: boolean;
+  lan_peers_count: number;
 }
 
 export interface DiagnosticsSummary {
@@ -438,3 +453,40 @@ export type SessionEventPayload =
   | { type: "security_audit_logged"; event_type: string; peer_id: string; detail: string }
   | { type: "emergency_stopped"; reason: string }
   | { type: "notice"; level: string; message: string };
+
+export type UpdatePhase =
+  | "idle"
+  | "checking"
+  | "up_to_date"
+  | "available"
+  | "downloading"
+  | "verifying"
+  | "installing"
+  | "error";
+
+export interface AvailableUpdateInfo {
+  version: string;
+  tag: string;
+  pub_date?: string | null;
+  release_url: string;
+  notes: string;
+  filename: string;
+  download_url: string;
+  sha256: string;
+  size: number;
+  installer_kind: string;
+}
+
+export interface UpdateStateSnapshot {
+  phase: UpdatePhase;
+  current_version: string;
+  installed_bundle_kind: string;
+  last_checked_unix_ms?: number | null;
+  available?: AvailableUpdateInfo | null;
+  downloaded_bytes: number;
+  total_bytes?: number | null;
+  progress_percent: number;
+  cached_installer_ready: boolean;
+  error?: string | null;
+  is_auto_prompt_suppressed: boolean;
+}

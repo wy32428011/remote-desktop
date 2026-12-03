@@ -116,7 +116,7 @@ pub async fn send_encoded_frame_hybrid(
             conn,
             session_epoch,
             packet,
-            Duration::from_millis(2500),
+            Duration::from_millis(5000),
             short_stream_limiter,
         )
         .await
@@ -132,6 +132,7 @@ pub async fn send_encoded_frame_hybrid(
             }
         }
     } else {
+        const MAX_DATAGRAM_FRAGS_PER_PFRAME: usize = 24;
         let enqueued_at = Instant::now();
         if let Some(max_dgram) = conn.max_datagram_size() {
             if max_dgram > VIDEO_HEADER_SIZE + 64 {
@@ -144,29 +145,39 @@ pub async fn send_encoded_frame_hybrid(
                     &frame.data,
                     max_dgram,
                 ) {
-                    let bytes: u64 = frags.iter().map(|b| b.len() as u64).sum();
-                    match send_video_fragments_datagram(
-                        conn,
-                        &frags,
-                        enqueued_at,
-                        Duration::from_millis(55),
-                    ) {
-                        Ok(()) => {
-                            stats.pframes_sent_datagram += 1;
-                            stats.bytes_sent += bytes;
-                            return Ok(());
+                    if frags.len() <= MAX_DATAGRAM_FRAGS_PER_PFRAME {
+                        let bytes: u64 = frags.iter().map(|b| b.len() as u64).sum();
+                        match send_video_fragments_datagram(
+                            conn,
+                            &frags,
+                            enqueued_at,
+                            Duration::from_millis(55),
+                        ) {
+                            Ok(()) => {
+                                stats.pframes_sent_datagram += 1;
+                                stats.bytes_sent += bytes;
+                                return Ok(());
+                            }
+                            Err(e) => {
+                                debug!(
+                                    error = %e,
+                                    frags = frags.len(),
+                                    "datagram P-frame send failed; falling back to short stream"
+                                );
+                            }
                         }
-                        Err(e) => {
-                            debug!(error = %e, "datagram P-frame send dropped");
-                            stats.tx_errors += 1;
-                            return Ok(());
-                        }
+                    } else {
+                        debug!(
+                            frags = frags.len(),
+                            frame_id = frame.frame_id,
+                            "large P-frame exceeds datagram burst cap; routing via bounded short stream"
+                        );
                     }
                 }
             }
         }
 
-        // Relay or low-MTU datagram fallback: short uni stream with tight 65ms deadline
+        // Relay, large P-frame, or datagram-failure fallback: bounded short uni stream (120ms deadline)
         let packet = VideoFragmenter::encode_single_stream_frame(
             session_epoch,
             frame.config_id,
@@ -180,7 +191,7 @@ pub async fn send_encoded_frame_hybrid(
             conn,
             session_epoch,
             packet,
-            Duration::from_millis(65),
+            Duration::from_millis(120),
             short_stream_limiter,
         )
         .await

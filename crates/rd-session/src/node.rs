@@ -129,7 +129,12 @@ impl SharedNodeCore {
             snap.audio_available = audio_available;
             snap.audio_status = audio_status.to_string();
             snap.clipboard_enabled = permissions.clipboard_read || permissions.clipboard_write;
-            snap.view_only = permissions.is_view_only();
+            // Only compute `view_only` once permissions have actually been negotiated (Active/Degraded/Reconnecting);
+            // during Connecting/Authenticating, default placeholder permissions must NOT latch the UI into view-only.
+            snap.view_only = matches!(
+                state,
+                SessionFsmState::Active | SessionFsmState::Degraded | SessionFsmState::Reconnecting
+            ) && permissions.is_view_only();
         }
         self.emit(SessionEvent::SessionStateChanged {
             state,
@@ -532,15 +537,17 @@ impl RemoteDesktopNode {
             "actual" | "1:1" => NativeDisplayFit::Actual1To1,
             _ => NativeDisplayFit::Fit,
         };
+        let host_requires_view_only = self.core.snapshot.read().permissions.is_view_only();
+        let effective_view_only = view_only || host_requires_view_only;
         if let Some(vp) = ctrl.viewport.lock().as_ref() {
             vp.set_fit_mode(fit);
             vp.set_cas_sharpening(cas_sharpening);
-            vp.set_view_only(view_only);
+            vp.set_view_only(effective_view_only);
         }
         let mut snap = self.core.snapshot.write();
         snap.fit_mode = fit_mode.to_string();
         snap.cas_sharpening = cas_sharpening.clamp(0.0, 1.0);
-        snap.view_only = view_only;
+        snap.view_only = effective_view_only;
         Ok(())
     }
 

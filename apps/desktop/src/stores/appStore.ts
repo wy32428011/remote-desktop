@@ -21,6 +21,7 @@ import type {
   TelemetrySnapshot,
   TransferUiItem,
   TrustedDeviceRow,
+  UpdateStateSnapshot,
 } from "../types";
 
 export interface ToastNotice {
@@ -54,12 +55,18 @@ interface AppStore {
   sessionHistory: SessionHistoryRow[];
   securityAudit: SecurityAuditRow[];
   diagnostics: DiagnosticsSummary | null;
+  updateState: UpdateStateSnapshot | null;
+  updateModalOpen: boolean;
+  autoPromptedVersion: string | null;
   toasts: ToastNotice[];
   pushToast: (level: ToastNotice["level"], message: string) => void;
   dismissToast: (id: number) => void;
   setTelemetry: (t: TelemetrySnapshot) => void;
   setSession: (s: SessionSnapshot) => void;
   setIdentity: (id: DeviceIdentity) => void;
+  setUpdateState: (u: UpdateStateSnapshot) => void;
+  setUpdateModalOpen: (open: boolean) => void;
+  markAutoPromptedVersion: (version: string | null) => void;
   addAuthPrompt: (p: PendingAuthPrompt) => void;
   removeAuthPrompt: (requestId: string) => void;
   addFileOffer: (p: PendingFileOfferPrompt) => void;
@@ -72,6 +79,10 @@ interface AppStore {
   refreshTransfers: () => Promise<void>;
   refreshDiagnostics: () => Promise<void>;
   refreshSecurityLists: () => Promise<void>;
+  refreshUpdateState: () => Promise<void>;
+  checkForUpdates: (manual?: boolean) => Promise<void>;
+  downloadAndInstallUpdate: () => Promise<void>;
+  skipUpdateVersion: (version: string) => Promise<void>;
 }
 
 let toastSeq = 1;
@@ -101,6 +112,9 @@ export const useAppStore = create<AppStore>((set, get) => ({
   sessionHistory: [],
   securityAudit: [],
   diagnostics: null,
+  updateState: null,
+  updateModalOpen: false,
+  autoPromptedVersion: null,
   toasts: [],
 
   pushToast: (level, message) => {
@@ -120,6 +134,9 @@ export const useAppStore = create<AppStore>((set, get) => ({
   setTelemetry: (telemetry) => set({ telemetry }),
   setSession: (session) => set({ session }),
   setIdentity: (identity) => set({ identity }),
+  setUpdateState: (updateState) => set({ updateState }),
+  setUpdateModalOpen: (updateModalOpen) => set({ updateModalOpen }),
+  markAutoPromptedVersion: (autoPromptedVersion) => set({ autoPromptedVersion }),
 
   addAuthPrompt: (p) =>
     set((st) => ({
@@ -238,6 +255,71 @@ export const useAppStore = create<AppStore>((set, get) => ({
       });
     } catch (e) {
       get().pushToast("error", `刷新安全信息失败: ${String(e)}`);
+    }
+  },
+
+  refreshUpdateState: async () => {
+    try {
+      const updateState = await api.getUpdateState();
+      set({ updateState });
+      if (
+        updateState.phase === "available" &&
+        updateState.available &&
+        !updateState.is_auto_prompt_suppressed &&
+        get().autoPromptedVersion !== updateState.available.version
+      ) {
+        set({
+          autoPromptedVersion: updateState.available.version,
+          updateModalOpen: true,
+        });
+      }
+    } catch {
+      // Ignore transient startup state fetch error
+    }
+  },
+
+  checkForUpdates: async (manual = true) => {
+    try {
+      const res = await api.checkForUpdates(manual);
+      set({ updateState: res });
+      if (manual) {
+        if (res.phase === "available" && res.available) {
+          set({
+            autoPromptedVersion: res.available.version,
+            updateModalOpen: true,
+          });
+        } else if (res.phase === "up_to_date") {
+          get().pushToast("success", `当前已是最新版本 (v${res.current_version})`);
+        }
+      }
+    } catch (e) {
+      if (manual) {
+        get().pushToast("error", String(e));
+      }
+    }
+  },
+
+  downloadAndInstallUpdate: async () => {
+    try {
+      await api.downloadAndInstallUpdate();
+    } catch (e) {
+      get().pushToast("error", String(e));
+    }
+  },
+
+  skipUpdateVersion: async (version) => {
+    try {
+      const res = await api.skipUpdateVersion(version);
+      set({ updateState: res });
+      await get().loadBootstrap();
+      if (version.trim()) {
+        set({ updateModalOpen: false });
+        get().pushToast("info", `已跳过 v${version} 的自动更新弹窗`);
+      } else {
+        get().pushToast("success", "已清除忽略版本记录");
+      }
+    } catch (e) {
+      get().pushToast("error", `保存忽略版本失败: ${String(e)}`);
     }
   },
 }));

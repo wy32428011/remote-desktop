@@ -1,13 +1,23 @@
 import { useEffect } from "react";
 import { listen } from "@tauri-apps/api/event";
+import { api } from "../services/tauri";
 import { useAppStore } from "../stores/appStore";
-import type { SessionEventPayload, SessionSnapshot, TelemetrySnapshot } from "../types";
+import type {
+  SessionEventPayload,
+  SessionSnapshot,
+  TelemetrySnapshot,
+  UpdateStateSnapshot,
+} from "../types";
 
 export function useBackendEvents() {
   const loadBootstrap = useAppStore((s) => s.loadBootstrap);
   const refreshDevices = useAppStore((s) => s.refreshDevices);
+  const refreshUpdateState = useAppStore((s) => s.refreshUpdateState);
   const setTelemetry = useAppStore((s) => s.setTelemetry);
   const setSession = useAppStore((s) => s.setSession);
+  const setUpdateState = useAppStore((s) => s.setUpdateState);
+  const setUpdateModalOpen = useAppStore((s) => s.setUpdateModalOpen);
+  const markAutoPromptedVersion = useAppStore((s) => s.markAutoPromptedVersion);
   const addAuthPrompt = useAppStore((s) => s.addAuthPrompt);
   const addFileOffer = useAppStore((s) => s.addFileOffer);
   const upsertTransfer = useAppStore((s) => s.upsertTransfer);
@@ -17,6 +27,7 @@ export function useBackendEvents() {
   useEffect(() => {
     void loadBootstrap();
     void refreshDevices();
+    void refreshUpdateState();
 
     const timer = setInterval(() => {
       void refreshDevices();
@@ -30,6 +41,20 @@ export function useBackendEvents() {
       setSession(ev.payload);
     });
 
+    const unlistenUpdater = listen<UpdateStateSnapshot>("updater:state", (ev) => {
+      const payload = ev.payload;
+      setUpdateState(payload);
+      if (
+        payload.phase === "available" &&
+        payload.available &&
+        !payload.is_auto_prompt_suppressed &&
+        useAppStore.getState().autoPromptedVersion !== payload.available.version
+      ) {
+        markAutoPromptedVersion(payload.available.version);
+        setUpdateModalOpen(true);
+      }
+    });
+
     const unlistenEvents = listen<SessionEventPayload>("session:event", (ev) => {
       const data = ev.payload;
       switch (data.type) {
@@ -41,6 +66,11 @@ export function useBackendEvents() {
           if (data.state === "active") {
             pushToast("success", `会话已激活 (${data.role === "host" ? "被控端" : "控制端"}) · Epoch ${data.session_epoch}`);
             setTab("session");
+            if (data.role === "controller") {
+              setTimeout(() => {
+                void api.focusNativeViewport().catch(() => {});
+              }, 260);
+            }
           } else if (data.state === "reconnecting") {
             pushToast("warn", "连接意外中断，正在 30 秒窗口内自动尝试恢复...");
           } else if (data.state === "closed") {
@@ -78,13 +108,18 @@ export function useBackendEvents() {
       clearInterval(timer);
       void unlistenTelemetry.then((u) => u());
       void unlistenSnapshot.then((u) => u());
+      void unlistenUpdater.then((u) => u());
       void unlistenEvents.then((u) => u());
     };
   }, [
     loadBootstrap,
     refreshDevices,
+    refreshUpdateState,
     setTelemetry,
     setSession,
+    setUpdateState,
+    setUpdateModalOpen,
+    markAutoPromptedVersion,
     addAuthPrompt,
     addFileOffer,
     upsertTransfer,

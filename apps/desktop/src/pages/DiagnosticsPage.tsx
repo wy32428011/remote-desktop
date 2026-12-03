@@ -182,7 +182,35 @@ export const DiagnosticsPage: React.FC = () => {
                     </span>
                   </div>
                 </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-slate-400 shrink-0">代理与直连网卡绕过</span>
+                  <span
+                    className={`font-mono text-[11px] truncate ${
+                      net.proxy_bypass_active ? "text-emerald-300" : "text-amber-300"
+                    }`}
+                  >
+                    {net.proxy_bypass_active
+                      ? net.bound_physical_nic
+                        ? `直连优先 · 已绑定 ${net.bound_physical_nic}`
+                        : "直连优先 · 已跳过进程代理"
+                      : "跟随系统代理环境变量"}
+                  </span>
+                </div>
               </div>
+
+              {net.proxy_suspected && (
+                <div className="rounded-lg bg-amber-500/10 border border-amber-500/30 p-3 space-y-1">
+                  <div className="text-[11px] font-medium text-amber-300">
+                    检测到本机代理或 TUN 虚拟网卡
+                    {net.proxy_tun_names?.length > 0 ? ` (${net.proxy_tun_names.join(", ")})` : ""}
+                  </div>
+                  <div className="text-[11px] text-amber-200/90 leading-relaxed">
+                    {net.proxy_bypass_active
+                      ? "已自动清除进程内代理环境变量、过滤 198.18.0.0/15 虚拟地址并启用抗 Fake-IP 直连解析；如 TUN 驱动仍在系统内核层强制接管 UDP，建议在代理软件（如 Mihomo/Clash）中将 RemoteDesktop 加入进程直连白名单。"
+                      : "当前代理模式为跟随系统环境变量，可能引发 P2P 打洞受阻或高延迟，建议在设置中切回「直连优先（跳过本地代理）」。"}
+                  </div>
+                </div>
+              )}
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div className="rounded-lg bg-slate-950/60 border border-slate-800/80 p-3">

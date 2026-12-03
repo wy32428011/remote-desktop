@@ -340,6 +340,49 @@ impl AbrController {
         None
     }
 
+    /// Fast downshift when host-side keyframe (IDR) short-stream transmission fails or times out
+    /// (for example peer `STOP_SENDING(2)` on a constrained/congested link before any ReceiverReport arrives).
+    pub fn on_idr_send_failure(&mut self, now: Instant) -> Option<AbrDecision> {
+        if !self.cfg.adaptive_bitrate {
+            return None;
+        }
+        // Avoid over-reacting to clustered retries within 1.2s, unless we are still above 2 Mbps
+        if now.duration_since(self.last_eval) < Duration::from_millis(1200)
+            && self.current_bitrate_kbps <= 2000
+        {
+            return None;
+        }
+        self.last_eval = now;
+        self.stable_since = None;
+
+        let prev_bitrate = self.current_bitrate_kbps;
+        let prev_tier = self.current_tier;
+        // Cut bitrate aggressively by 40% (floor 400 kbps) so the next IDR shrinks quickly
+        self.current_bitrate_kbps = ((self.current_bitrate_kbps as f32 * 0.60) as u32).max(400);
+
+        if self.cfg.adaptive_resolution || self.cfg.adaptive_fps {
+            // Immediately drop down to at most 720p30 (tier 1) or one tier lower when IDR cannot finish in time
+            if self.current_tier > 1 {
+                self.current_tier = 1;
+                self.last_tier_change = now;
+            } else if self.current_tier > 0
+                && self.current_bitrate_kbps < TIERS[self.current_tier].min_bitrate_kbps
+            {
+                self.current_tier -= 1;
+                self.last_tier_change = now;
+            }
+        }
+
+        if self.current_bitrate_kbps != prev_bitrate || self.current_tier != prev_tier {
+            let mut dec = self.current_decision("关键帧发送超时或被对端中断：立即下探分辨率与码率以快速出图");
+            dec.file_transfer_budget_kbps = 0;
+            dec.flush_stale_frames = true;
+            dec.request_keyframe = true;
+            return Some(dec);
+        }
+        None
+    }
+
     pub fn evaluate(&mut self, obs: &QosObservation) -> Option<AbrDecision> {
         self.evaluate_at(obs, Instant::now())
     }
@@ -407,5 +450,27 @@ mod tests {
         assert!(relay_dec.flush_stale_frames);
         assert_eq!(relay_dec.target_width, 1280);
         assert!(relay_dec.target_bitrate_kbps <= 1500);
+    }
+
+    #[test]
+    fn abr_fast_downshifts_on_idr_send_failure() {
+        let cfg = VideoConfigSettings {
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            initial_bitrate_kbps: 4000,
+            max_bitrate_kbps: 15000,
+            ..Default::default()
+        };
+        let mut abr = AbrController::new(cfg, 1920, 1080, 60, PathKind::Ipv4Direct);
+        let t0 = Instant::now();
+        let dec1 = abr
+            .on_idr_send_failure(t0 + Duration::from_millis(500))
+            .expect("first IDR failure must downshift");
+        assert!(dec1.target_bitrate_kbps <= 2400);
+        assert_eq!(dec1.target_width, 1280);
+        assert_eq!(dec1.target_fps, 30);
+        assert_eq!(dec1.file_transfer_budget_kbps, 0);
+        assert!(dec1.request_keyframe);
     }
 }

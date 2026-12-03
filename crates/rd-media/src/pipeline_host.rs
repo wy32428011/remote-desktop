@@ -23,6 +23,9 @@ pub struct HostVideoPipelineConfig {
     pub full_range: bool,
     pub allow_hardware: bool,
     pub topology_epoch: u32,
+    /// Optional shared topology epoch owned by the host session so `DisplayList`, `VideoConfig`,
+    /// and `InputOrderGuard` always observe the exact same single source of truth.
+    pub shared_topology_epoch: Option<Arc<AtomicU32>>,
 }
 
 impl Default for HostVideoPipelineConfig {
@@ -38,6 +41,7 @@ impl Default for HostVideoPipelineConfig {
             full_range: false,
             allow_hardware: true,
             topology_epoch: 1,
+            shared_topology_epoch: None,
         }
     }
 }
@@ -195,7 +199,10 @@ impl HostCaptureEncodeHandle {
         let pending_bitrate = Arc::new(AtomicU32::new(0));
         let pending_display_switch: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let reconfigure_needed = Arc::new(AtomicBool::new(false));
-        let topology_epoch = Arc::new(AtomicU32::new(cfg.topology_epoch.max(1)));
+        let external_topology_epoch = cfg.shared_topology_epoch.is_some();
+        let topology_epoch = cfg
+            .shared_topology_epoch
+            .unwrap_or_else(|| Arc::new(AtomicU32::new(cfg.topology_epoch.max(1))));
         let initial_config_id = 1u32;
         let config_id = Arc::new(AtomicU32::new(initial_config_id));
         let encoded_for_config = Arc::new(AtomicU64::new(0));
@@ -266,7 +273,9 @@ impl HostCaptureEncodeHandle {
                             Ok(()) => {
                                 let d = capture.active_display();
                                 active_rot = rotation_to_deg(d.rotation);
-                                cap_topo.fetch_add(1, Ordering::Relaxed);
+                                if !external_topology_epoch {
+                                    cap_topo.fetch_add(1, Ordering::Relaxed);
+                                }
                                 cap_enc_for_cfg.store(0, Ordering::Release);
                                 cap_reconf.store(true, Ordering::Release);
                                 cap_fkf.store(true, Ordering::Release);
@@ -686,7 +695,7 @@ impl HostCaptureEncodeHandle {
             parameter_sets: init_ps.to_vec(),
             display_numeric_id: active_disp.numeric_id,
             display_rotation: rotation_to_deg(active_disp.rotation),
-            topology_epoch: cfg.topology_epoch.max(1),
+            topology_epoch: topology_epoch.load(Ordering::Relaxed),
         };
         {
             let mut st = stats.write();

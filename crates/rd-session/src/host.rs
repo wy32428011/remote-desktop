@@ -744,10 +744,13 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
         width: abr_init.target_width,
         height: abr_init.target_height,
         fps: abr_init.target_fps,
-        bitrate_kbps: req_bitrate_kbps.min(abr_init.target_bitrate_kbps.max(req_bitrate_kbps)),
+        // Respect ABR conservative initial bitrate (e.g. 4 Mbps direct / 1.5 Mbps relay)
+        // instead of bursting at full 15+ Mbps on frame 1.
+        bitrate_kbps: req_bitrate_kbps.min(abr_init.target_bitrate_kbps).max(400),
         full_range: false,
         allow_hardware: true,
-        topology_epoch: 1,
+        topology_epoch: topology_epoch.load(Ordering::Relaxed),
+        shared_topology_epoch: Some(Arc::clone(&topology_epoch)),
     }) {
         Ok(h) => Arc::new(h),
         Err(e) => {
@@ -891,6 +894,7 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
     let video_tx_ctrl2 = ctrl_tx.clone();
     let video_tx_gate2 = Arc::clone(&ack_gate);
     let video_tx_core2 = Arc::clone(&core);
+    let video_tx_abr2 = Arc::clone(&abr);
     let cap_arc_opt = Some(cap_handle_box);
     let video_tx_task = tokio::spawn(async move {
         let Some(cap) = cap_arc_opt else {
@@ -898,6 +902,7 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
         };
         let limiter = Arc::new(Semaphore::new(6));
         let mut tx_stats = VideoTxStats::default();
+        let mut last_idr_retry_at = Instant::now() - Duration::from_secs(2);
         while !video_tx_stop2.load(Ordering::Relaxed) {
             let (cfg_opt, frame_opt) = tokio::select! {
                 res = cap.next_output() => res,
@@ -943,7 +948,28 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
                         "host video frame send failed"
                     );
                     if frame.is_keyframe {
-                        cap.request_keyframe();
+                        if let Some(dec) = video_tx_abr2.lock().on_idr_send_failure(Instant::now()) {
+                            video_tx_core2
+                                .file_limiter
+                                .set_budget_kbps(dec.file_transfer_budget_kbps);
+                            cap.set_quality(
+                                dec.target_width,
+                                dec.target_height,
+                                dec.target_fps,
+                                dec.target_bitrate_kbps,
+                            );
+                            warn!(
+                                target_w = dec.target_width,
+                                target_h = dec.target_height,
+                                target_fps = dec.target_fps,
+                                target_bitrate_kbps = dec.target_bitrate_kbps,
+                                "IDR delivery failed; ABR stepped down video profile"
+                            );
+                            last_idr_retry_at = Instant::now();
+                        } else if last_idr_retry_at.elapsed() >= Duration::from_millis(1000) {
+                            last_idr_retry_at = Instant::now();
+                            cap.request_keyframe();
+                        }
                     }
                 }
 
@@ -1132,9 +1158,22 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
                                 .file_limiter
                                 .set_budget_kbps(dec.file_transfer_budget_kbps);
                             if let Some(cap) = ctrl_read_cap.lock().as_ref() {
-                                cap.set_bitrate_kbps(dec.target_bitrate_kbps);
-                                if dec.request_keyframe {
-                                    cap.request_keyframe();
+                                let cur_st = cap.stats();
+                                if dec.target_width != cur_st.width
+                                    || dec.target_height != cur_st.height
+                                    || dec.target_fps != cur_st.target_fps
+                                {
+                                    cap.set_quality(
+                                        dec.target_width,
+                                        dec.target_height,
+                                        dec.target_fps,
+                                        dec.target_bitrate_kbps,
+                                    );
+                                } else {
+                                    cap.set_bitrate_kbps(dec.target_bitrate_kbps);
+                                    if dec.request_keyframe {
+                                        cap.request_keyframe();
+                                    }
                                 }
                             }
                         }
@@ -1480,10 +1519,8 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
     let dg_disps = Arc::clone(&displays_arc);
     let dg_reporter = input_reporter.clone();
     let dg_task = tokio::spawn(async move {
-        if dg_conn.max_datagram_size().is_none() {
-            // Peer or transport disabled QUIC datagrams; reliable Channel 1 MouseAbs fallback handles pointer motion.
-            return;
-        }
+        let mut last_drop_log = Instant::now() - Duration::from_secs(10);
+        let mut dropped_perm_or_guard = 0u64;
         while !dg_stop.load(Ordering::Relaxed) {
             let Ok(raw) = dg_conn.read_datagram().await else {
                 break;
@@ -1495,12 +1532,30 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
                 continue;
             }
             if !dg_perms.read().control_mouse {
+                dropped_perm_or_guard += 1;
+                if last_drop_log.elapsed() >= Duration::from_secs(5) {
+                    last_drop_log = Instant::now();
+                    warn!(
+                        dropped = dropped_perm_or_guard,
+                        "host dropped pointer datagram(s): control_mouse permission is false"
+                    );
+                }
                 continue;
             }
             if !dg_guard
                 .lock()
                 .allow_absolute_motion(pkt.topology_epoch, pkt.pointer_seq)
             {
+                dropped_perm_or_guard += 1;
+                if last_drop_log.elapsed() >= Duration::from_secs(5) {
+                    last_drop_log = Instant::now();
+                    warn!(
+                        dropped = dropped_perm_or_guard,
+                        pkt_topo = pkt.topology_epoch,
+                        pkt_seq = pkt.pointer_seq,
+                        "host InputOrderGuard rejected pointer datagram(s)"
+                    );
+                }
                 continue;
             }
             let disp_opt = {
@@ -1742,6 +1797,7 @@ async fn handle_input_stream(
     displays: Arc<RwLock<Vec<DisplayInfo>>>,
     reporter: InputFailureReporter,
 ) {
+    let mut last_guard_warn = Instant::now() - Duration::from_secs(10);
     while !stop.load(Ordering::Relaxed) {
         let cf = match read_control_frame(&mut recv, |_, mt, _, ep| {
             if ep != session_epoch {
@@ -1780,6 +1836,9 @@ async fn handle_input_stream(
                     {
                         reporter.report("key_event", &err);
                     }
+                } else if last_guard_warn.elapsed() >= Duration::from_secs(5) {
+                    last_guard_warn = Instant::now();
+                    warn!("host dropped key_event: control_keyboard permission is false");
                 }
             }
             pb::input_event::Kind::UnicodeText(t) => {
@@ -1800,12 +1859,24 @@ async fn handle_input_stream(
             }
             pb::input_event::Kind::MouseButton(b) => {
                 if authorize_action(&p, SecurityAction::ControlMouse).is_err() {
+                    if last_guard_warn.elapsed() >= Duration::from_secs(5) {
+                        last_guard_warn = Instant::now();
+                        warn!("host dropped mouse_button: control_mouse permission is false");
+                    }
                     continue;
                 }
                 if !guard
                     .lock()
                     .accept_reliable_click(ev.topology_epoch, ev.pointer_seq)
                 {
+                    if last_guard_warn.elapsed() >= Duration::from_secs(5) {
+                        last_guard_warn = Instant::now();
+                        warn!(
+                            ev_topo = ev.topology_epoch,
+                            ev_seq = ev.pointer_seq,
+                            "host InputOrderGuard rejected reliable mouse click"
+                        );
+                    }
                     continue;
                 }
                 let Some(btn) = MouseBtn::from_u32(b.button) else {

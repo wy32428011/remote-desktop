@@ -86,15 +86,18 @@ impl ConnectionInvite {
             return Err(RdError::Security("邀请缺少必需的一次性凭证".into()));
         }
 
-        // Bound and validate direct addresses
+        // Bound and validate direct addresses (reject TUN Fake-IP 198.18.0.0/15 & APIPA 169.254.0.0/16)
         invite.direct_addresses.truncate(MAX_DIRECT_ADDRS);
         invite.direct_addresses.retain(|addr| {
             let Ok(sa) = addr.parse::<SocketAddr>() else {
                 return false;
             };
+            if is_junk_or_proxy_tun_addr(&sa) {
+                return false;
+            }
             match mode {
                 NetworkMode::LanOnly => is_local_or_private_addr(&sa),
-                _ => !sa.ip().is_unspecified() && !sa.ip().is_multicast(),
+                _ => true,
             }
         });
 
@@ -112,11 +115,24 @@ impl ConnectionInvite {
     }
 }
 
-fn is_local_or_private_addr(sa: &SocketAddr) -> bool {
+fn is_junk_or_proxy_tun_addr(sa: &SocketAddr) -> bool {
     match sa.ip() {
         std::net::IpAddr::V4(v4) => {
-            v4.is_loopback() || v4.is_private() || v4.is_link_local()
+            let [a, b, _, _] = v4.octets();
+            let is_tun_198_18 = a == 198 && (b == 18 || b == 19);
+            is_tun_198_18
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.is_broadcast()
         }
+        std::net::IpAddr::V6(v6) => v6.is_unspecified() || v6.is_multicast(),
+    }
+}
+
+fn is_local_or_private_addr(sa: &SocketAddr) -> bool {
+    match sa.ip() {
+        std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_private(),
         std::net::IpAddr::V6(v6) => {
             v6.is_loopback() || v6.is_unique_local() || v6.is_unicast_link_local()
         }
@@ -268,7 +284,12 @@ mod tests {
         let invite = mgr.issue(
             ep.clone(),
             vec!["https://relay.example.com/".into()],
-            vec!["192.168.1.10:5000".into(), "8.8.8.8:5000".into()],
+            vec![
+                "192.168.1.10:5000".into(),
+                "198.18.0.1:5000".into(),
+                "169.254.173.86:5000".into(),
+                "8.8.8.8:5000".into(),
+            ],
             300,
         );
 
@@ -276,6 +297,12 @@ mod tests {
         let lan_filtered = ConnectionInvite::parse_and_filter(&link, NetworkMode::LanOnly, &[]).unwrap();
         assert!(lan_filtered.relay_urls.is_empty());
         assert_eq!(lan_filtered.direct_addresses, vec!["192.168.1.10:5000"]);
+
+        let auto_filtered = ConnectionInvite::parse_and_filter(&link, NetworkMode::Auto, &[]).unwrap();
+        assert_eq!(
+            auto_filtered.direct_addresses,
+            vec!["192.168.1.10:5000", "8.8.8.8:5000"]
+        );
 
         // First redemption succeeds
         mgr.redeem_atomic(&invite.invite_id, &invite.invite_token, "peer-1")

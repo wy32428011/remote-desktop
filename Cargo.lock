@@ -575,6 +575,16 @@ dependencies = [
 
 [[package]]
 name = "core-foundation"
+version = "0.9.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "91e195e091a93c46f7102ec7818a2aa394e1e1771c3ab4825963fa03e45afb8f"
+dependencies = [
+ "core-foundation-sys",
+ "libc",
+]
+
+[[package]]
+name = "core-foundation"
 version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b2a6cd9ae233e7f62ba4e9353e81a88df7fc8a5987b8d445b4d90c879bd156f6"
@@ -596,7 +606,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "064badf302c3194842cf2c5d61f56cc88e54a759313879cdf03abdd27d0c3b97"
 dependencies = [
  "bitflags",
- "core-foundation",
+ "core-foundation 0.10.1",
  "core-graphics-types",
  "foreign-types",
  "libc",
@@ -609,7 +619,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3d44a101f213f6c4cdc1853d4b78aef6db6bdfa3468798cc1d9912f4735013eb"
 dependencies = [
  "bitflags",
- "core-foundation",
+ "core-foundation 0.10.1",
  "libc",
 ]
 
@@ -833,7 +843,7 @@ dependencies = [
 
 [[package]]
 name = "decoder-benchmark"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1090,7 +1100,7 @@ checksum = "edd0f118536f44f5ccd48bcb8b111bdc3de888b58c74639dfb034a357d0f206d"
 
 [[package]]
 name = "encoder-benchmark"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "anyhow",
  "rd-capture",
@@ -1910,9 +1920,11 @@ dependencies = [
  "percent-encoding",
  "pin-project-lite",
  "socket2",
+ "system-configuration 0.7.0",
  "tokio",
  "tower-service",
  "tracing",
+ "windows-registry",
 ]
 
 [[package]]
@@ -2602,7 +2614,7 @@ dependencies = [
 
 [[package]]
 name = "latency-test"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "anyhow",
  "bytes",
@@ -2900,7 +2912,7 @@ dependencies = [
  "rustc-hash",
  "rustls",
  "simple-dns",
- "system-configuration",
+ "system-configuration 0.8.0",
  "tokio",
  "tokio-rustls",
  "tracing",
@@ -3101,7 +3113,7 @@ dependencies = [
 
 [[package]]
 name = "network-benchmark"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "anyhow",
  "bytes",
@@ -4017,7 +4029,7 @@ checksum = "20675572f6f24e9e76ef639bc5552774ed45f1c30e2951e1e99c59888861c539"
 
 [[package]]
 name = "rd-audio"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "bytes",
  "mousiki",
@@ -4032,7 +4044,7 @@ dependencies = [
 
 [[package]]
 name = "rd-capture"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "anyhow",
  "rd-core",
@@ -4044,7 +4056,7 @@ dependencies = [
 
 [[package]]
 name = "rd-clipboard"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "blake3",
  "bytes",
@@ -4059,7 +4071,7 @@ dependencies = [
 
 [[package]]
 name = "rd-codec"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "anyhow",
  "bytes",
@@ -4072,7 +4084,7 @@ dependencies = [
 
 [[package]]
 name = "rd-core"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "anyhow",
  "serde",
@@ -4084,9 +4096,11 @@ dependencies = [
 
 [[package]]
 name = "rd-desktop"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "anyhow",
+ "futures-util",
+ "hex",
  "parking_lot",
  "rd-core",
  "rd-network",
@@ -4096,18 +4110,23 @@ dependencies = [
  "rd-session",
  "rd-storage",
  "rd-telemetry",
+ "reqwest",
+ "rustls",
+ "semver",
  "serde",
  "serde_json",
+ "sha2",
  "tauri",
  "tauri-build",
  "tokio",
  "tracing",
+ "url",
  "windows 0.101.0",
 ]
 
 [[package]]
 name = "rd-file-transfer"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "blake3",
  "bytes",
@@ -4124,7 +4143,7 @@ dependencies = [
 
 [[package]]
 name = "rd-input"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "anyhow",
  "rd-core",
@@ -4136,7 +4155,7 @@ dependencies = [
 
 [[package]]
 name = "rd-media"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "anyhow",
  "bytes",
@@ -4154,7 +4173,7 @@ dependencies = [
 
 [[package]]
 name = "rd-network"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "anyhow",
  "bytes",
@@ -4166,6 +4185,7 @@ dependencies = [
  "parking_lot",
  "rand 0.8.8",
  "rd-core",
+ "rd-platform-windows",
  "rd-protocol",
  "rd-telemetry",
  "serde",
@@ -4177,7 +4197,7 @@ dependencies = [
 
 [[package]]
 name = "rd-platform-windows"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "anyhow",
  "rd-core",
@@ -4187,7 +4207,7 @@ dependencies = [
 
 [[package]]
 name = "rd-protocol"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "anyhow",
  "bytes",
@@ -4204,7 +4224,7 @@ dependencies = [
 
 [[package]]
 name = "rd-qos"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "rd-core",
  "rd-telemetry",
@@ -4214,7 +4234,7 @@ dependencies = [
 
 [[package]]
 name = "rd-render"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "anyhow",
  "bytes",
@@ -4230,7 +4250,7 @@ dependencies = [
 
 [[package]]
 name = "rd-security"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "anyhow",
  "argon2",
@@ -4251,7 +4271,7 @@ dependencies = [
 
 [[package]]
 name = "rd-session"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "anyhow",
  "blake3",
@@ -4285,7 +4305,7 @@ dependencies = [
 
 [[package]]
 name = "rd-storage"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "anyhow",
  "parking_lot",
@@ -4299,7 +4319,7 @@ dependencies = [
 
 [[package]]
 name = "rd-telemetry"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "anyhow",
  "parking_lot",
@@ -4515,7 +4535,7 @@ version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1167586491e2b18b8bfbb293e8180ec17c201c4f076d7cb3070ca964e7598f98"
 dependencies = [
- "core-foundation",
+ "core-foundation 0.10.1",
  "core-foundation-sys",
  "jni 0.22.4",
  "log",
@@ -4646,7 +4666,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b7f4bc775c73d9a02cde8bf7b2ec4c9d12743edf609006c7facc23998404cd1d"
 dependencies = [
  "bitflags",
- "core-foundation",
+ "core-foundation 0.10.1",
  "core-foundation-sys",
  "libc",
  "security-framework-sys",
@@ -5217,12 +5237,23 @@ dependencies = [
 
 [[package]]
 name = "system-configuration"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a13f3d0daba03132c0aa9767f98351b3488edc2c100cda2d2ec2b04f3d8d3c8b"
+dependencies = [
+ "bitflags",
+ "core-foundation 0.9.4",
+ "system-configuration-sys",
+]
+
+[[package]]
+name = "system-configuration"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "501336eb7ba9e417300a6a0fa985721065467aa83a6dcf0422a8e43e4c0328fa"
 dependencies = [
  "bitflags",
- "core-foundation",
+ "core-foundation 0.10.1",
  "system-configuration-sys",
 ]
 
@@ -5271,7 +5302,7 @@ dependencies = [
  "async-channel",
  "bitflags",
  "block2",
- "core-foundation",
+ "core-foundation 0.10.1",
  "core-graphics",
  "crossbeam-channel",
  "dbus",

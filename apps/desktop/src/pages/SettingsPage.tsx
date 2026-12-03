@@ -1,9 +1,12 @@
 import React, { useEffect, useState } from "react";
 import {
+  ArrowUpCircle,
   Cpu,
+  ExternalLink,
   FolderSync,
   Lock,
   Network,
+  RefreshCw,
   RotateCcw,
   Save,
   Settings,
@@ -13,10 +16,15 @@ import {
 import { api } from "../services/tauri";
 import { useAppStore } from "../stores/appStore";
 import type { AppConfig, NetworkMode, ProxyMode, VideoCodec } from "../types";
+import { formatBundleKind, formatBytes, formatTimestampMs } from "../utils/format";
 
 export const SettingsPage: React.FC = () => {
   const storeConfig = useAppStore((s) => s.config);
   const loadBootstrap = useAppStore((s) => s.loadBootstrap);
+  const updateState = useAppStore((s) => s.updateState);
+  const checkForUpdates = useAppStore((s) => s.checkForUpdates);
+  const setUpdateModalOpen = useAppStore((s) => s.setUpdateModalOpen);
+  const skipUpdateVersion = useAppStore((s) => s.skipUpdateVersion);
   const pushToast = useAppStore((s) => s.pushToast);
 
   const [draft, setDraft] = useState<AppConfig | null>(null);
@@ -342,6 +350,7 @@ export const SettingsPage: React.FC = () => {
                   }
                   className="w-full px-2.5 py-2 rounded-lg bg-slate-950 border border-slate-800 text-slate-200 focus:outline-none"
                 >
+                  <option value="auto">自动协商 (H.264/HEVC/AV1)</option>
                   <option value="h264">H.264 (AVC)</option>
                   <option value="hevc">H.265 (HEVC)</option>
                   <option value="av1">AV1</option>
@@ -607,6 +616,155 @@ export const SettingsPage: React.FC = () => {
               <span className="font-mono text-[11px] text-slate-500">DISABLED</span>
             </div>
           </div>
+        </div>
+
+        {/* 软件版本与自动更新 */}
+        <div className="console-card rounded-xl p-5 space-y-4 lg:col-span-2">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <h2 className="text-sm font-semibold text-slate-100 flex items-center gap-2">
+              <ArrowUpCircle className="w-4 h-4 text-cyan-400" />
+              <span>软件版本与 GitHub 自动更新</span>
+            </h2>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() =>
+                  api.openReleasePage().catch((e) => pushToast("error", String(e)))
+                }
+                className="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-xs text-slate-300 flex items-center gap-1.5 cursor-pointer"
+              >
+                <ExternalLink className="w-3.5 h-3.5" />
+                <span>GitHub Releases</span>
+              </button>
+
+              {updateState?.available && (
+                <button
+                  type="button"
+                  onClick={() => setUpdateModalOpen(true)}
+                  className="px-3.5 py-1.5 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 text-xs font-semibold text-emerald-200 flex items-center gap-1.5 cursor-pointer"
+                >
+                  <ArrowUpCircle className="w-3.5 h-3.5" />
+                  <span>安装新版本 v{updateState.available.version}</span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                disabled={
+                  updateState?.phase === "checking" ||
+                  updateState?.phase === "downloading" ||
+                  updateState?.phase === "verifying" ||
+                  updateState?.phase === "installing"
+                }
+                onClick={() => void checkForUpdates(true)}
+                className="px-3.5 py-1.5 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+              >
+                <RefreshCw
+                  className={`w-3.5 h-3.5 ${updateState?.phase === "checking" ? "animate-spin" : ""}`}
+                />
+                <span>
+                  {updateState?.phase === "checking" ? "检查中..." : "立即检查更新"}
+                </span>
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+            <div className="rounded-lg bg-slate-950/75 border border-slate-800 px-3.5 py-2.5 space-y-1">
+              <div className="text-slate-400">当前版本与打包格式</div>
+              <div className="font-mono text-slate-100">
+                v{updateState?.current_version ?? __APP_VERSION__} ·{" "}
+                {formatBundleKind(updateState?.installed_bundle_kind ?? "portable")}
+              </div>
+            </div>
+
+            <div className="rounded-lg bg-slate-950/75 border border-slate-800 px-3.5 py-2.5 space-y-1">
+              <div className="text-slate-400">上次检查时间</div>
+              <div className="font-mono text-slate-200">
+                {formatTimestampMs(updateState?.last_checked_unix_ms)}
+              </div>
+            </div>
+
+            <div className="rounded-lg bg-slate-950/75 border border-slate-800 px-3.5 py-2.5 space-y-1">
+              <div className="text-slate-400">更新状态</div>
+              <div className="font-mono text-cyan-300 truncate">
+                {updateState?.phase === "checking"
+                  ? "正在查询 GitHub Releases..."
+                  : updateState?.phase === "up_to_date"
+                    ? "已是最新版本"
+                    : updateState?.phase === "available" && updateState.available
+                      ? `发现新版本 v${updateState.available.version}`
+                      : updateState?.phase === "downloading"
+                        ? `正在下载 (${Math.round(updateState.progress_percent)}%)`
+                        : updateState?.phase === "verifying"
+                          ? "正在校验 SHA-256..."
+                          : updateState?.phase === "installing"
+                            ? "正在启动安装程序..."
+                            : updateState?.phase === "error"
+                              ? "检查或下载失败"
+                              : "等待检查"}
+              </div>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+            <label className="flex items-center justify-between px-3.5 py-2.5 rounded-lg bg-slate-950/75 border border-slate-800 cursor-pointer">
+              <div>
+                <div className="text-slate-200 font-medium">启动时自动检查 GitHub 新版本</div>
+                <div className="text-[11px] text-slate-500 mt-0.5">
+                  发现版本后校验 SHA-256 并弹窗提示（修改后请点击右上角“保存配置”）
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                checked={draft.application.auto_check_updates}
+                onChange={(e) =>
+                  setDraft({
+                    ...draft,
+                    application: {
+                      ...draft.application,
+                      auto_check_updates: e.target.checked,
+                    },
+                  })
+                }
+                className="accent-cyan-400 shrink-0 ml-3"
+              />
+            </label>
+
+            <div className="flex items-center justify-between px-3.5 py-2.5 rounded-lg bg-slate-950/75 border border-slate-800">
+              <div>
+                <div className="text-slate-200 font-medium">已忽略自动弹窗的版本</div>
+                <div className="text-[11px] font-mono text-slate-400 mt-0.5">
+                  {draft.application.skipped_update_version
+                    ? `v${draft.application.skipped_update_version}`
+                    : "无（所有新版本均会弹窗提醒）"}
+                </div>
+              </div>
+              {draft.application.skipped_update_version && (
+                <button
+                  type="button"
+                  onClick={() => void skipUpdateVersion("")}
+                  className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] text-slate-200 cursor-pointer"
+                >
+                  恢复提醒
+                </button>
+              )}
+            </div>
+          </div>
+
+          {draft.network.mode === "lan_only" && (
+            <div className="text-[11px] text-amber-300/90 bg-amber-500/10 border border-amber-500/25 rounded-lg px-3 py-2">
+              当前网络模式为仅局域网 (lan_only)，系统已禁止所有外网 GitHub 更新请求。
+            </div>
+          )}
+
+          {updateState?.error && (
+            <div className="text-xs text-rose-200 bg-rose-500/10 border border-rose-500/30 rounded-lg px-3 py-2 break-words">
+              {updateState.error}
+              {updateState.available?.size ? ` (目标安装包 ${formatBytes(updateState.available.size)})` : ""}
+            </div>
+          )}
         </div>
       </div>
     </div>

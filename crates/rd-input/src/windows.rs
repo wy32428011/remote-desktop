@@ -9,7 +9,10 @@ use crate::{
 mod imp {
     use super::*;
     use rd_platform_windows::dpi::{attach_active_input_desktop, ThreadDpiGuard};
+    use rd_platform_windows::sysinfo::check_foreground_uipi_blocked;
     use std::mem::size_of;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
     use windows::Win32::Foundation::GetLastError;
     use windows::Win32::System::Shutdown::LockWorkStation;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -21,24 +24,156 @@ mod imp {
         MOUSEEVENTF_XUP, MOUSEINPUT, MOUSE_EVENT_FLAGS, VIRTUAL_KEY,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-        SM_YVIRTUALSCREEN,
+        GetForegroundWindow, GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+        SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
     };
+
+    enum InputWorkerCmd {
+        SendInputs {
+            inputs: Vec<INPUT>,
+            check_uipi: bool,
+            reply: mpsc::SyncSender<Result<()>>,
+        },
+        VirtualDesktop {
+            reply: mpsc::SyncSender<DesktopRect>,
+        },
+        LockWorkstation {
+            reply: mpsc::SyncSender<Result<()>>,
+        },
+        Shutdown,
+    }
+
+    // SAFETY: `INPUT` is a plain POD Win32 struct containing integer coordinates/scancodes/flags.
+    unsafe impl Send for InputWorkerCmd {}
 
     pub struct WindowsInputInjector {
         tracker: PressedStateTracker,
         restricted: bool,
+        tx: Option<mpsc::SyncSender<InputWorkerCmd>>,
+        worker: Option<std::thread::JoinHandle<()>>,
     }
 
     impl WindowsInputInjector {
         pub fn new() -> Self {
+            let (tx, rx) = mpsc::sync_channel::<InputWorkerCmd>(64);
+            let worker = std::thread::Builder::new()
+                .name("rd-host-input".into())
+                .spawn(move || Self::worker_loop(rx))
+                .ok();
             Self {
                 tracker: PressedStateTracker::default(),
                 restricted: false,
+                tx: worker.as_ref().map(|_| tx),
+                worker,
             }
         }
 
-        fn virtual_desktop_rect() -> DesktopRect {
+        fn worker_loop(rx: mpsc::Receiver<InputWorkerCmd>) {
+            let _dpi = ThreadDpiGuard::enter_per_monitor_v2();
+            attach_active_input_desktop();
+
+            let mut last_fg_hwnd: isize = 0;
+            let mut last_uipi_check = Instant::now() - Duration::from_secs(5);
+            let mut cached_uipi_reason: Option<String> = None;
+
+            while let Ok(cmd) = rx.recv() {
+                match cmd {
+                    InputWorkerCmd::SendInputs {
+                        inputs,
+                        check_uipi,
+                        reply,
+                    } => {
+                        let res = Self::exec_send_inputs(
+                            &inputs,
+                            check_uipi,
+                            &mut last_fg_hwnd,
+                            &mut last_uipi_check,
+                            &mut cached_uipi_reason,
+                        );
+                        let _ = reply.send(res);
+                    }
+                    InputWorkerCmd::VirtualDesktop { reply } => {
+                        let rect = unsafe {
+                            DesktopRect {
+                                x: GetSystemMetrics(SM_XVIRTUALSCREEN),
+                                y: GetSystemMetrics(SM_YVIRTUALSCREEN),
+                                width: GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                                height: GetSystemMetrics(SM_CYVIRTUALSCREEN),
+                            }
+                        };
+                        let _ = reply.send(rect);
+                    }
+                    InputWorkerCmd::LockWorkstation { reply } => {
+                        let res = unsafe { LockWorkStation() }
+                            .map_err(|e| RdError::Input(format!("LockWorkStation 失败: {e}")));
+                        let _ = reply.send(res);
+                    }
+                    InputWorkerCmd::Shutdown => break,
+                }
+            }
+        }
+
+        fn exec_send_inputs(
+            inputs: &[INPUT],
+            check_uipi: bool,
+            last_fg_hwnd: &mut isize,
+            last_uipi_check: &mut Instant,
+            cached_uipi_reason: &mut Option<String>,
+        ) -> Result<()> {
+            if inputs.is_empty() {
+                return Ok(());
+            }
+
+            if check_uipi {
+                let fg = unsafe { GetForegroundWindow() }.0 as isize;
+                if fg != *last_fg_hwnd || last_uipi_check.elapsed() >= Duration::from_millis(500) {
+                    *last_fg_hwnd = fg;
+                    *last_uipi_check = Instant::now();
+                    *cached_uipi_reason = check_foreground_uipi_blocked();
+                }
+            }
+
+            let sent = unsafe { SendInput(inputs, size_of::<INPUT>() as i32) };
+            if sent > 0 {
+                if check_uipi {
+                    if let Some(reason) = cached_uipi_reason.as_ref() {
+                        return Err(RdError::Input(reason.clone()));
+                    }
+                }
+                return Ok(());
+            }
+
+            // Retry once after re-attaching the dedicated OS input thread to the active input desktop
+            attach_active_input_desktop();
+            let retry = unsafe { SendInput(inputs, size_of::<INPUT>() as i32) };
+            if retry > 0 {
+                if check_uipi {
+                    if let Some(reason) = cached_uipi_reason.as_ref() {
+                        return Err(RdError::Input(reason.clone()));
+                    }
+                }
+                return Ok(());
+            }
+
+            if let Some(reason) = check_foreground_uipi_blocked() {
+                *cached_uipi_reason = Some(reason.clone());
+                return Err(RdError::Input(reason));
+            }
+            let err = unsafe { GetLastError() };
+            Err(RdError::Input(format!(
+                "SendInput 返回 0 (last_error={err:?})，前景窗口可能处于较高权限级别 (UIPI)"
+            )))
+        }
+
+        fn virtual_desktop_rect(&self) -> DesktopRect {
+            if let Some(tx) = &self.tx {
+                let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+                if tx.send(InputWorkerCmd::VirtualDesktop { reply: reply_tx }).is_ok() {
+                    if let Ok(rect) = reply_rx.recv_timeout(Duration::from_millis(500)) {
+                        return rect;
+                    }
+                }
+            }
             let _dpi = ThreadDpiGuard::enter_per_monitor_v2();
             unsafe {
                 DesktopRect {
@@ -51,25 +186,33 @@ mod imp {
         }
 
         fn send_raw_inputs(&mut self, inputs: &[INPUT]) -> Result<()> {
+            self.send_raw_inputs_inner(inputs, true)
+        }
+
+        fn send_raw_inputs_inner(&mut self, inputs: &[INPUT], check_uipi: bool) -> Result<()> {
             if inputs.is_empty() {
                 return Ok(());
             }
-            let sent = unsafe { SendInput(inputs, size_of::<INPUT>() as i32) };
-            if sent > 0 {
-                self.restricted = false;
-                return Ok(());
-            }
-            attach_active_input_desktop();
-            let retry = unsafe { SendInput(inputs, size_of::<INPUT>() as i32) };
-            if retry > 0 {
-                self.restricted = false;
-                return Ok(());
-            }
-            self.restricted = true;
-            let err = unsafe { GetLastError() };
-            Err(RdError::Input(format!(
-                "SendInput 返回 0 (last_error={err:?})，前景窗口可能处于较高权限级别 (UIPI)"
-            )))
+            let res = if let Some(tx) = &self.tx {
+                let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+                tx.send(InputWorkerCmd::SendInputs {
+                    inputs: inputs.to_vec(),
+                    check_uipi,
+                    reply: reply_tx,
+                })
+                .map_err(|_| RdError::Input("输入注入工作线程已退出".into()))?;
+                reply_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .map_err(|_| RdError::Input("等待输入注入工作线程响应超时".into()))?
+            } else {
+                let mut fg = 0isize;
+                let mut ts = Instant::now() - Duration::from_secs(5);
+                let mut cached = None;
+                Self::exec_send_inputs(inputs, check_uipi, &mut fg, &mut ts, &mut cached)
+            };
+
+            self.restricted = res.is_err();
+            res
         }
 
         fn make_mouse_input(dx: i32, dy: i32, mouse_data: u32, flags: u32) -> INPUT {
@@ -161,6 +304,12 @@ mod imp {
     impl Drop for WindowsInputInjector {
         fn drop(&mut self) {
             let _ = self.release_all_inputs();
+            if let Some(tx) = self.tx.take() {
+                let _ = tx.send(InputWorkerCmd::Shutdown);
+            }
+            if let Some(h) = self.worker.take() {
+                let _ = h.join();
+            }
         }
     }
 
@@ -171,7 +320,7 @@ mod imp {
             x_norm: f32,
             y_norm: f32,
         ) -> Result<()> {
-            let vdesk = Self::virtual_desktop_rect();
+            let vdesk = self.virtual_desktop_rect();
             let (vx, vy) = map_normalized_to_virtual_desktop(x_norm, y_norm, display, vdesk);
             let flags = (MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK).0;
             self.send_raw_inputs(&[Self::make_mouse_input(vx, vy, 0, flags)])
@@ -204,7 +353,7 @@ mod imp {
 
             // Atomic batch of coordinate positioning + button click per spec section 9.1
             if let (Some(disp), Some((xn, yn))) = (display, coords) {
-                let vdesk = Self::virtual_desktop_rect();
+                let vdesk = self.virtual_desktop_rect();
                 let (vx, vy) = map_normalized_to_virtual_desktop(xn, yn, disp, vdesk);
                 let move_flags =
                     (MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK).0;
@@ -281,7 +430,7 @@ mod imp {
                 };
                 inputs.push(Self::make_mouse_input(0, 0, data, flags));
             }
-            self.send_raw_inputs(&inputs)
+            self.send_raw_inputs_inner(&inputs, false)
         }
 
         fn send_shortcut(&mut self, kind: SystemShortcut) -> Result<()> {
@@ -298,9 +447,17 @@ mod imp {
                 SystemShortcut::AltTab => {
                     self.send_vk_scancode_combo(&[(0xA4, 0x38, false), (0x09, 0x0F, false)])?
                 }
-                SystemShortcut::LockScreen => unsafe {
-                    let _ = LockWorkStation();
-                },
+                SystemShortcut::LockScreen => {
+                    if let Some(tx) = &self.tx {
+                        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+                        let _ = tx.send(InputWorkerCmd::LockWorkstation { reply: reply_tx });
+                        let _ = reply_rx.recv_timeout(Duration::from_secs(2));
+                    } else {
+                        unsafe {
+                            let _ = LockWorkStation();
+                        }
+                    }
+                }
             }
             Ok(())
         }

@@ -52,6 +52,8 @@ pub struct TelemetrySnapshot {
     pub rtt_p95_ms: Option<f32>,
     pub capture_fps: f32,
     pub encode_fps: f32,
+    #[serde(default)]
+    pub rx_fps: f32,
     pub render_fps: f32,
     pub encode_ms: Option<f32>,
     pub encode_p95_ms: Option<f32>,
@@ -94,6 +96,7 @@ impl Default for TelemetrySnapshot {
             rtt_p95_ms: None,
             capture_fps: 0.0,
             encode_fps: 0.0,
+            rx_fps: 0.0,
             render_fps: 0.0,
             encode_ms: None,
             encode_p95_ms: None,

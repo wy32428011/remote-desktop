@@ -192,22 +192,38 @@ mod tests {
         send_encoded_frame_hybrid(&host_conn, 1, &idr, &limiter, &mut tx_stats, Some(&gate))
             .await
             .unwrap();
-        send_encoded_frame_hybrid(&host_conn, 1, &p2, &limiter, &mut tx_stats, Some(&gate))
-            .await
-            .unwrap();
         assert_eq!(tx_stats.keyframes_sent, 1);
-        assert_eq!(tx_stats.pframes_sent_datagram + tx_stats.pframes_sent_stream_fallback, 1);
 
         let mut got_kf = false;
-        let mut got_p2 = false;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        while !(got_kf && got_p2) && tokio::time::Instant::now() < deadline {
+        let deadline_kf = tokio::time::Instant::now() + Duration::from_secs(3);
+        while !got_kf && tokio::time::Instant::now() < deadline_kf {
             tokio::select! {
                 Ok((hdr, recv)) = ctrl_conn.accept_uni_with_header() => {
                     if hdr.channel == ChannelId::Video {
                         let pkt = rd_network::stream::recv_video_short_stream(recv, 4*1024*1024, Duration::from_secs(1)).await.unwrap();
                         if let Some(f) = rx_pipe.on_incoming_packet(&pkt, true).frame {
                             if f.frame_id == 1 { got_kf = true; }
+                        }
+                    }
+                }
+                _ = tokio::time::sleep_until(deadline_kf) => break,
+            }
+        }
+        assert!(got_kf, "must receive IDR short-stream first");
+
+        send_encoded_frame_hybrid(&host_conn, 1, &p2, &limiter, &mut tx_stats, Some(&gate))
+            .await
+            .unwrap();
+        assert_eq!(tx_stats.pframes_sent_datagram + tx_stats.pframes_sent_stream_fallback, 1);
+
+        let mut got_p2 = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while !got_p2 && tokio::time::Instant::now() < deadline {
+            tokio::select! {
+                Ok((hdr, recv)) = ctrl_conn.accept_uni_with_header() => {
+                    if hdr.channel == ChannelId::Video {
+                        let pkt = rd_network::stream::recv_video_short_stream(recv, 4*1024*1024, Duration::from_secs(1)).await.unwrap();
+                        if let Some(f) = rx_pipe.on_incoming_packet(&pkt, true).frame {
                             if f.frame_id == 2 { got_p2 = true; }
                         }
                     }
@@ -217,6 +233,7 @@ mod tests {
                         if f.frame_id == 2 { got_p2 = true; }
                     }
                 }
+                _ = tokio::time::sleep_until(deadline) => break,
             }
         }
         assert!(got_kf && got_p2, "must receive both IDR short-stream and multi-fragment P2");

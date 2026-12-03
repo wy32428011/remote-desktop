@@ -22,8 +22,8 @@ use windows::Win32::Media::MediaFoundation::{
     MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
     MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MF_E_TRANSFORM_NEED_MORE_INPUT,
     MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
-    MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SA_D3D11_AWARE, MF_VERSION, MFMediaType_Video,
-    MFSTARTUP_NOSOCKET,
+    MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SA_D3D11_AWARE, MF_TRANSFORM_ASYNC, MF_VERSION,
+    MFMediaType_Video, MFSTARTUP_NOSOCKET,
 };
 use windows::Win32::System::Com::{
     CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_MULTITHREADED,
@@ -118,31 +118,43 @@ fn enumerate_decoder_activates(codec: VideoCodec) -> Vec<(IMFActivate, String)> 
     };
 
     let mut result = Vec::new();
-    let flags = MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER;
-    let mut activates_ptr: *mut Option<IMFActivate> = ptr::null_mut();
-    let mut count = 0u32;
-    let ok = unsafe {
-        MFTEnumEx(
-            MFT_CATEGORY_VIDEO_DECODER,
-            flags,
-            Some(&in_info),
-            Some(&out_info),
-            &mut activates_ptr,
-            &mut count,
-        )
-    };
-    if ok.is_ok() && !activates_ptr.is_null() && count > 0 {
-        let slice = unsafe { std::slice::from_raw_parts(activates_ptr, count as usize) };
-        for item in slice {
-            if let Some(act) = item.as_ref() {
-                result.push((act.clone(), activate_friendly_name(act)));
+    let mut seen_names = std::collections::HashSet::new();
+
+    // Prefer synchronous MFTs first (e.g. Microsoft H264/HEVC/AV1 Video Decoder MFT, which
+    // support D3D11VA zero-copy synchronously without IMFMediaEventGenerator Async locking),
+    // then include additional hardware MFTs as secondary candidates.
+    for flags in [
+        MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
+        MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
+    ] {
+        let mut activates_ptr: *mut Option<IMFActivate> = ptr::null_mut();
+        let mut count = 0u32;
+        let ok = unsafe {
+            MFTEnumEx(
+                MFT_CATEGORY_VIDEO_DECODER,
+                flags,
+                Some(&in_info),
+                Some(&out_info),
+                &mut activates_ptr,
+                &mut count,
+            )
+        };
+        if ok.is_ok() && !activates_ptr.is_null() && count > 0 {
+            let slice = unsafe { std::slice::from_raw_parts(activates_ptr, count as usize) };
+            for item in slice {
+                if let Some(act) = item.as_ref() {
+                    let name = activate_friendly_name(act);
+                    if seen_names.insert(name.clone()) {
+                        result.push((act.clone(), name));
+                    }
+                }
             }
-        }
-        unsafe {
-            for item in std::slice::from_raw_parts_mut(activates_ptr, count as usize) {
-                drop(item.take());
+            unsafe {
+                for item in std::slice::from_raw_parts_mut(activates_ptr, count as usize) {
+                    drop(item.take());
+                }
+                CoTaskMemFree(Some(activates_ptr as _));
             }
-            CoTaskMemFree(Some(activates_ptr as _));
         }
     }
     result
@@ -266,6 +278,37 @@ impl MfHardwareDecoder {
         width: u32,
         height: u32,
     ) -> Result<Self> {
+        match Self::new_with_mode(device.clone(), context.clone(), codec, width, height, true) {
+            Ok(dec) => Ok(dec),
+            Err(hw_err) => {
+                debug!(
+                    ?codec,
+                    error = %hw_err,
+                    "D3D11VA hardware decoder init failed; retrying in software NV12 mode"
+                );
+                Self::new_with_mode(device, context, codec, width, height, false)
+            }
+        }
+    }
+
+    pub fn new_software(
+        device: ID3D11Device,
+        context: ID3D11DeviceContext,
+        codec: VideoCodec,
+        width: u32,
+        height: u32,
+    ) -> Result<Self> {
+        Self::new_with_mode(device, context, codec, width, height, false)
+    }
+
+    fn new_with_mode(
+        device: ID3D11Device,
+        context: ID3D11DeviceContext,
+        codec: VideoCodec,
+        width: u32,
+        height: u32,
+        allow_d3d11va: bool,
+    ) -> Result<Self> {
         let guard = ComMfGuard::new()?;
         if let Ok(mt) = device.cast::<ID3D11Multithread>() {
             unsafe { let _ = mt.SetMultithreadProtected(true); }
@@ -282,86 +325,125 @@ impl MfHardwareDecoder {
             return Err(anyhow!("未注册 {codec:?} Media Foundation 解码器"));
         }
 
-        let mut chosen: Option<(IMFTransform, IMFActivate, String, bool)> = None;
-        let mut last_err = None;
-        for (act, name) in candidates {
-            match unsafe { act.ActivateObject::<IMFTransform>() } {
-                Ok(mft) => {
-                    let d3d_aware = unsafe { mft.GetAttributes() }
-                        .ok()
-                        .and_then(|a| unsafe { a.GetUINT32(&MF_SA_D3D11_AWARE) }.ok())
-                        .unwrap_or(0)
-                        != 0;
-                    chosen = Some((mft, act, name, d3d_aware));
-                    if d3d_aware {
-                        break;
-                    }
-                }
-                Err(err) => last_err = Some(err),
-            }
-        }
-
-        let (mft, activate, raw_name, d3d_aware) =
-            chosen.ok_or_else(|| anyhow!("激活解码器失败 {codec:?}: {last_err:?}"))?;
-
-        if let Ok(attrs) = unsafe { mft.GetAttributes() } {
-            unsafe {
-                let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
-                let _ = attrs.SetUINT32(&CODECAPI_AVLowLatencyMode, 1);
-            }
-        }
-        if let Ok(api) = mft.cast::<ICodecAPI>() {
-            unsafe { let _ = api.SetValue(&CODECAPI_AVLowLatencyMode, &variant_bool(true)); }
-        }
-
-        let d3d11_bound = if d3d_aware {
-            let mgr_unk: windows::core::IUnknown = d3d_manager.cast()?;
-            unsafe { mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, mgr_unk.as_raw() as usize) }.is_ok()
-        } else {
-            false
-        };
-
         let w = (width & !1).max(2);
         let h = (height & !1).max(2);
-        Self::configure_input_type(&mft, codec, w, h)?;
-        let (coded_w, coded_h) = Self::configure_nv12_output_type(&mft, w, h)?;
+        let mut last_err: Option<anyhow::Error> = None;
 
-        let out_info = unsafe { mft.GetOutputStreamInfo(0) }.unwrap_or_default();
-        let provides_samples = (out_info.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32)) != 0;
+        for (act, raw_name) in candidates {
+            let mft = match unsafe { act.ActivateObject::<IMFTransform>() } {
+                Ok(m) => m,
+                Err(err) => {
+                    last_err = Some(anyhow!("ActivateObject({raw_name}) failed: {err}"));
+                    continue;
+                }
+            };
 
-        unsafe {
-            let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
-            let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+            let attrs_opt = unsafe { mft.GetAttributes() }.ok();
+            let is_async = attrs_opt
+                .as_ref()
+                .and_then(|a| unsafe { a.GetUINT32(&MF_TRANSFORM_ASYNC) }.ok())
+                .unwrap_or(0)
+                != 0;
+            if is_async {
+                debug!(
+                    decoder = %raw_name,
+                    "skipping Async MF decoder MFT (synchronous decoder loop requires sync MFT)"
+                );
+                let _ = unsafe { act.ShutdownObject() };
+                continue;
+            }
+
+            let d3d_aware = attrs_opt
+                .as_ref()
+                .and_then(|a| unsafe { a.GetUINT32(&MF_SA_D3D11_AWARE) }.ok())
+                .unwrap_or(0)
+                != 0;
+
+            if let Some(attrs) = attrs_opt.as_ref() {
+                unsafe {
+                    let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
+                    let _ = attrs.SetUINT32(&CODECAPI_AVLowLatencyMode, 1);
+                }
+            }
+            if let Ok(api) = mft.cast::<ICodecAPI>() {
+                unsafe { let _ = api.SetValue(&CODECAPI_AVLowLatencyMode, &variant_bool(true)); }
+            }
+
+            let d3d11_bound = if allow_d3d11va && d3d_aware {
+                match d3d_manager.cast::<windows::core::IUnknown>() {
+                    Ok(mgr_unk) => unsafe {
+                        mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, mgr_unk.as_raw() as usize)
+                    }
+                    .is_ok(),
+                    Err(_) => false,
+                }
+            } else {
+                false
+            };
+
+            if let Err(err) = Self::configure_input_type(&mft, codec, w, h) {
+                last_err = Some(anyhow!("{raw_name} SetInputType failed: {err}"));
+                let _ = unsafe { act.ShutdownObject() };
+                continue;
+            }
+            let (coded_w, coded_h) = match Self::configure_nv12_output_type(&mft, w, h) {
+                Ok(dims) => dims,
+                Err(err) => {
+                    last_err = Some(anyhow!("{raw_name} SetOutputType(NV12) failed: {err}"));
+                    let _ = unsafe { act.ShutdownObject() };
+                    continue;
+                }
+            };
+
+            let out_info = unsafe { mft.GetOutputStreamInfo(0) }.unwrap_or_default();
+            let provides_samples =
+                (out_info.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32)) != 0;
+
+            unsafe {
+                let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+                let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+            }
+
+            let decoder_name = if d3d11_bound {
+                format!("{raw_name} (D3D11VA)")
+            } else {
+                format!("{raw_name} (SW)")
+            };
+
+            info!(
+                ?codec,
+                decoder = %decoder_name,
+                d3d11_bound,
+                width = w,
+                height = h,
+                "MF decoder initialized"
+            );
+
+            return Ok(Self {
+                _guard: guard,
+                device,
+                context,
+                _d3d_manager: d3d_manager,
+                mft,
+                activate: act,
+                codec,
+                decoder_name,
+                d3d11_bound,
+                provides_samples,
+                coded_width: coded_w,
+                coded_height: coded_h,
+                display_width: w,
+                display_height: h,
+                output_nv12: None,
+                output_nv12_dims: (0, 0),
+                sample_index: 0,
+                cpu_upload_scratch: Vec::new(),
+            });
         }
 
-        let decoder_name = if d3d11_bound {
-            format!("{raw_name} (D3D11VA)")
-        } else {
-            format!("{raw_name} (SW)")
-        };
-
-        info!(?codec, decoder = %decoder_name, d3d11_bound, width = w, height = h, "MF decoder initialized");
-
-        Ok(Self {
-            _guard: guard,
-            device,
-            context,
-            _d3d_manager: d3d_manager,
-            mft,
-            activate,
-            codec,
-            decoder_name,
-            d3d11_bound,
-            provides_samples,
-            coded_width: coded_w,
-            coded_height: coded_h,
-            display_width: w,
-            display_height: h,
-            output_nv12: None,
-            output_nv12_dims: (0, 0),
-            sample_index: 0,
-            cpu_upload_scratch: Vec::new(),
-        })
+        Err(anyhow!(
+            "激活解码器失败 {codec:?} (allow_d3d11va={allow_d3d11va}): {last_err:?}"
+        ))
     }
 
     pub fn codec(&self) -> VideoCodec {

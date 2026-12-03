@@ -16,6 +16,7 @@ import type {
   TransferUiItem,
   TrustedDeviceRow,
   TrustStatus,
+  UpdateStateSnapshot,
 } from "../types";
 
 export const api = {
@@ -85,4 +86,11 @@ export const api = {
   getConfig: () => invoke<AppConfig>("get_config"),
   updateConfig: (config: AppConfig) => invoke<AppConfig>("update_config", { config }),
   resetDeviceIdentity: () => invoke<DeviceIdentity>("reset_device_identity"),
+  getUpdateState: () => invoke<UpdateStateSnapshot>("get_update_state"),
+  checkForUpdates: (manual = true) =>
+    invoke<UpdateStateSnapshot>("check_for_updates", { manual }),
+  downloadAndInstallUpdate: () => invoke<void>("download_and_install_update"),
+  skipUpdateVersion: (version: string) =>
+    invoke<UpdateStateSnapshot>("skip_update_version", { version }),
+  openReleasePage: (url?: string) => invoke<void>("open_release_page", { url }),
 };

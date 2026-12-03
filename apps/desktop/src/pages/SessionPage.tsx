@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import {
   Maximize2,
   Monitor,
@@ -27,6 +27,22 @@ export const SessionPage: React.FC = () => {
   const [fitMode, setFitMode] = useState(session?.fit_mode ?? "fit");
   const [viewOnly, setViewOnly] = useState(session?.view_only ?? false);
   const [relaunching, setRelaunching] = useState(false);
+
+  // Keep local viewport controls synchronized with authoritative backend SessionSnapshot
+  // so transient Connecting state never latches the native viewport into view-only mode.
+  useEffect(() => {
+    if (!session) return;
+    setCasVal(session.cas_sharpening);
+    setFitMode(session.fit_mode || "fit");
+    setViewOnly(session.view_only);
+  }, [session?.cas_sharpening, session?.fit_mode, session?.view_only, session?.session_epoch]);
+
+  const hostForcesViewOnly = Boolean(
+    session &&
+      session.role === "controller" &&
+      !session.permissions.control_mouse &&
+      !session.permissions.control_keyboard
+  );
 
   const handleRelaunchAsAdmin = async () => {
     setRelaunching(true);
@@ -203,7 +219,7 @@ export const SessionPage: React.FC = () => {
                   ].map((m) => (
                     <button
                       key={m.id}
-                      onClick={() => applyViewportOpts(m.id, casVal, viewOnly)}
+                      onClick={() => applyViewportOpts(m.id, casVal, session?.view_only ?? viewOnly)}
                       className={`flex-1 py-1.5 rounded-lg border text-[11px] cursor-pointer ${
                         fitMode === m.id
                           ? "bg-cyan-500/20 border-cyan-400/50 text-cyan-200"
@@ -247,20 +263,31 @@ export const SessionPage: React.FC = () => {
                   max={1}
                   step={0.05}
                   value={casVal}
-                  onChange={(e) => applyViewportOpts(fitMode, parseFloat(e.target.value), viewOnly)}
+                  onChange={(e) =>
+                    applyViewportOpts(
+                      fitMode,
+                      parseFloat(e.target.value),
+                      session?.view_only ?? viewOnly
+                    )
+                  }
                   className="w-full accent-cyan-400 cursor-pointer"
                 />
               </div>
 
               <button
+                disabled={hostForcesViewOnly}
                 onClick={() => applyViewportOpts(fitMode, casVal, !viewOnly)}
-                className={`px-3 py-1.5 rounded-lg border text-xs cursor-pointer ${
-                  viewOnly
+                className={`px-3 py-1.5 rounded-lg border text-xs cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed ${
+                  viewOnly || hostForcesViewOnly
                     ? "bg-amber-500/20 border-amber-500/40 text-amber-200"
-                    : "bg-slate-900 border-slate-800 text-slate-300"
+                    : "bg-emerald-500/15 border-emerald-500/40 text-emerald-200"
                 }`}
               >
-                {viewOnly ? "仅观看模式已开启" : "切换为只读观看"}
+                {hostForcesViewOnly
+                  ? "被控端仅授只读"
+                  : viewOnly
+                    ? "本地仅观看（点击恢复控制）"
+                    : "键鼠控制已开启（点击切只读）"}
               </button>
             </div>
           </div>
@@ -373,7 +400,7 @@ export const SessionPage: React.FC = () => {
       )}
 
       <TelemetryCharts telemetry={telemetry} />
-      <PerformanceMonitor telemetry={telemetry} />
+      <PerformanceMonitor telemetry={telemetry} role={session?.role} />
     </div>
   );
 };

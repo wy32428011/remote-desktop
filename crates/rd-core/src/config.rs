@@ -27,6 +27,8 @@ pub struct ApplicationConfig {
     pub language: String,
     pub auto_start: bool,
     pub minimize_to_tray: bool,
+    pub auto_check_updates: bool,
+    pub skipped_update_version: String,
 }
 
 impl Default for ApplicationConfig {
@@ -36,6 +38,8 @@ impl Default for ApplicationConfig {
             language: "zh-CN".to_string(),
             auto_start: false,
             minimize_to_tray: true,
+            auto_check_updates: true,
+            skipped_update_version: String::new(),
         }
     }
 }
@@ -486,5 +490,21 @@ mod tests {
         assert!(!eff.public_candidates_allowed);
         assert!(!eff.portmapper_enabled);
         assert!(!eff.unattended_allowed);
+    }
+
+    #[test]
+    fn legacy_application_config_defaults_update_fields() {
+        let legacy_toml = r#"
+[application]
+name = "LegacyHost"
+language = "zh-CN"
+auto_start = false
+minimize_to_tray = false
+"#;
+        let cfg = AppConfig::from_toml_str(legacy_toml).unwrap();
+        assert_eq!(cfg.application.name, "LegacyHost");
+        assert!(!cfg.application.minimize_to_tray);
+        assert!(cfg.application.auto_check_updates);
+        assert_eq!(cfg.application.skipped_update_version, "");
     }
 }
