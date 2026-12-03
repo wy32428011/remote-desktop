@@ -256,4 +256,21 @@ mod tests {
         assert!(inj.release_all_inputs().is_ok());
         drop(inj);
     }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_input_thread_desktop_grants_sendinput_without_access_denied() {
+        // Zero-delta relative move does not move the cursor or press any button/key,
+        // yet proves `attach_active_input_desktop()` grants `DESKTOP_JOURNALPLAYBACK`
+        // so `SendInput` never fails with `WIN32_ERROR(5)` (ERROR_ACCESS_DENIED).
+        let mut inj = create_input_injector();
+        let res = inj.move_mouse_rel(0, 0);
+        if let Err(err) = res {
+            let msg = err.to_string();
+            assert!(
+                !msg.contains("WIN32_ERROR(5)") && !msg.contains("SendInput 返回 0"),
+                "SendInput on rd-host-input thread must not fail with ERROR_ACCESS_DENIED (5): {msg}"
+            );
+        }
+    }
 }

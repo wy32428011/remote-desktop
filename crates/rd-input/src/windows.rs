@@ -160,9 +160,15 @@ mod imp {
                 return Err(RdError::Input(reason));
             }
             let err = unsafe { GetLastError() };
-            Err(RdError::Input(format!(
-                "SendInput 返回 0 (last_error={err:?})，前景窗口可能处于较高权限级别 (UIPI)"
-            )))
+            if rd_platform_windows::sysinfo::is_process_elevated() {
+                Err(RdError::Input(format!(
+                    "SendInput 返回 0 (last_error={err:?})，被控端已为管理员权限，可能处于安全桌面/锁屏/受保护进程或被安全策略拦截"
+                )))
+            } else {
+                Err(RdError::Input(format!(
+                    "SendInput 返回 0 (last_error={err:?})，前景窗口可能处于较高权限级别 (UIPI)"
+                )))
+            }
         }
 
         fn virtual_desktop_rect(&self) -> DesktopRect {

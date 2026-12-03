@@ -1754,9 +1754,13 @@ impl InputFailureReporter {
         }
         let elevated = rd_platform_windows::sysinfo::is_process_elevated();
         let err_text = err.to_string();
-        let msg = if !elevated || err_text.contains("UIPI") || err_text.contains("SendInput 返回 0")
+        let msg = if !elevated && (err_text.contains("UIPI") || err_text.contains("SendInput 返回 0"))
         {
             "被控端输入注入被 Windows 安全隔离 (UIPI) 拦截：目标前台窗口为管理员权限，而被控端当前为普通权限。请在被控端点击「以管理员身份重启」后再控制，或切回普通权限窗口。".to_string()
+        } else if err_text.contains("UIPI") || err_text.contains("SendInput 返回 0") {
+            format!(
+                "被控端已处于管理员权限，但键鼠注入仍被 Windows 安全桌面 / UIPI 或安全策略拦截 ({action})：{err_text}。若目标为 UAC 弹窗、锁屏界面或受保护系统窗口 (PPL)，普通管理员权限仍受限制；否则请检查安全软件拦截。"
+            )
         } else {
             format!("被控端键鼠注入失败 ({action}): {err_text}")
         };
