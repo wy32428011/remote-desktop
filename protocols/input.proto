@@ -1,0 +1,59 @@
+syntax = "proto3";
+package rd.proto.v1;
+
+message InputEvent {
+  uint64 pointer_seq = 1;
+  uint32 topology_epoch = 2;
+  uint32 display_numeric_id = 3;
+
+  oneof kind {
+    KeyEvent key = 10;
+    MouseButtonEvent mouse_button = 11;
+    MouseRelativeMove mouse_rel = 12;
+    MouseWheelEvent mouse_wheel = 13;
+    UnicodeTextEvent unicode_text = 14;
+    SystemShortcutEvent system_shortcut = 15;
+    MouseAbsoluteMove mouse_abs = 16;
+  }
+}
+
+message MouseAbsoluteMove {
+  float x_norm = 1;
+  float y_norm = 2;
+}
+
+message KeyEvent {
+  uint32 scancode = 1;
+  bool extended = 2;
+  bool pressed = 3;
+}
+
+message MouseButtonEvent {
+  uint32 button = 1; // 0=Left, 1=Right, 2=Middle, 3=X1, 4=X2
+  bool pressed = 2;
+  float x_norm = 3;
+  float y_norm = 4;
+  bool has_coords = 5;
+}
+
+message MouseRelativeMove {
+  int32 dx = 1;
+  int32 dy = 2;
+}
+
+message MouseWheelEvent {
+  int32 dx = 1;
+  int32 dy = 2;
+}
+
+message UnicodeTextEvent {
+  string text = 1;
+}
+
+message SystemShortcutEvent {
+  uint32 shortcut = 1; // 0=ShowDesktop, 1=TaskManager, 2=AltTab, 3=LockScreen, 4=CtrlAltDelInfo
+}
+
+message InputReset {
+  string reason = 1;
+}

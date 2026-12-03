@@ -1,0 +1,21 @@
+services:
+  iroh-relay:
+    image: n0computer/iroh-relay:latest
+    container_name: rd-iroh-relay
+    restart: unless-stopped
+    ports:
+      - "80:80/tcp"
+      - "443:443/tcp"
+      - "7842:7842/udp"
+      - "7842:7842/tcp"
+      - "127.0.0.1:9090:9090/tcp"
+    volumes:
+      - ./config.toml:/etc/iroh-relay/config.toml:ro
+      - iroh_relay_certs:/var/lib/iroh-relay/certs
+    # 若使用 access.shared_token，可通过环境变量注入单一口令（优先级高于配置文件）
+    # environment:
+    #   - IROH_RELAY_ACCESS_TOKEN=replace-with-strong-random-token
+    command: ["--config-path", "/etc/iroh-relay/config.toml"]
+
+volumes:
+  iroh_relay_certs:

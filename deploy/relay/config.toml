@@ -1,0 +1,43 @@
+# 私有 Iroh Relay 服务器配置模板（适配 iroh-relay 1.5.0 CLI Config 格式）
+# 部署前请将 hostname 与 contact 修改为您自持有的解析域名与邮箱地址。
+
+# 开启中继转发服务；设为 false 时仅提供 QUIC 地址发现辅助（STUN-like），不代传流量
+enable_relay = true
+
+# HTTP 服务监听地址（用于 Let's Encrypt HTTP-01 验证及探测响应）
+http_bind_addr = "[::]:80"
+
+# 开启基于 QUIC 的公网反射地址发现（端口 7842）
+enable_quic_addr_discovery = true
+
+# Prometheus 指标监听端点（默认绑定本地回环，避免公网暴露监控接口）
+enable_metrics = true
+metrics_bind_addr = "127.0.0.1:9090"
+
+# 访问控制策略（默认对所有持有有效节点 ID 的客户端开放，企业私有部署可切换下方受限模式）：
+# - "everyone"：允许任意 Iroh Endpoint 连接（端到端 QUIC 仍由客户端私钥鉴权）
+# - shared_token = ["<random-token>"] 或设置环境变量 IROH_RELAY_ACCESS_TOKEN（私有口令接入）
+# - allowlist = ["<64-hex-endpoint-id>"]（白名单限制仅允许指定客户端设备接入）
+access = "everyone"
+
+[tls]
+https_bind_addr = "[::]:443"
+quic_bind_addr = "[::]:7842"
+# 支持 "LetsEncrypt" | "Manual" | "Reloading"
+cert_mode = "LetsEncrypt"
+hostname = ["relay.example.com"]
+contact = "ops@example.com"
+cert_dir = "/var/lib/iroh-relay/certs"
+prod_tls = true
+
+# 若需使用外部自签/企业证书，请将 cert_mode 改为 "Manual" 并取消以下注释：
+# manual_cert_path = "/etc/iroh-relay/certs/default.crt"
+# manual_key_path = "/etc/iroh-relay/certs/default.key"
+
+# 可选连接与带宽限流（防止中继带宽被单一节点耗尽）：
+# [limits]
+# accept_conn_limit = 100.0
+# accept_conn_burst = 200
+# [limits.client.rx]
+# bytes_per_second = 5242880   # 5 MiB/s (约 40 Mbps)
+# max_burst_bytes = 2097152    # 2 MiB

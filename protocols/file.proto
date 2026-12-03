@@ -1,0 +1,32 @@
+syntax = "proto3";
+package rd.proto.v1;
+
+message FileOffer {
+  uint64 transfer_id = 1;
+  string file_name = 2;
+  uint64 total_bytes = 3;
+  bytes blake3_hash = 4;
+  uint64 resume_offset = 5;
+  bool is_upload = 6;
+}
+
+message FileAccept {
+  uint64 transfer_id = 1;
+  bool accepted = 2;
+  uint64 resume_offset = 3;
+  string reason = 4;
+}
+
+message FileProgress {
+  uint64 transfer_id = 1;
+  uint64 transferred_bytes = 2;
+  uint64 total_bytes = 3;
+  uint64 rate_bytes_per_sec = 4;
+}
+
+message FileComplete {
+  uint64 transfer_id = 1;
+  bool success = 2;
+  bytes blake3_hash = 3;
+  string error = 4;
+}

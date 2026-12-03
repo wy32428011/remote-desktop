@@ -1,0 +1,372 @@
+//! Native D3D11VA hardware decoder + zero-copy D3D11 Flip-Discard SwapChain renderer
+//! + Win32 Raw Input viewport window (no WebView2/WebSocket/IPC video frames).
+
+#[cfg(target_os = "windows")]
+pub mod decoder_windows;
+#[cfg(target_os = "windows")]
+pub mod renderer_d3d11;
+#[cfg(target_os = "windows")]
+mod window_windows;
+
+use bytes::Bytes;
+use parking_lot::{Mutex, RwLock};
+use rd_core::{CodecProfile, RdError, Result, VideoCodec};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Arc;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NativeDisplayFit {
+    #[default]
+    Fit,
+    Fill,
+    Actual1To1,
+}
+
+#[derive(Debug, Clone)]
+pub enum ViewportInputEvent {
+    Key {
+        scancode: u16,
+        extended: bool,
+        pressed: bool,
+    },
+    MouseMoveAbs {
+        display_numeric_id: u32,
+        x_norm: f32,
+        y_norm: f32,
+        pointer_seq: u64,
+        topology_epoch: u32,
+    },
+    MouseMoveRel {
+        dx: i32,
+        dy: i32,
+    },
+    MouseButton {
+        button: u32,
+        pressed: bool,
+        display_numeric_id: u32,
+        x_norm: f32,
+        y_norm: f32,
+        pointer_seq: u64,
+        topology_epoch: u32,
+    },
+    MouseWheel {
+        dx: i16,
+        dy: i16,
+    },
+    UnicodeText(String),
+    SystemShortcut(u32),
+    ReleaseAllInputs(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct NativeViewportConfig {
+    pub title: String,
+    pub initial_width: u32,
+    pub initial_height: u32,
+    pub display_numeric_id: u32,
+    pub topology_epoch: u32,
+    pub view_only: bool,
+    pub cas_sharpening: f32,
+    pub fit_mode: NativeDisplayFit,
+    pub borderless_fullscreen: bool,
+}
+
+impl Default for NativeViewportConfig {
+    fn default() -> Self {
+        Self {
+            title: "RemoteDesktop 原生视窗".to_string(),
+            initial_width: 1440,
+            initial_height: 860,
+            display_numeric_id: 0,
+            topology_epoch: 1,
+            view_only: false,
+            cas_sharpening: 0.35,
+            fit_mode: NativeDisplayFit::Fit,
+            borderless_fullscreen: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct NativeViewportStats {
+    pub active: bool,
+    pub decoder_name: String,
+    pub renderer_name: String,
+    pub render_fps: f32,
+    pub decode_ms: f32,
+    pub render_ms: f32,
+    pub decode_queue_depth: u32,
+    pub decoded_frames: u64,
+    pub dropped_frames: u64,
+    pub zero_copy_gpu: bool,
+    pub cas_strength: f32,
+    pub codec: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct RenderFrameInput {
+    pub config_id: u32,
+    pub codec: VideoCodec,
+    pub width: u32,
+    pub height: u32,
+    pub frame_id: u64,
+    pub capture_ts_us: u64,
+    pub is_keyframe: bool,
+    pub full_range: bool,
+    pub payload: Bytes,
+}
+
+pub(crate) struct NativeFrameQueue {
+    frames: VecDeque<RenderFrameInput>,
+    waiting_for_idr: bool,
+    dropped: u64,
+}
+
+impl NativeFrameQueue {
+    pub(crate) fn new() -> Self {
+        Self {
+            frames: VecDeque::with_capacity(4),
+            waiting_for_idr: true,
+            dropped: 0,
+        }
+    }
+
+    pub(crate) fn clear_for_new_config(&mut self) {
+        self.frames.clear();
+        self.waiting_for_idr = true;
+    }
+
+    pub(crate) fn push(&mut self, pkt: RenderFrameInput) -> (bool, bool) {
+        if pkt.is_keyframe {
+            let dropped = !self.frames.is_empty();
+            if dropped {
+                self.dropped += self.frames.len() as u64;
+                self.frames.clear();
+            }
+            self.waiting_for_idr = false;
+            self.frames.push_back(pkt);
+            return (dropped, false);
+        }
+        if self.waiting_for_idr {
+            self.dropped += 1;
+            return (true, false);
+        }
+        if self.frames.len() >= 3 {
+            if self.frames.front().is_some_and(|f| f.is_keyframe) {
+                // Preserve an unconsumed IDR at the front of the queue so the viewport still
+                // renders immediately instead of staying black while waiting for a fresh IDR.
+                self.dropped += 1;
+                return (true, true);
+            }
+            self.dropped += self.frames.len() as u64 + 1;
+            self.frames.clear();
+            self.waiting_for_idr = true;
+            return (true, true);
+        }
+        self.frames.push_back(pkt);
+        (false, false)
+    }
+
+    pub(crate) fn pop(&mut self) -> Option<RenderFrameInput> {
+        self.frames.pop_front()
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.frames.len()
+    }
+
+    pub(crate) fn dropped_total(&self) -> u64 {
+        self.dropped
+    }
+}
+
+pub(crate) struct SharedViewportState {
+    pub queue: Mutex<NativeFrameQueue>,
+    pub fit_mode: RwLock<NativeDisplayFit>,
+    pub cas_strength: RwLock<f32>,
+    pub display_numeric_id: AtomicU32,
+    pub topology_epoch: AtomicU32,
+    pub view_only: AtomicBool,
+    pub open: AtomicBool,
+    pub stop_requested: AtomicBool,
+    pub toggle_fullscreen_req: AtomicBool,
+    pub focus_req: AtomicBool,
+    pub path_badge: RwLock<String>,
+    pub stats: RwLock<NativeViewportStats>,
+}
+
+pub fn probe_decode_capabilities() -> Vec<CodecProfile> {
+    #[cfg(target_os = "windows")]
+    {
+        decoder_windows::probe_decode_capabilities()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        vec![CodecProfile {
+            codec: VideoCodec::H264,
+            profile: "main".into(),
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            surface: rd_core::SurfaceFormat::Nv12,
+            hardware: false,
+        }]
+    }
+}
+
+pub fn is_native_viewport_supported() -> bool {
+    cfg!(target_os = "windows")
+}
+
+pub struct NativeViewportHandle {
+    state: Arc<SharedViewportState>,
+    #[cfg(target_os = "windows")]
+    wake_fn: Arc<dyn Fn() + Send + Sync>,
+    #[cfg(target_os = "windows")]
+    close_fn: Arc<dyn Fn() + Send + Sync>,
+    #[cfg(target_os = "windows")]
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl NativeViewportHandle {
+    pub fn spawn(
+        cfg: NativeViewportConfig,
+        on_input: Arc<dyn Fn(ViewportInputEvent) + Send + Sync>,
+        on_request_keyframe: Arc<dyn Fn() + Send + Sync>,
+        on_closed: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<Self> {
+        #[cfg(target_os = "windows")]
+        {
+            window_windows::spawn_native_viewport(cfg, on_input, on_request_keyframe, on_closed)
+                .map_err(|e| RdError::Render(format!("启动原生视窗失败: {e:#}")))
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (cfg, on_input, on_request_keyframe, on_closed);
+            Err(RdError::Render("原生 D3D11 视窗仅支持 Windows".into()))
+        }
+    }
+
+    pub fn push_frame(&self, pkt: RenderFrameInput) -> bool {
+        if !self.state.open.load(Ordering::Relaxed) {
+            return false;
+        }
+        let (_, req_kf) = self.state.queue.lock().push(pkt);
+        #[cfg(target_os = "windows")]
+        (self.wake_fn)();
+        req_kf
+    }
+
+    pub fn set_display_topology(&self, display_numeric_id: u32, topology_epoch: u32) {
+        self.state
+            .display_numeric_id
+            .store(display_numeric_id, Ordering::Relaxed);
+        self.state
+            .topology_epoch
+            .store(topology_epoch, Ordering::Relaxed);
+    }
+
+    pub fn clear_for_new_config(&self, display_numeric_id: u32, topology_epoch: u32) {
+        self.set_display_topology(display_numeric_id, topology_epoch);
+        self.state.queue.lock().clear_for_new_config();
+    }
+
+    pub fn set_path_badge(&self, badge: &str) {
+        *self.state.path_badge.write() = badge.to_string();
+    }
+
+    pub fn set_fit_mode(&self, fit: NativeDisplayFit) {
+        *self.state.fit_mode.write() = fit;
+        #[cfg(target_os = "windows")]
+        (self.wake_fn)();
+    }
+
+    pub fn set_cas_sharpening(&self, strength: f32) {
+        *self.state.cas_strength.write() = strength.clamp(0.0, 1.0);
+        #[cfg(target_os = "windows")]
+        (self.wake_fn)();
+    }
+
+    pub fn set_view_only(&self, view_only: bool) {
+        self.state.view_only.store(view_only, Ordering::Relaxed);
+    }
+
+    pub fn toggle_fullscreen(&self) {
+        self.state.toggle_fullscreen_req.store(true, Ordering::Relaxed);
+        #[cfg(target_os = "windows")]
+        (self.wake_fn)();
+    }
+
+    pub fn focus_window(&self) {
+        self.state.focus_req.store(true, Ordering::Relaxed);
+        #[cfg(target_os = "windows")]
+        (self.wake_fn)();
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.state.open.load(Ordering::Relaxed)
+    }
+
+    pub fn stats(&self) -> NativeViewportStats {
+        let mut st = self.state.stats.read().clone();
+        st.active = self.state.open.load(Ordering::Relaxed);
+        let q = self.state.queue.lock();
+        st.dropped_frames = q.dropped_total();
+        st.decode_queue_depth = q.len() as u32;
+        st.cas_strength = *self.state.cas_strength.read();
+        st
+    }
+
+    pub fn close(&self) {
+        self.state.stop_requested.store(true, Ordering::Relaxed);
+        self.state.open.store(false, Ordering::Relaxed);
+        #[cfg(target_os = "windows")]
+        {
+            (self.close_fn)();
+            if let Some(handle) = self.thread.lock().take() {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+impl Drop for NativeViewportHandle {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_frame(id: u64, is_keyframe: bool) -> RenderFrameInput {
+        RenderFrameInput {
+            config_id: 1,
+            codec: VideoCodec::H264,
+            width: 1920,
+            height: 1080,
+            frame_id: id,
+            capture_ts_us: id * 16_666,
+            is_keyframe,
+            full_range: false,
+            payload: Bytes::from_static(&[0, 0, 0, 1, 0x65]),
+        }
+    }
+
+    #[test]
+    fn native_frame_queue_preserves_unconsumed_idr_under_pframe_burst() {
+        let mut q = NativeFrameQueue::new();
+        assert_eq!(q.push(mk_frame(1, true)), (false, false));
+        assert_eq!(q.push(mk_frame(2, false)), (false, false));
+        assert_eq!(q.push(mk_frame(3, false)), (false, false));
+        // 4th frame overflows bounded queue, must request recovery IDR WITHOUT evicting IDR #1!
+        assert_eq!(q.push(mk_frame(4, false)), (true, true));
+        let first = q.pop().expect("IDR #1 must still be preserved");
+        assert!(first.is_keyframe);
+        assert_eq!(first.frame_id, 1);
+    }
+}

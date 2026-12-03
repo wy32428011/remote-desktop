@@ -1,0 +1,1104 @@
+//! Native Win32 Per-Monitor V2 DPI-aware high-refresh viewport window with `WM_INPUT` Raw Input,
+//! UTF-16 `WM_CHAR` IME support, monotonic pointer sequencing, and event-driven `MsgWaitForMultipleObjectsEx`.
+
+use anyhow::{anyhow, Context, Result};
+use parking_lot::{Mutex, RwLock};
+use rd_core::VideoCodec;
+use std::collections::VecDeque;
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc as std_mpsc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tracing::{info, warn};
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{
+    CloseHandle, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, ClientToScreen, CreateSolidBrush, EndPaint, GetMonitorInfoW, MonitorFromWindow,
+    MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
+};
+use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{CreateEventW, SetEvent};
+use windows::Win32::UI::HiDpi::{
+    SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, MapVirtualKeyW, ReleaseCapture, SetCapture, SetFocus, MAPVK_VK_TO_VSC,
+    VK_CONTROL, VK_MENU, VK_PROCESSKEY,
+};
+use windows::Win32::UI::Input::{
+    GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE,
+    RAWINPUTHEADER, RID_INPUT, RIM_TYPEMOUSE,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    ClipCursor, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
+    GetWindowLongPtrW, GetWindowLongW, GetWindowRect, LoadCursorW, MsgWaitForMultipleObjectsEx,
+    PeekMessageW, PostMessageW, RegisterClassW, SetForegroundWindow, SetWindowLongPtrW,
+    SetWindowLongW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, CS_HREDRAW,
+    CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA, GWL_EXSTYLE, GWL_STYLE, HWND_TOP, IDC_ARROW, MSG,
+    MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT, SWP_FRAMECHANGED, SWP_NOOWNERZORDER,
+    SWP_NOZORDER, SW_SHOW, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY,
+    WM_ERASEBKGND, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDBLCLK, WM_XBUTTONDOWN,
+    WM_XBUTTONUP, WNDCLASSW, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
+};
+
+use crate::decoder_windows::MfHardwareDecoder;
+use crate::renderer_d3d11::{
+    create_d3d11_video_device, D3D11ZeroCopyRenderer, VideoViewportRect,
+};
+use crate::{
+    NativeDisplayFit, NativeFrameQueue, NativeViewportConfig, NativeViewportHandle,
+    NativeViewportStats, SharedViewportState, ViewportInputEvent,
+};
+
+const HID_USAGE_PAGE_GENERIC: u16 = 0x01;
+const HID_USAGE_GENERIC_MOUSE: u16 = 0x02;
+const XBUTTON1_ID: u16 = 0x0001;
+const XBUTTON2_ID: u16 = 0x0002;
+
+struct SendHandle(usize);
+impl SendHandle {
+    fn as_handle(&self) -> HANDLE {
+        HANDLE(self.0 as *mut c_void)
+    }
+    fn as_hwnd(&self) -> HWND {
+        HWND(self.0 as *mut c_void)
+    }
+}
+
+struct WindowUserState {
+    shared: Arc<SharedViewportState>,
+    on_input: Arc<dyn Fn(ViewportInputEvent) + Send + Sync>,
+    pointer_seq: AtomicU64,
+    pending_high_surrogate: Mutex<Option<u16>>,
+    video_rect: RwLock<VideoViewportRect>,
+    last_norm_pos: Mutex<(f32, f32)>,
+    relative_mode: AtomicBool,
+    fullscreen: AtomicBool,
+    saved_window_rect: Mutex<RECT>,
+    saved_style: Mutex<u32>,
+    saved_ex_style: Mutex<u32>,
+    pending_resize: Mutex<Option<(u32, u32)>>,
+    needs_paint: AtomicBool,
+    closed: AtomicBool,
+    base_title: String,
+    hwnd: HWND,
+    last_abs_move_at: Mutex<Instant>,
+    captured_buttons: AtomicU32,
+}
+
+impl WindowUserState {
+    fn is_ctrl_alt_down() -> bool {
+        unsafe {
+            (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0
+                && (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0
+        }
+    }
+
+    fn is_alt_down() -> bool {
+        unsafe { (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0 }
+    }
+
+    fn next_pointer_seq(&self) -> u64 {
+        self.pointer_seq.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    fn client_lparam_to_norm(&self, lparam: LPARAM) -> (f32, f32) {
+        let x = (lparam.0 & 0xFFFF) as i16 as f32;
+        let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+        let rect = *self.video_rect.read();
+        let norm = rect.client_to_norm(x, y);
+        *self.last_norm_pos.lock() = norm;
+        norm
+    }
+
+    fn update_title_bar(&self, live_fps: Option<u32>) {
+        let cas = *self.shared.cas_strength.read();
+        let fit = match *self.shared.fit_mode.read() {
+            NativeDisplayFit::Fit => "适应",
+            NativeDisplayFit::Fill => "铺满",
+            NativeDisplayFit::Actual1To1 => "1:1原画",
+        };
+        let lock_hint = if self.relative_mode.load(Ordering::Relaxed) {
+            " | 鼠标锁定(RightCtrl释放)"
+        } else {
+            ""
+        };
+        let fps_tag = live_fps
+            .map(|f| format!(" [{f} FPS]"))
+            .unwrap_or_default();
+        let badge = self.shared.path_badge.read().clone();
+        let badge_tag = if badge.is_empty() {
+            String::new()
+        } else {
+            format!(" [{badge}]")
+        };
+        let view_tag = if self.shared.view_only.load(Ordering::Relaxed) {
+            " [只读]"
+        } else {
+            ""
+        };
+        let title = format!(
+            "{} | D3D11零拷贝{badge_tag}{fps_tag} [{fit}] [CAS {:.0}%]{view_tag}{lock_hint} — Alt+Enter全屏 · Ctrl+Alt+S锐化 · Ctrl+Alt+1/2/3比例",
+            self.base_title,
+            cas * 100.0
+        );
+        let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            let _ = SetWindowTextW(self.hwnd, PCWSTR(wide.as_ptr()));
+        }
+    }
+
+    fn toggle_fullscreen(&self) {
+        let entering = !self.fullscreen.load(Ordering::Relaxed);
+        unsafe {
+            if entering {
+                let mut rc = RECT::default();
+                let _ = GetWindowRect(self.hwnd, &mut rc);
+                *self.saved_window_rect.lock() = rc;
+                *self.saved_style.lock() = GetWindowLongW(self.hwnd, GWL_STYLE) as u32;
+                *self.saved_ex_style.lock() = GetWindowLongW(self.hwnd, GWL_EXSTYLE) as u32;
+
+                let hmon = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
+                let mut mi = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                    let mr = mi.rcMonitor;
+                    SetWindowLongW(self.hwnd, GWL_STYLE, (WS_POPUP | WS_VISIBLE).0 as i32);
+                    let _ = SetWindowPos(
+                        self.hwnd,
+                        Some(HWND_TOP),
+                        mr.left,
+                        mr.top,
+                        mr.right - mr.left,
+                        mr.bottom - mr.top,
+                        SWP_FRAMECHANGED | SWP_NOOWNERZORDER,
+                    );
+                    self.fullscreen.store(true, Ordering::Relaxed);
+                }
+            } else {
+                let style = *self.saved_style.lock();
+                let ex_style = *self.saved_ex_style.lock();
+                let rc = *self.saved_window_rect.lock();
+                SetWindowLongW(self.hwnd, GWL_STYLE, style as i32);
+                SetWindowLongW(self.hwnd, GWL_EXSTYLE, ex_style as i32);
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    None,
+                    rc.left,
+                    rc.top,
+                    (rc.right - rc.left).max(640),
+                    (rc.bottom - rc.top).max(400),
+                    SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOOWNERZORDER,
+                );
+                self.fullscreen.store(false, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn set_relative_lock(&self, locked: bool) {
+        self.relative_mode.store(locked, Ordering::Relaxed);
+        unsafe {
+            if locked {
+                let mut rc = RECT::default();
+                if GetClientRect(self.hwnd, &mut rc).is_ok() {
+                    let mut tl = POINT {
+                        x: rc.left,
+                        y: rc.top,
+                    };
+                    let mut br = POINT {
+                        x: rc.right,
+                        y: rc.bottom,
+                    };
+                    if ClientToScreen(self.hwnd, &mut tl).as_bool()
+                        && ClientToScreen(self.hwnd, &mut br).as_bool()
+                    {
+                        let clip = RECT {
+                            left: tl.x,
+                            top: tl.y,
+                            right: br.x,
+                            bottom: br.y,
+                        };
+                        let _ = ClipCursor(Some(&clip));
+                    }
+                }
+            } else {
+                let _ = ClipCursor(None);
+            }
+        }
+        self.update_title_bar(None);
+    }
+
+    fn handle_char(&self, wparam: WPARAM) {
+        if self.shared.view_only.load(Ordering::Relaxed) {
+            return;
+        }
+        let code = (wparam.0 & 0xFFFF) as u16;
+        if (0xD800..=0xDBFF).contains(&code) {
+            *self.pending_high_surrogate.lock() = Some(code);
+            return;
+        }
+        if (0xDC00..=0xDFFF).contains(&code) {
+            let hi = self.pending_high_surrogate.lock().take();
+            if let Some(hi) = hi {
+                let cp = 0x10000 + ((((hi - 0xD800) as u32) << 10) | ((code - 0xDC00) as u32));
+                if let Some(ch) = char::from_u32(cp) {
+                    (self.on_input)(ViewportInputEvent::UnicodeText(ch.to_string()));
+                }
+            }
+            return;
+        }
+        *self.pending_high_surrogate.lock() = None;
+        if let Some(ch) = char::from_u32(code as u32) {
+            // Standard ASCII keys are delivered via low-latency scancode WM_KEYDOWN/WM_KEYUP;
+            // non-ASCII characters (IME CJK / symbols) are delivered cleanly via KEYEVENTF_UNICODE.
+            if !ch.is_control() && !ch.is_ascii() {
+                (self.on_input)(ViewportInputEvent::UnicodeText(ch.to_string()));
+            }
+        }
+    }
+
+    fn handle_key_event(&self, wparam: WPARAM, lparam: LPARAM, pressed: bool) {
+        let vk = (wparam.0 & 0xFFFF) as u32;
+        if pressed && vk == VK_PROCESSKEY.0 as u32 {
+            // Local IME is composing this keystroke; committed text arrives via WM_CHAR.
+            return;
+        }
+        let lp = lparam.0 as usize;
+        let mut scancode = ((lp >> 16) & 0xFF) as u16;
+        let extended = ((lp >> 24) & 1) != 0;
+        if scancode == 0 {
+            scancode = unsafe { MapVirtualKeyW(vk, MAPVK_VK_TO_VSC) as u16 };
+        }
+        if scancode == 0 {
+            return;
+        }
+
+        // Right Ctrl releases relative pointer lock
+        if scancode == 0x1D
+            && extended
+            && pressed
+            && self.relative_mode.load(Ordering::Relaxed)
+        {
+            self.set_relative_lock(false);
+            if !self.shared.view_only.load(Ordering::Relaxed) {
+                (self.on_input)(ViewportInputEvent::ReleaseAllInputs(
+                    "right_ctrl_unlock".into(),
+                ));
+            }
+            return;
+        }
+
+        // Local window hotkeys (allowed in both interactive and view-only mode)
+        if pressed && scancode == 0x1C && !extended && Self::is_alt_down() {
+            self.toggle_fullscreen();
+            if !self.shared.view_only.load(Ordering::Relaxed) {
+                (self.on_input)(ViewportInputEvent::ReleaseAllInputs("local_hotkey".into()));
+            }
+            return;
+        }
+        if pressed && Self::is_ctrl_alt_down() {
+            let handled_local = match scancode {
+                0x21 => {
+                    self.toggle_fullscreen();
+                    true
+                }
+                0x1F => {
+                    let cur = *self.shared.cas_strength.read();
+                    let next = if cur < 0.1 {
+                        0.35
+                    } else if cur < 0.5 {
+                        0.65
+                    } else {
+                        0.0
+                    };
+                    *self.shared.cas_strength.write() = next;
+                    self.update_title_bar(None);
+                    true
+                }
+                0x02 => {
+                    *self.shared.fit_mode.write() = NativeDisplayFit::Fit;
+                    self.update_title_bar(None);
+                    true
+                }
+                0x03 => {
+                    *self.shared.fit_mode.write() = NativeDisplayFit::Fill;
+                    self.update_title_bar(None);
+                    true
+                }
+                0x04 => {
+                    *self.shared.fit_mode.write() = NativeDisplayFit::Actual1To1;
+                    self.update_title_bar(None);
+                    true
+                }
+                0x26 => {
+                    let next = !self.relative_mode.load(Ordering::Relaxed);
+                    self.set_relative_lock(next);
+                    true
+                }
+                0x10 => {
+                    unsafe {
+                        let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                    }
+                    true
+                }
+                _ => false,
+            };
+            if handled_local {
+                if !self.shared.view_only.load(Ordering::Relaxed) {
+                    (self.on_input)(ViewportInputEvent::ReleaseAllInputs("local_hotkey".into()));
+                }
+                return;
+            }
+        }
+
+        if self.shared.view_only.load(Ordering::Relaxed) {
+            return;
+        }
+        (self.on_input)(ViewportInputEvent::Key {
+            scancode,
+            extended,
+            pressed,
+        });
+    }
+
+    fn handle_mouse_button(&self, button: u32, pressed: bool, lparam: LPARAM) {
+        let (x_norm, y_norm) = self.client_lparam_to_norm(lparam);
+        let bit = 1u32 << button.min(31);
+        if pressed {
+            unsafe {
+                let _ = SetFocus(Some(self.hwnd));
+            }
+            let prev = self.captured_buttons.fetch_or(bit, Ordering::Relaxed);
+            if prev == 0 {
+                unsafe {
+                    SetCapture(self.hwnd);
+                }
+            }
+        } else {
+            let prev = self.captured_buttons.fetch_and(!bit, Ordering::Relaxed);
+            if prev != 0 && (prev & !bit) == 0 {
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+            }
+        }
+
+        if self.shared.view_only.load(Ordering::Relaxed) {
+            return;
+        }
+        let display_numeric_id = self.shared.display_numeric_id.load(Ordering::Relaxed);
+        let topology_epoch = self.shared.topology_epoch.load(Ordering::Relaxed);
+        let pointer_seq = self.next_pointer_seq();
+        (self.on_input)(ViewportInputEvent::MouseButton {
+            button,
+            pressed,
+            display_numeric_id,
+            x_norm,
+            y_norm,
+            pointer_seq,
+            topology_epoch,
+        });
+    }
+
+    fn handle_mouse_wheel(&self, wparam: WPARAM, horizontal: bool) {
+        if self.shared.view_only.load(Ordering::Relaxed) {
+            return;
+        }
+        let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
+        if delta == 0 {
+            return;
+        }
+        let (dx, dy) = if horizontal { (delta, 0) } else { (0, delta) };
+        (self.on_input)(ViewportInputEvent::MouseWheel { dx, dy });
+    }
+
+    fn handle_raw_input(&self, lparam: LPARAM) {
+        // Standard Win32 client messages handle absolute pointer, buttons, wheel, and keyboard
+        // cleanly (including Precision Touchpads, IME, and without leaking titlebar clicks).
+        // Raw Input is reserved strictly for high-frequency relative deltas in locked mouse mode.
+        if self.shared.view_only.load(Ordering::Relaxed)
+            || !self.relative_mode.load(Ordering::Relaxed)
+        {
+            return;
+        }
+        let hraw = HRAWINPUT(lparam.0 as *mut c_void);
+        let mut size = 0u32;
+        let hdr_size = std::mem::size_of::<RAWINPUTHEADER>() as u32;
+        unsafe {
+            if GetRawInputData(hraw, RID_INPUT, None, &mut size, hdr_size) != 0 || size == 0 {
+                return;
+            }
+        }
+        let mut buf = vec![0u8; size as usize];
+        let copied = unsafe {
+            GetRawInputData(
+                hraw,
+                RID_INPUT,
+                Some(buf.as_mut_ptr() as *mut c_void),
+                &mut size,
+                hdr_size,
+            )
+        };
+        if copied == u32::MAX || (copied as usize) < std::mem::size_of::<RAWINPUTHEADER>() {
+            return;
+        }
+        let raw = unsafe { &*(buf.as_ptr() as *const RAWINPUT) };
+        if raw.header.dwType == RIM_TYPEMOUSE.0 {
+            let mouse = unsafe { raw.data.mouse };
+            if mouse.lLastX != 0 || mouse.lLastY != 0 {
+                (self.on_input)(ViewportInputEvent::MouseMoveRel {
+                    dx: mouse.lLastX,
+                    dy: mouse.lLastY,
+                });
+            }
+        }
+    }
+
+    fn handle_mouse_move(&self, lparam: LPARAM) {
+        if self.shared.view_only.load(Ordering::Relaxed)
+            || self.relative_mode.load(Ordering::Relaxed)
+        {
+            return;
+        }
+        let (x_norm, y_norm) = self.client_lparam_to_norm(lparam);
+        {
+            let mut last = self.last_abs_move_at.lock();
+            if last.elapsed() < Duration::from_millis(4) {
+                return;
+            }
+            *last = Instant::now();
+        }
+
+        let display_numeric_id = self.shared.display_numeric_id.load(Ordering::Relaxed);
+        let topology_epoch = self.shared.topology_epoch.load(Ordering::Relaxed);
+        let pointer_seq = self.next_pointer_seq();
+        (self.on_input)(ViewportInputEvent::MouseMoveAbs {
+            display_numeric_id,
+            x_norm,
+            y_norm,
+            pointer_seq,
+            topology_epoch,
+        });
+    }
+}
+
+unsafe extern "system" fn viewport_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const WindowUserState;
+    if !ptr.is_null() {
+        let st = unsafe { &*ptr };
+        match msg {
+            WM_INPUT => {
+                st.handle_raw_input(lparam);
+                return LRESULT(0);
+            }
+            WM_KEYDOWN | WM_SYSKEYDOWN => {
+                st.handle_key_event(wparam, lparam, true);
+                return LRESULT(0);
+            }
+            WM_KEYUP | WM_SYSKEYUP => {
+                st.handle_key_event(wparam, lparam, false);
+                return LRESULT(0);
+            }
+            WM_CHAR => {
+                st.handle_char(wparam);
+                return LRESULT(0);
+            }
+            WM_MOUSEMOVE => {
+                st.handle_mouse_move(lparam);
+                return LRESULT(0);
+            }
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+                st.handle_mouse_button(0, true, lparam);
+                return LRESULT(0);
+            }
+            WM_LBUTTONUP => {
+                st.handle_mouse_button(0, false, lparam);
+                return LRESULT(0);
+            }
+            WM_RBUTTONDOWN | WM_RBUTTONDBLCLK => {
+                st.handle_mouse_button(1, true, lparam);
+                return LRESULT(0);
+            }
+            WM_RBUTTONUP => {
+                st.handle_mouse_button(1, false, lparam);
+                return LRESULT(0);
+            }
+            WM_MBUTTONDOWN | WM_MBUTTONDBLCLK => {
+                st.handle_mouse_button(2, true, lparam);
+                return LRESULT(0);
+            }
+            WM_MBUTTONUP => {
+                st.handle_mouse_button(2, false, lparam);
+                return LRESULT(0);
+            }
+            WM_XBUTTONDOWN | WM_XBUTTONDBLCLK => {
+                let xbtn = ((wparam.0 >> 16) & 0xFFFF) as u16;
+                if xbtn == XBUTTON1_ID {
+                    st.handle_mouse_button(3, true, lparam);
+                } else if xbtn == XBUTTON2_ID {
+                    st.handle_mouse_button(4, true, lparam);
+                }
+                return LRESULT(1);
+            }
+            WM_XBUTTONUP => {
+                let xbtn = ((wparam.0 >> 16) & 0xFFFF) as u16;
+                if xbtn == XBUTTON1_ID {
+                    st.handle_mouse_button(3, false, lparam);
+                } else if xbtn == XBUTTON2_ID {
+                    st.handle_mouse_button(4, false, lparam);
+                }
+                return LRESULT(1);
+            }
+            WM_MOUSEWHEEL => {
+                st.handle_mouse_wheel(wparam, false);
+                return LRESULT(0);
+            }
+            WM_MOUSEHWHEEL => {
+                st.handle_mouse_wheel(wparam, true);
+                return LRESULT(0);
+            }
+            WM_CAPTURECHANGED => {
+                st.captured_buttons.store(0, Ordering::Relaxed);
+                return LRESULT(0);
+            }
+            WM_ERASEBKGND => {
+                // Suppress GDI solid brush erase over the D3D11 Flip-Discard SwapChain.
+                return LRESULT(1);
+            }
+            WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                unsafe {
+                    let _ = BeginPaint(hwnd, &mut ps);
+                    let _ = EndPaint(hwnd, &ps);
+                }
+                st.needs_paint.store(true, Ordering::Relaxed);
+                return LRESULT(0);
+            }
+            WM_SIZE => {
+                let w = (lparam.0 & 0xFFFF) as u32;
+                let h = ((lparam.0 >> 16) & 0xFFFF) as u32;
+                if w >= 64 && h >= 64 {
+                    *st.pending_resize.lock() = Some((w, h));
+                }
+                return LRESULT(0);
+            }
+            WM_KILLFOCUS => {
+                st.captured_buttons.store(0, Ordering::Relaxed);
+                *st.pending_high_surrogate.lock() = None;
+                if st.relative_mode.load(Ordering::Relaxed) {
+                    st.set_relative_lock(false);
+                }
+                if !st.shared.view_only.load(Ordering::Relaxed) {
+                    (st.on_input)(ViewportInputEvent::ReleaseAllInputs(
+                        "viewport_lost_focus".into(),
+                    ));
+                }
+                return LRESULT(0);
+            }
+            WM_ACTIVATE => {
+                if (wparam.0 & 0xFFFF) == 0 && st.relative_mode.load(Ordering::Relaxed) {
+                    st.set_relative_lock(false);
+                }
+            }
+            WM_CLOSE => {
+                st.set_relative_lock(false);
+                st.closed.store(true, Ordering::Relaxed);
+                let _ = unsafe { DestroyWindow(hwnd) };
+                return LRESULT(0);
+            }
+            WM_DESTROY => {
+                st.closed.store(true, Ordering::Relaxed);
+                return LRESULT(0);
+            }
+            WM_NCHITTEST => {
+                let _ = POINT::default();
+            }
+            _ => {}
+        }
+    }
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+fn register_raw_input(hwnd: HWND) {
+    let devices = [RAWINPUTDEVICE {
+        usUsagePage: HID_USAGE_PAGE_GENERIC,
+        usUsage: HID_USAGE_GENERIC_MOUSE,
+        dwFlags: windows::Win32::UI::Input::RAWINPUTDEVICE_FLAGS(0),
+        hwndTarget: hwnd,
+    }];
+    unsafe {
+        if let Err(err) = RegisterRawInputDevices(
+            &devices,
+            std::mem::size_of::<RAWINPUTDEVICE>() as u32,
+        ) {
+            warn!(error = %err, "RegisterRawInputDevices(mouse) failed");
+        }
+    }
+}
+
+pub(crate) fn spawn_native_viewport(
+    cfg: NativeViewportConfig,
+    on_input: Arc<dyn Fn(ViewportInputEvent) + Send + Sync>,
+    on_request_keyframe: Arc<dyn Fn() + Send + Sync>,
+    on_closed: Arc<dyn Fn() + Send + Sync>,
+) -> Result<NativeViewportHandle> {
+    let wake_event = unsafe { CreateEventW(None, false, false, None) }
+        .context("CreateEventW(native viewport wake) failed")?;
+    let wake_handle = SendHandle(wake_event.0 as usize);
+
+    let shared = Arc::new(SharedViewportState {
+        queue: Mutex::new(NativeFrameQueue::new()),
+        fit_mode: RwLock::new(cfg.fit_mode),
+        cas_strength: RwLock::new(cfg.cas_sharpening.clamp(0.0, 1.0)),
+        display_numeric_id: AtomicU32::new(cfg.display_numeric_id),
+        topology_epoch: AtomicU32::new(cfg.topology_epoch),
+        view_only: AtomicBool::new(cfg.view_only),
+        open: AtomicBool::new(true),
+        stop_requested: AtomicBool::new(false),
+        toggle_fullscreen_req: AtomicBool::new(cfg.borderless_fullscreen),
+        focus_req: AtomicBool::new(false),
+        path_badge: RwLock::new(String::new()),
+        stats: RwLock::new(NativeViewportStats {
+            active: true,
+            renderer_name: "D3D11 Flip-Discard Waitable + CAS".into(),
+            cas_strength: cfg.cas_sharpening,
+            ..Default::default()
+        }),
+    });
+
+    let (ready_tx, ready_rx) = std_mpsc::sync_channel::<Result<usize>>(1);
+    let shared_t = Arc::clone(&shared);
+    let wake_raw = wake_handle.0;
+
+    let join = std::thread::Builder::new()
+        .name("rd-d3d11-viewport".into())
+        .spawn(move || {
+            unsafe {
+                let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+                let _ = timeBeginPeriod(1);
+            }
+            let run_res = run_viewport_thread(
+                cfg,
+                Arc::clone(&shared_t),
+                SendHandle(wake_raw),
+                on_input,
+                on_request_keyframe,
+                ready_tx,
+            );
+            if let Err(err) = run_res {
+                warn!(error = %err, "native D3D11 viewport thread exited with error");
+            }
+            shared_t.open.store(false, Ordering::Relaxed);
+            unsafe {
+                let _ = timeEndPeriod(1);
+                let _ = CloseHandle(SendHandle(wake_raw).as_handle());
+            }
+            (on_closed)();
+        })?;
+
+    let hwnd_raw = match ready_rx.recv_timeout(Duration::from_secs(5)) {
+        Ok(Ok(raw)) => raw,
+        Ok(Err(err)) => {
+            shared.open.store(false, Ordering::Relaxed);
+            let _ = join.join();
+            return Err(err);
+        }
+        Err(_) => {
+            shared.open.store(false, Ordering::Relaxed);
+            return Err(anyhow!("native D3D11 viewport initialization timed out"));
+        }
+    };
+
+    let shared_w = Arc::clone(&shared);
+    let wake_fn: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        if shared_w.open.load(Ordering::Relaxed) {
+            unsafe {
+                let _ = SetEvent(SendHandle(wake_raw).as_handle());
+            }
+        }
+    });
+
+    let close_fn: Arc<dyn Fn() + Send + Sync> = Arc::new(move || unsafe {
+        let _ = PostMessageW(
+            Some(SendHandle(hwnd_raw).as_hwnd()),
+            WM_CLOSE,
+            WPARAM(0),
+            LPARAM(0),
+        );
+        let _ = SetEvent(SendHandle(wake_raw).as_handle());
+    });
+
+    Ok(NativeViewportHandle {
+        state: shared,
+        wake_fn,
+        close_fn,
+        thread: Mutex::new(Some(join)),
+    })
+}
+
+fn codec_label(codec: VideoCodec) -> String {
+    match codec {
+        VideoCodec::H264 => "H.264 / AVC".into(),
+        VideoCodec::Hevc => "H.265 / HEVC".into(),
+        VideoCodec::Av1 => "AV1".into(),
+    }
+}
+
+fn run_viewport_thread(
+    cfg: NativeViewportConfig,
+    shared: Arc<SharedViewportState>,
+    wake: SendHandle,
+    on_input: Arc<dyn Fn(ViewportInputEvent) + Send + Sync>,
+    on_request_keyframe: Arc<dyn Fn() + Send + Sync>,
+    ready_tx: std_mpsc::SyncSender<Result<usize>>,
+) -> Result<()> {
+    let hmod = unsafe { GetModuleHandleW(None)? };
+    let hinst = HINSTANCE(hmod.0);
+    let class_name = w!("RdNativeD3D11ViewportClass");
+
+    let wc = WNDCLASSW {
+        style: CS_HREDRAW | CS_VREDRAW,
+        lpfnWndProc: Some(viewport_wndproc),
+        hInstance: hinst,
+        hCursor: unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() },
+        hbrBackground: unsafe { CreateSolidBrush(windows::Win32::Foundation::COLORREF(0x0010_0A06)) },
+        lpszClassName: class_name,
+        ..Default::default()
+    };
+    unsafe {
+        let _ = RegisterClassW(&wc);
+    }
+
+    let title_w: Vec<u16> = cfg
+        .title
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let hwnd = match unsafe {
+        CreateWindowExW(
+            WS_EX_APPWINDOW,
+            class_name,
+            PCWSTR(title_w.as_ptr()),
+            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            cfg.initial_width.clamp(640, 3840) as i32,
+            cfg.initial_height.clamp(400, 2160) as i32,
+            None,
+            None,
+            Some(hinst),
+            None,
+        )
+    } {
+        Ok(h) => h,
+        Err(err) => {
+            let e = anyhow!("CreateWindowExW failed: {err}");
+            let _ = ready_tx.send(Err(anyhow!("{e}")));
+            return Err(e);
+        }
+    };
+
+    let (device, context) = match create_d3d11_video_device() {
+        Ok(pair) => pair,
+        Err(err) => {
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+            let _ = ready_tx.send(Err(anyhow!("{err}")));
+            return Err(err);
+        }
+    };
+
+    let mut client_rc = RECT::default();
+    unsafe {
+        let _ = GetClientRect(hwnd, &mut client_rc);
+    }
+    let init_cw = (client_rc.right - client_rc.left).max(64) as u32;
+    let init_ch = (client_rc.bottom - client_rc.top).max(64) as u32;
+
+    let mut renderer = match D3D11ZeroCopyRenderer::new(
+        device.clone(),
+        context.clone(),
+        hwnd,
+        init_cw,
+        init_ch,
+    ) {
+        Ok(r) => r,
+        Err(err) => {
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+            let _ = ready_tx.send(Err(anyhow!("{err}")));
+            return Err(err);
+        }
+    };
+
+    let user_state = Box::new(WindowUserState {
+        shared: Arc::clone(&shared),
+        on_input,
+        pointer_seq: AtomicU64::new(0),
+        pending_high_surrogate: Mutex::new(None),
+        video_rect: RwLock::new(renderer.last_video_rect()),
+        last_norm_pos: Mutex::new((0.5, 0.5)),
+        relative_mode: AtomicBool::new(false),
+        fullscreen: AtomicBool::new(false),
+        saved_window_rect: Mutex::new(RECT::default()),
+        saved_style: Mutex::new(0),
+        saved_ex_style: Mutex::new(0),
+        pending_resize: Mutex::new(None),
+        needs_paint: AtomicBool::new(false),
+        closed: AtomicBool::new(false),
+        base_title: cfg.title.clone(),
+        hwnd,
+        last_abs_move_at: Mutex::new(Instant::now() - Duration::from_secs(1)),
+        captured_buttons: AtomicU32::new(0),
+    });
+    let user_ptr = Box::into_raw(user_state);
+    unsafe {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, user_ptr as isize);
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = SetFocus(Some(hwnd));
+    }
+    register_raw_input(hwnd);
+    unsafe {
+        (*user_ptr).update_title_bar(None);
+    }
+
+    {
+        let mut st = shared.stats.write();
+        st.renderer_name = renderer.renderer_name().to_string();
+    }
+
+    let _ = ready_tx.send(Ok(hwnd.0 as usize));
+    (on_request_keyframe)();
+    info!(width = init_cw, height = init_ch, "native D3D11 viewport window live");
+
+    let mut decoder: Option<MfHardwareDecoder> = None;
+    let mut last_config_id: Option<u32> = None;
+    let mut last_nv12: Option<(windows::Win32::Graphics::Direct3D11::ID3D11Texture2D, u32, u32, bool)> = None;
+    let mut last_fit = *shared.fit_mode.read();
+    let mut last_cas = *shared.cas_strength.read();
+    let mut last_badge = shared.path_badge.read().clone();
+    let mut fps_times: VecDeque<Instant> = VecDeque::with_capacity(160);
+    let mut decoded_total = 0u64;
+    let mut last_title_fps: Option<u32> = None;
+    let mut last_title_update = Instant::now() - Duration::from_secs(1);
+    let mut last_prime_kf_at = Instant::now() - Duration::from_secs(1);
+
+    loop {
+        let mut msg = MSG::default();
+        while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() } {
+            unsafe {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+
+        let user = unsafe { &*user_ptr };
+        if user.closed.load(Ordering::Relaxed) || shared.stop_requested.load(Ordering::Relaxed) {
+            break;
+        }
+
+        if shared.toggle_fullscreen_req.swap(false, Ordering::Relaxed) {
+            user.toggle_fullscreen();
+        }
+        if shared.focus_req.swap(false, Ordering::Relaxed) {
+            unsafe {
+                let _ = SetForegroundWindow(hwnd);
+                let _ = SetFocus(Some(hwnd));
+            }
+        }
+
+        let mut need_redraw = user.needs_paint.swap(false, Ordering::Relaxed);
+        if let Some((rw, rh)) = user.pending_resize.lock().take() {
+            if let Err(err) = renderer.resize(rw, rh) {
+                warn!(error = %err, "D3D11 resize failed");
+            } else {
+                need_redraw = true;
+            }
+        }
+
+        let cur_fit = *shared.fit_mode.read();
+        let cur_cas = *shared.cas_strength.read();
+        if cur_fit != last_fit || (cur_cas - last_cas).abs() > 0.001 {
+            last_fit = cur_fit;
+            last_cas = cur_cas;
+            need_redraw = true;
+        }
+
+        while let Some(pkt) = shared.queue.lock().pop() {
+            let fw = pkt.width.max(64);
+            let fh = pkt.height.max(64);
+            let codec = pkt.codec;
+            let full_range = pkt.full_range;
+
+            let config_changed = last_config_id != Some(pkt.config_id);
+            let need_recreate = match &decoder {
+                None => true,
+                Some(dec) => dec.codec() != codec,
+            };
+            if need_recreate {
+                decoder = match MfHardwareDecoder::new(
+                    device.clone(),
+                    context.clone(),
+                    codec,
+                    fw,
+                    fh,
+                ) {
+                    Ok(d) => {
+                        let mut st = shared.stats.write();
+                        st.decoder_name = d.decoder_name().to_string();
+                        st.codec = codec_label(codec);
+                        st.width = pkt.width;
+                        st.height = pkt.height;
+                        last_config_id = Some(pkt.config_id);
+                        Some(d)
+                    }
+                    Err(err) => {
+                        warn!(?codec, error = %err, "failed to create native MF decoder");
+                        None
+                    }
+                };
+            } else if config_changed {
+                if let Some(dec) = decoder.as_mut() {
+                    dec.flush();
+                }
+                last_config_id = Some(pkt.config_id);
+            }
+
+            if let Some(dec) = decoder.as_mut() {
+                let t_dec = Instant::now();
+                let dec_res = dec.decode(&pkt.payload, pkt.width, pkt.height);
+                let decode_ms = t_dec.elapsed().as_secs_f32() * 1000.0;
+
+                match dec_res {
+                    Ok(Some(df)) => {
+                        let t_ren = Instant::now();
+                        let render_res = renderer.render_and_present(
+                            &df.nv12_texture,
+                            df.width,
+                            df.height,
+                            cur_fit,
+                            cur_cas,
+                            full_range,
+                        );
+                        let render_ms = t_ren.elapsed().as_secs_f32() * 1000.0;
+
+                        if let Err(err) = render_res {
+                            warn!(error = %err, "D3D11 render_and_present failed");
+                        } else {
+                            *user.video_rect.write() = renderer.last_video_rect();
+                            last_nv12 = Some((df.nv12_texture, df.width, df.height, full_range));
+                            need_redraw = false;
+
+                            let now = Instant::now();
+                            fps_times.push_back(now);
+                            while fps_times
+                                .front()
+                                .is_some_and(|t| now.duration_since(*t) > Duration::from_secs(1))
+                            {
+                                fps_times.pop_front();
+                            }
+                            decoded_total += 1;
+
+                            let mut st = shared.stats.write();
+                            st.decoded_frames = decoded_total;
+                            st.render_fps = fps_times.len() as f32;
+                            st.decode_ms = decode_ms;
+                            st.render_ms = render_ms;
+                            st.zero_copy_gpu = df.zero_copy_gpu;
+                            st.codec = codec_label(codec);
+                            st.width = df.width;
+                            st.height = df.height;
+                        }
+                    }
+                    Ok(None) => {
+                        // Some decoders buffer 1-2 initial frames before outputting the first decoded frame.
+                        // On a static host screen, request another refresh frame so the viewport never stays black.
+                        if decoded_total == 0
+                            && last_prime_kf_at.elapsed() >= Duration::from_millis(300)
+                        {
+                            last_prime_kf_at = Instant::now();
+                            (on_request_keyframe)();
+                        }
+                    }
+                    Err(err) => {
+                        warn!(error = %err, "MF decoder error; flushing and requesting IDR");
+                        dec.flush();
+                        (on_request_keyframe)();
+                    }
+                }
+            }
+        }
+
+        if need_redraw {
+            if let Some((tex, vw, vh, full_range)) = &last_nv12 {
+                if renderer
+                    .render_and_present(tex, *vw, *vh, cur_fit, cur_cas, *full_range)
+                    .is_ok()
+                {
+                    *user.video_rect.write() = renderer.last_video_rect();
+                }
+            }
+        }
+
+        let now_tick = Instant::now();
+        let prev_fps_len = fps_times.len();
+        while fps_times
+            .front()
+            .is_some_and(|t| now_tick.duration_since(*t) > Duration::from_secs(1))
+        {
+            fps_times.pop_front();
+        }
+        let cur_fps = fps_times.len() as u32;
+        if fps_times.len() != prev_fps_len {
+            shared.stats.write().render_fps = cur_fps as f32;
+        }
+        let cur_badge = shared.path_badge.read().clone();
+        if (last_title_update.elapsed() >= Duration::from_millis(500)
+            && last_title_fps != Some(cur_fps))
+            || cur_badge != last_badge
+        {
+            last_title_update = now_tick;
+            last_title_fps = Some(cur_fps);
+            last_badge = cur_badge;
+            user.update_title_bar(Some(cur_fps));
+        }
+
+        let handles = [wake.as_handle()];
+        unsafe {
+            let _ = MsgWaitForMultipleObjectsEx(
+                Some(&handles),
+                16,
+                QS_ALLINPUT,
+                MWMO_INPUTAVAILABLE,
+            );
+        }
+    }
+
+    unsafe {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        let _ = ClipCursor(None);
+        if !(*user_ptr).closed.load(Ordering::Relaxed) {
+            let _ = DestroyWindow(hwnd);
+        }
+        drop(Box::from_raw(user_ptr));
+    }
+    info!(decoded_total, "native D3D11 viewport window closed");
+    Ok(())
+}

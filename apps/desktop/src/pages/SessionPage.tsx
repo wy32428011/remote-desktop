@@ -1,0 +1,379 @@
+import React, { useState } from "react";
+import {
+  Maximize2,
+  Monitor,
+  MonitorUp,
+  PowerOff,
+  ShieldAlert,
+  ShieldCheck,
+  Sliders,
+  Volume2,
+  VolumeX,
+} from "lucide-react";
+import { PerformanceMonitor } from "../components/PerformanceMonitor";
+import { TelemetryCharts } from "../components/TelemetryCharts";
+import { api } from "../services/tauri";
+import { useAppStore } from "../stores/appStore";
+import type { SessionPermissions } from "../types";
+
+export const SessionPage: React.FC = () => {
+  const session = useAppStore((s) => s.session);
+  const telemetry = useAppStore((s) => s.telemetry);
+  const isElevated = useAppStore((s) => s.isElevated);
+  const bootstrapped = useAppStore((s) => s.bootstrapped);
+  const pushToast = useAppStore((s) => s.pushToast);
+
+  const [casVal, setCasVal] = useState(session?.cas_sharpening ?? 0.35);
+  const [fitMode, setFitMode] = useState(session?.fit_mode ?? "fit");
+  const [viewOnly, setViewOnly] = useState(session?.view_only ?? false);
+  const [relaunching, setRelaunching] = useState(false);
+
+  const handleRelaunchAsAdmin = async () => {
+    setRelaunching(true);
+    try {
+      await api.relaunchAsAdmin();
+    } catch (e) {
+      pushToast("warn", String(e));
+      setRelaunching(false);
+    }
+  };
+
+  const isActive =
+    session?.state === "active" ||
+    session?.state === "degraded" ||
+    session?.state === "reconnecting";
+
+  const handleDisconnect = async () => {
+    try {
+      await api.disconnectSession();
+      pushToast("info", "已请求断开当前会话");
+    } catch (e) {
+      pushToast("error", String(e));
+    }
+  };
+
+  const handleEmergencyStop = async () => {
+    try {
+      await api.emergencyStop("用户在会话控制台触发紧急停止");
+      pushToast("warn", "紧急停止已生效：所有远端输入已归零释放");
+    } catch (e) {
+      pushToast("error", String(e));
+    }
+  };
+
+  const applyViewportOpts = async (nextFit: string, nextCas: number, nextViewOnly: boolean) => {
+    setFitMode(nextFit);
+    setCasVal(nextCas);
+    setViewOnly(nextViewOnly);
+    try {
+      await api.setViewportOptions(nextFit, nextCas, nextViewOnly);
+    } catch (e) {
+      pushToast("error", String(e));
+    }
+  };
+
+  const handleQualityChange = async (presetId: string) => {
+    try {
+      await api.setQualityPreset(presetId, session?.adaptive_bitrate ?? true);
+      pushToast("success", `已切换画质档位为 ${presetId}`);
+    } catch (e) {
+      pushToast("error", String(e));
+    }
+  };
+
+  const toggleHostPermission = async (key: keyof Omit<SessionPermissions, "unattended">) => {
+    if (!session) return;
+    const next: SessionPermissions = {
+      ...session.permissions,
+      [key]: !session.permissions[key],
+      unattended: false,
+    };
+    try {
+      await api.updateActivePermissions(next);
+      pushToast("info", "已动态更新并即时生效会话权限");
+    } catch (e) {
+      pushToast("error", String(e));
+    }
+  };
+
+  return (
+    <div className="space-y-5">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="text-xl font-semibold text-slate-100">会话控制台与实时遥测</h1>
+          <p className="text-xs text-slate-400 mt-1">
+            视频画面由独立的 Win32 原生 D3D11VA + FidelityFX CAS 硬件视窗直出渲染，此处负责全双工控制与实时监控
+          </p>
+        </div>
+
+        {isActive && (
+          <div className="flex items-center gap-2.5">
+            {session?.role === "controller" && (
+              <button
+                onClick={() => api.focusNativeViewport().catch((e) => pushToast("error", String(e)))}
+                className="px-3.5 py-2 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold text-xs flex items-center gap-1.5 cursor-pointer"
+              >
+                <MonitorUp className="w-4 h-4" />
+                前置原生视窗
+              </button>
+            )}
+            <button
+              onClick={handleDisconnect}
+              className="px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs text-slate-200 flex items-center gap-1.5 cursor-pointer"
+            >
+              <PowerOff className="w-4 h-4" />
+              安全断开
+            </button>
+            <button
+              onClick={handleEmergencyStop}
+              className="px-3.5 py-2 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 border border-rose-500/50 text-xs font-semibold text-rose-200 flex items-center gap-1.5 cursor-pointer"
+            >
+              <ShieldAlert className="w-4 h-4 text-rose-400" />
+              紧急停止
+            </button>
+          </div>
+        )}
+      </div>
+
+      {/* 会话状态条 */}
+      <div className="console-card rounded-2xl p-4 grid grid-cols-2 sm:grid-cols-5 gap-3 text-xs">
+        <div>
+          <div className="text-slate-500 text-[11px]">FSM 会话状态</div>
+          <div className="font-mono text-sm font-semibold text-cyan-300 mt-0.5 uppercase">
+            {session?.state ?? "idle"} ({session?.role ?? "none"})
+          </div>
+        </div>
+        <div>
+          <div className="text-slate-500 text-[11px]">对端身份 / Epoch</div>
+          <div className="font-mono text-slate-200 mt-0.5 truncate">
+            {session?.peer_device_name || "未连接"} · #{session?.session_epoch ?? 0}
+          </div>
+        </div>
+        <div>
+          <div className="text-slate-500 text-[11px]">传输路径</div>
+          <div className="font-mono text-emerald-300 mt-0.5 truncate">
+            {telemetry?.path_label ?? "未连接"}
+          </div>
+        </div>
+        <div>
+          <div className="text-slate-500 text-[11px]">音频通道状态</div>
+          <div className="flex items-center gap-1.5 mt-0.5 text-slate-200 truncate">
+            {session?.audio_available ? (
+              <Volume2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+            ) : (
+              <VolumeX className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+            )}
+            <span className="truncate">{session?.audio_status ?? "—"}</span>
+          </div>
+        </div>
+        <div>
+          <div className="text-slate-500 text-[11px]">剪贴板同步</div>
+          <div className="font-mono text-slate-200 mt-0.5">
+            {session?.clipboard_enabled ? "BLAKE3 防回环已启用" : "未授权或关闭"}
+          </div>
+        </div>
+      </div>
+
+      {isActive && session?.role === "controller" && (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          {/* 原生视窗与画质控制 */}
+          <div className="console-card rounded-2xl p-4 space-y-4">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2 text-sm font-semibold text-slate-100">
+                <Sliders className="w-4 h-4 text-cyan-400" />
+                原生 D3D11 视窗与画质参数
+              </div>
+              <button
+                onClick={() => api.toggleNativeFullscreen().catch(() => {})}
+                className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-xs text-slate-200 flex items-center gap-1 cursor-pointer"
+              >
+                <Maximize2 className="w-3.5 h-3.5" />
+                全屏切换
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3 text-xs">
+              <div>
+                <label className="block text-slate-400 mb-1">画面适配模式</label>
+                <div className="flex gap-1.5">
+                  {[
+                    { id: "fit", label: "等比适应" },
+                    { id: "fill", label: "拉伸铺满" },
+                    { id: "actual", label: "1:1 原画" },
+                  ].map((m) => (
+                    <button
+                      key={m.id}
+                      onClick={() => applyViewportOpts(m.id, casVal, viewOnly)}
+                      className={`flex-1 py-1.5 rounded-lg border text-[11px] cursor-pointer ${
+                        fitMode === m.id
+                          ? "bg-cyan-500/20 border-cyan-400/50 text-cyan-200"
+                          : "bg-slate-900 border-slate-800 text-slate-400"
+                      }`}
+                    >
+                      {m.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-slate-400 mb-1">画质与帧率预设</label>
+                <select
+                  value={session.quality_preset}
+                  onChange={(e) => handleQualityChange(e.target.value)}
+                  className="w-full rounded-lg bg-slate-950 border border-slate-800 px-2.5 py-1.5 text-xs text-slate-100"
+                >
+                  <option value="ultra_low">540p15 极省流</option>
+                  <option value="smooth">720p30 流畅</option>
+                  <option value="balanced">1080p30 均衡</option>
+                  <option value="hd60">1080p60 高清</option>
+                  <option value="2k60">1440p60 2K超清</option>
+                  <option value="2k144">1440p144 高刷</option>
+                  <option value="4k60">2160p60 4K</option>
+                  <option value="4k120">2160p120 极限</option>
+                </select>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-4 pt-1">
+              <div className="flex-1 min-w-[180px]">
+                <div className="flex justify-between text-xs mb-1">
+                  <span className="text-slate-400">FidelityFX CAS 字体锐化</span>
+                  <span className="font-mono text-cyan-300">{Math.round(casVal * 100)}%</span>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.05}
+                  value={casVal}
+                  onChange={(e) => applyViewportOpts(fitMode, parseFloat(e.target.value), viewOnly)}
+                  className="w-full accent-cyan-400 cursor-pointer"
+                />
+              </div>
+
+              <button
+                onClick={() => applyViewportOpts(fitMode, casVal, !viewOnly)}
+                className={`px-3 py-1.5 rounded-lg border text-xs cursor-pointer ${
+                  viewOnly
+                    ? "bg-amber-500/20 border-amber-500/40 text-amber-200"
+                    : "bg-slate-900 border-slate-800 text-slate-300"
+                }`}
+              >
+                {viewOnly ? "仅观看模式已开启" : "切换为只读观看"}
+              </button>
+            </div>
+          </div>
+
+          {/* 远端多显示器切换 */}
+          <div className="console-card rounded-2xl p-4 space-y-3">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2 text-sm font-semibold text-slate-100">
+                <Monitor className="w-4 h-4 text-emerald-400" />
+                被控端显示器拓扑 (Epoch {session.topology_epoch})
+              </div>
+              <span className="text-xs text-slate-400 font-mono">
+                共 {session.displays.length} 台
+              </span>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              {session.displays.map((d) => {
+                const selected = d.numeric_id === session.active_display_numeric_id;
+                return (
+                  <button
+                    key={d.id}
+                    onClick={() =>
+                      api
+                        .switchDisplay(d.id, d.numeric_id)
+                        .catch((e) => pushToast("error", String(e)))
+                    }
+                    className={`text-left rounded-xl p-3 border transition-all cursor-pointer ${
+                      selected
+                        ? "bg-emerald-500/12 border-emerald-500/45 text-emerald-100"
+                        : "bg-slate-900/70 border-slate-800 text-slate-300 hover:border-slate-700"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between text-xs font-semibold">
+                      <span className="truncate">{d.name}</span>
+                      {d.is_primary && (
+                        <span className="text-[10px] font-mono text-cyan-300">主屏</span>
+                      )}
+                    </div>
+                    <div className="font-mono text-[11px] text-slate-400 mt-1">
+                      {d.width}×{d.height} @ {d.refresh_hz}Hz · 坐标 ({d.x}, {d.y})
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 被控端权限级别提示（防 Windows UIPI 拦截） */}
+      {isActive && session?.role === "host" && bootstrapped && !isElevated && (
+        <div className="rounded-2xl bg-amber-950/30 border border-amber-500/40 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div className="flex items-start gap-2.5 text-amber-100">
+            <ShieldAlert className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+            <span>
+              被控端当前以<strong>标准权限</strong>运行：若控制端无法点击/输入到管理员窗口（如任务管理器、管理员终端或提权 IDE），请以管理员身份重启本程序后重连。
+            </span>
+          </div>
+          <button
+            disabled={relaunching}
+            onClick={handleRelaunchAsAdmin}
+            className="px-3 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/45 text-amber-100 font-medium flex items-center gap-1.5 cursor-pointer disabled:opacity-50 shrink-0"
+          >
+            <ShieldCheck className="w-3.5 h-3.5 text-amber-300" />
+            {relaunching ? "正在请求 UAC..." : "以管理员身份重启"}
+          </button>
+        </div>
+      )}
+
+      {/* 被控端实时权限矩阵动态调节 */}
+      {isActive && session?.role === "host" && (
+        <div className="console-card rounded-2xl p-4 space-y-3">
+          <div className="flex items-center justify-between">
+            <h2 className="text-sm font-semibold text-slate-100">被控端实时权限动态调控</h2>
+            <span className="text-xs text-slate-400">
+              取消鼠标或键盘权限时，将立即释放对端按住的所有按键并阻断输入
+            </span>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {(
+              [
+                ["control_mouse", "允许鼠标控制"],
+                ["control_keyboard", "允许键盘控制"],
+                ["receive_audio", "允许系统音频"],
+                ["clipboard_read", "允许读取本机剪贴板"],
+                ["clipboard_write", "允许写入本机剪贴板"],
+                ["file_upload", "允许上传文件至本机"],
+                ["file_download", "允许从本机下载"],
+                ["switch_display", "允许切换显示器"],
+              ] as [keyof Omit<SessionPermissions, "unattended">, string][]
+            ).map(([key, label]) => {
+              const on = session.permissions[key];
+              return (
+                <button
+                  key={key}
+                  onClick={() => toggleHostPermission(key)}
+                  className={`px-3 py-1.5 rounded-lg border text-xs font-medium cursor-pointer transition-all ${
+                    on
+                      ? "bg-emerald-500/15 border-emerald-500/40 text-emerald-200"
+                      : "bg-slate-900 border-slate-800 text-slate-500 hover:text-slate-300"
+                  }`}
+                >
+                  {on ? "✓ " : "✕ "}
+                  {label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      <TelemetryCharts telemetry={telemetry} />
+      <PerformanceMonitor telemetry={telemetry} />
+    </div>
+  );
+};

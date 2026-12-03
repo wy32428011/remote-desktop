@@ -1,0 +1,1 @@
+{"default":{"identifier":"default","description":"Default minimal capability for RemoteDesktop control plane","local":true,"windows":["main"],"permissions":["core:default","core:window:allow-set-fullscreen","core:window:allow-is-fullscreen","core:window:allow-maximize","core:window:allow-unmaximize","core:window:allow-is-maximized","core:window:allow-set-title"]}}

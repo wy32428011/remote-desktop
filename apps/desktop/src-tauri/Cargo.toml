@@ -1,0 +1,39 @@
+[package]
+name = "rd-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+custom-protocol = ["tauri/custom-protocol"]
+
+[lib]
+name = "rd_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+anyhow.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tauri = { version = "2", features = [] }
+tokio.workspace = true
+tracing.workspace = true
+
+rd-core = { path = "../../../crates/rd-core" }
+rd-network = { path = "../../../crates/rd-network" }
+rd-platform-windows = { path = "../../../crates/rd-platform-windows" }
+rd-render = { path = "../../../crates/rd-render" }
+rd-security = { path = "../../../crates/rd-security" }
+rd-session = { path = "../../../crates/rd-session" }
+rd-storage = { path = "../../../crates/rd-storage" }
+rd-telemetry = { path = "../../../crates/rd-telemetry" }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_UI_Controls_Dialogs",
+] }

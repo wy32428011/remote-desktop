@@ -1,0 +1,94 @@
+import { useEffect } from "react";
+import { listen } from "@tauri-apps/api/event";
+import { useAppStore } from "../stores/appStore";
+import type { SessionEventPayload, SessionSnapshot, TelemetrySnapshot } from "../types";
+
+export function useBackendEvents() {
+  const loadBootstrap = useAppStore((s) => s.loadBootstrap);
+  const refreshDevices = useAppStore((s) => s.refreshDevices);
+  const setTelemetry = useAppStore((s) => s.setTelemetry);
+  const setSession = useAppStore((s) => s.setSession);
+  const addAuthPrompt = useAppStore((s) => s.addAuthPrompt);
+  const addFileOffer = useAppStore((s) => s.addFileOffer);
+  const upsertTransfer = useAppStore((s) => s.upsertTransfer);
+  const pushToast = useAppStore((s) => s.pushToast);
+  const setTab = useAppStore((s) => s.setTab);
+
+  useEffect(() => {
+    void loadBootstrap();
+    void refreshDevices();
+
+    const timer = setInterval(() => {
+      void refreshDevices();
+    }, 3000);
+
+    const unlistenTelemetry = listen<TelemetrySnapshot>("telemetry:snapshot", (ev) => {
+      setTelemetry(ev.payload);
+    });
+
+    const unlistenSnapshot = listen<SessionSnapshot>("session:snapshot", (ev) => {
+      setSession(ev.payload);
+    });
+
+    const unlistenEvents = listen<SessionEventPayload>("session:event", (ev) => {
+      const data = ev.payload;
+      switch (data.type) {
+        case "node_started":
+          void loadBootstrap();
+          break;
+        case "session_state_changed":
+          void loadBootstrap();
+          if (data.state === "active") {
+            pushToast("success", `会话已激活 (${data.role === "host" ? "被控端" : "控制端"}) · Epoch ${data.session_epoch}`);
+            setTab("session");
+          } else if (data.state === "reconnecting") {
+            pushToast("warn", "连接意外中断，正在 30 秒窗口内自动尝试恢复...");
+          } else if (data.state === "closed") {
+            pushToast("info", "远程会话已安全断开");
+          }
+          break;
+        case "auth_prompt_requested":
+          addAuthPrompt(data);
+          break;
+        case "audio_notice":
+          pushToast(data.available ? "info" : "warn", data.message);
+          break;
+        case "file_offer_received":
+          addFileOffer(data);
+          pushToast("info", `收到文件传输请求：${data.file_name}`);
+          setTab("files");
+          break;
+        case "file_transfer_updated":
+          upsertTransfer(data);
+          break;
+        case "emergency_stopped":
+          pushToast("error", `紧急停止已执行：${data.reason}`);
+          void loadBootstrap();
+          break;
+        case "notice":
+          pushToast(
+            data.level === "error" ? "error" : data.level === "warn" ? "warn" : "info",
+            data.message
+          );
+          break;
+      }
+    });
+
+    return () => {
+      clearInterval(timer);
+      void unlistenTelemetry.then((u) => u());
+      void unlistenSnapshot.then((u) => u());
+      void unlistenEvents.then((u) => u());
+    };
+  }, [
+    loadBootstrap,
+    refreshDevices,
+    setTelemetry,
+    setSession,
+    addAuthPrompt,
+    addFileOffer,
+    upsertTransfer,
+    pushToast,
+    setTab,
+  ]);
+}

@@ -1,0 +1,384 @@
+import React, { useEffect, useState } from "react";
+import {
+  AlertTriangle,
+  Eye,
+  EyeOff,
+  KeyRound,
+  Lock,
+  RefreshCw,
+  ShieldAlert,
+  ShieldCheck,
+  Sparkles,
+  Trash2,
+} from "lucide-react";
+import { api } from "../services/tauri";
+import { useAppStore } from "../stores/appStore";
+
+export const SecurityPage: React.FC = () => {
+  const identity = useAppStore((s) => s.identity);
+  const config = useAppStore((s) => s.config);
+  const hasHostPassword = useAppStore((s) => s.hasHostPassword);
+  const activeInvites = useAppStore((s) => s.activeInvites);
+  const securityAudit = useAppStore((s) => s.securityAudit);
+  const refreshSecurityLists = useAppStore((s) => s.refreshSecurityLists);
+  const loadBootstrap = useAppStore((s) => s.loadBootstrap);
+  const setIdentity = useAppStore((s) => s.setIdentity);
+  const setActiveInvite = useAppStore((s) => s.setActiveInvite);
+  const setTab = useAppStore((s) => s.setTab);
+  const pushToast = useAppStore((s) => s.pushToast);
+
+  const [newPassword, setNewPassword] = useState("");
+  const [showPassword, setShowPassword] = useState(false);
+  const [busyPassword, setBusyPassword] = useState(false);
+  const [confirmResetKey, setConfirmResetKey] = useState(false);
+  const [resettingKey, setResettingKey] = useState(false);
+  const [auditFilter, setAuditFilter] = useState("");
+
+  useEffect(() => {
+    void refreshSecurityLists();
+  }, [refreshSecurityLists]);
+
+  const handleSetPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (newPassword.trim().length < 6) {
+      pushToast("warn", "连接密码长度至少需要 6 个字符");
+      return;
+    }
+    setBusyPassword(true);
+    try {
+      await api.setHostPassword(newPassword);
+      setNewPassword("");
+      await refreshSecurityLists();
+      pushToast("success", "已使用 Argon2id 算法更新本地连接密码并写入 Windows DPAPI");
+    } catch (err) {
+      pushToast("error", `设置连接密码失败: ${String(err)}`);
+    } finally {
+      setBusyPassword(false);
+    }
+  };
+
+  const handleClearPassword = async () => {
+    setBusyPassword(true);
+    try {
+      await api.clearHostPassword();
+      await refreshSecurityLists();
+      pushToast("info", "已清除本机连接密码");
+    } catch (err) {
+      pushToast("error", `清除失败: ${String(err)}`);
+    } finally {
+      setBusyPassword(false);
+    }
+  };
+
+  const handleIssueInvite = async () => {
+    try {
+      const inv = await api.createInvite();
+      setActiveInvite(inv);
+      await refreshSecurityLists();
+      pushToast("success", "已生成新的一次性连接邀请，可前往主页查看二维码");
+    } catch (err) {
+      pushToast("error", String(err));
+    }
+  };
+
+  const handleRevokeInvites = async () => {
+    try {
+      await api.revokeAllInvites();
+      setActiveInvite(null);
+      await refreshSecurityLists();
+      pushToast("info", "已吊销全部未兑换连接邀请");
+    } catch (err) {
+      pushToast("error", String(err));
+    }
+  };
+
+  const handleResetDeviceIdentity = async () => {
+    setResettingKey(true);
+    try {
+      const next = await api.resetDeviceIdentity();
+      setIdentity(next);
+      setConfirmResetKey(false);
+      await loadBootstrap();
+      await refreshSecurityLists();
+      pushToast("warn", "设备 Ed25519 身份密钥已重新生成，请通知对端使用新 EndpointId");
+    } catch (err) {
+      pushToast("error", `重置密钥失败: ${String(err)}`);
+    } finally {
+      setResettingKey(false);
+    }
+  };
+
+  const filteredAudit = securityAudit.filter((row) => {
+    const q = auditFilter.trim().toLowerCase();
+    if (!q) return true;
+    return (
+      row.event_type.toLowerCase().includes(q) ||
+      row.peer_id.toLowerCase().includes(q) ||
+      row.detail.toLowerCase().includes(q)
+    );
+  });
+
+  return (
+    <div className="space-y-5 max-w-6xl mx-auto">
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h1 className="text-xl font-semibold text-slate-100 flex items-center gap-2.5">
+            <ShieldCheck className="w-5 h-5 text-emerald-400" />
+            <span>安全基线与审计中心</span>
+          </h1>
+          <p className="text-xs text-slate-400 mt-1">
+            端到端 QUIC 身份校验、Argon2id 口令与一次性邀请管理、防暴力破解限流以及安全审计追踪
+          </p>
+        </div>
+
+        <button
+          onClick={() => void refreshSecurityLists()}
+          className="px-3.5 py-2 rounded-lg bg-slate-800/80 hover:bg-slate-800 border border-slate-700 text-xs font-medium text-slate-200 flex items-center gap-2 transition-colors cursor-pointer"
+        >
+          <RefreshCw className="w-3.5 h-3.5" />
+          <span>刷新状态</span>
+        </button>
+      </div>
+
+      <div className="rounded-xl bg-emerald-500/8 border border-emerald-500/30 p-4 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-start gap-3">
+          <Lock className="w-5 h-5 text-emerald-400 shrink-0 mt-0.5" />
+          <div className="text-xs space-y-1">
+            <div className="font-semibold text-emerald-200">
+              V1.0 安全基线已强制生效：默认关闭无人值守访问（unattended_access ={" "}
+              {String(config?.security.unattended_access ?? false)}）
+            </div>
+            <div className="text-slate-300">
+              禁止业务级 0-RTT；所有远程控制端必须通过 Iroh Ed25519 签名握手与应用层授权，断连与失焦自动执行
+              ReleaseAllInputs。
+            </div>
+          </div>
+        </div>
+        <span className="px-2.5 py-1 rounded-md bg-emerald-500/20 border border-emerald-400/40 text-[11px] font-mono text-emerald-200">
+          TLS + EndpointId + Epoch Gate
+        </span>
+      </div>
+
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        <div className="console-card rounded-xl p-5 space-y-4">
+          <div className="flex items-center justify-between">
+            <h2 className="text-sm font-semibold text-slate-100 flex items-center gap-2">
+              <KeyRound className="w-4 h-4 text-cyan-400" />
+              <span>连接密码防护（Argon2id + DPAPI）</span>
+            </h2>
+            <span
+              className={`px-2 py-0.5 rounded border text-[11px] font-mono ${
+                hasHostPassword
+                  ? "bg-emerald-500/15 border-emerald-500/30 text-emerald-300"
+                  : "bg-slate-800 border-slate-700 text-slate-400"
+              }`}
+            >
+              {hasHostPassword ? "已保护" : "未设置密码"}
+            </span>
+          </div>
+
+          <form onSubmit={handleSetPassword} className="space-y-3">
+            <div className="relative">
+              <input
+                type={showPassword ? "text" : "password"}
+                value={newPassword}
+                onChange={(e) => setNewPassword(e.target.value)}
+                placeholder={hasHostPassword ? "输入新密码以替换现有密码（>=6位）" : "设置连接密码（>=6位）"}
+                className="w-full pr-10 pl-3 py-2 rounded-lg bg-slate-950/90 border border-slate-800 text-xs text-slate-200 placeholder:text-slate-600 focus:outline-none focus:border-cyan-500/50"
+              />
+              <button
+                type="button"
+                onClick={() => setShowPassword((v) => !v)}
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-500 hover:text-slate-300 cursor-pointer"
+              >
+                {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+              </button>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="submit"
+                disabled={busyPassword}
+                className="px-3.5 py-2 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50"
+              >
+                {hasHostPassword ? "更新连接密码" : "保存连接密码"}
+              </button>
+              {hasHostPassword && (
+                <button
+                  type="button"
+                  disabled={busyPassword}
+                  onClick={handleClearPassword}
+                  className="px-3.5 py-2 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/40 text-rose-200 text-xs font-medium transition-colors cursor-pointer"
+                >
+                  清除密码
+                </button>
+              )}
+            </div>
+          </form>
+        </div>
+
+        <div className="console-card rounded-xl p-5 space-y-4">
+          <div className="flex items-center justify-between">
+            <h2 className="text-sm font-semibold text-slate-100 flex items-center gap-2">
+              <Sparkles className="w-4 h-4 text-cyan-400" />
+              <span>一次性连接邀请 ({activeInvites.length})</span>
+            </h2>
+            <div className="flex items-center gap-2">
+              <button
+                onClick={handleIssueInvite}
+                className="px-2.5 py-1 rounded bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/35 text-cyan-200 text-xs cursor-pointer"
+              >
+                签发邀请
+              </button>
+              <button
+                onClick={handleRevokeInvites}
+                className="px-2.5 py-1 rounded bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/35 text-rose-200 text-xs cursor-pointer"
+              >
+                全部吊销
+              </button>
+            </div>
+          </div>
+
+          <div className="space-y-2 max-h-36 overflow-y-auto">
+            {activeInvites.length === 0 ? (
+              <div className="text-xs text-slate-500 py-5 text-center border border-dashed border-slate-800 rounded-lg">
+                当前无活跃未兑换邀请，可点击右上角签发或返回{" "}
+                <button
+                  onClick={() => setTab("home")}
+                  className="text-cyan-400 hover:underline cursor-pointer"
+                >
+                  主页连接
+                </button>
+              </div>
+            ) : (
+              activeInvites.map((inv) => (
+                <div
+                  key={inv.invite_id}
+                  className="flex items-center justify-between px-3 py-2 rounded-lg bg-slate-950/75 border border-slate-800 text-xs"
+                >
+                  <span className="font-mono text-slate-300 truncate">{inv.invite_id}</span>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <span className="font-mono text-cyan-300">{inv.remaining_seconds}s</span>
+                    <span
+                      className={`px-1.5 py-0.5 rounded text-[10px] ${
+                        inv.redeemed
+                          ? "bg-slate-800 text-slate-500"
+                          : "bg-emerald-500/15 text-emerald-300"
+                      }`}
+                    >
+                      {inv.redeemed ? "已使用" : "待兑换"}
+                    </span>
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+      </div>
+
+      <div className="console-card rounded-xl p-5 border border-rose-500/25 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-sm font-semibold text-rose-200 flex items-center gap-2">
+              <ShieldAlert className="w-4 h-4 text-rose-400" />
+              <span>设备身份密钥重置（危险操作）</span>
+            </h2>
+            <p className="text-xs text-slate-400 mt-1">
+              当前 EndpointId：
+              <span className="font-mono text-slate-200 ml-1">
+                {identity?.endpoint_id || "未知"}
+              </span>
+              。重置密钥将立即使本机获得新节点 ID，所有对端上的信任关系需重新配对。
+            </p>
+          </div>
+
+          {!confirmResetKey ? (
+            <button
+              onClick={() => setConfirmResetKey(true)}
+              className="px-3.5 py-2 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/40 text-rose-200 text-xs font-medium flex items-center gap-1.5 cursor-pointer"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              <span>重置身份密钥</span>
+            </button>
+          ) : (
+            <div className="flex items-center gap-2 bg-rose-950/50 border border-rose-500/40 px-3 py-2 rounded-lg">
+              <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+              <span className="text-xs text-rose-200">确认覆盖 DPAPI 私钥？</span>
+              <button
+                disabled={resettingKey}
+                onClick={handleResetDeviceIdentity}
+                className="px-2.5 py-1 rounded bg-rose-500 hover:bg-rose-400 text-white text-xs font-semibold cursor-pointer"
+              >
+                {resettingKey ? "重置中..." : "确认重置"}
+              </button>
+              <button
+                onClick={() => setConfirmResetKey(false)}
+                className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs cursor-pointer"
+              >
+                取消
+              </button>
+            </div>
+          )}
+        </div>
+      </div>
+
+      <div className="console-card rounded-xl p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <h2 className="text-sm font-semibold text-slate-100">本地安全审计日志 (最近 100 条)</h2>
+          <input
+            value={auditFilter}
+            onChange={(e) => setAuditFilter(e.target.value)}
+            placeholder="过滤事件类型 / Peer ID / 详情..."
+            className="w-full sm:w-64 px-3 py-1.5 rounded-lg bg-slate-950/90 border border-slate-800 text-xs text-slate-200 placeholder:text-slate-600 focus:outline-none focus:border-cyan-500/50"
+          />
+        </div>
+
+        <div className="overflow-x-auto max-h-80 overflow-y-auto">
+          <table className="w-full text-left border-collapse text-xs">
+            <thead>
+              <tr className="border-b border-slate-800 text-[11px] text-slate-500 uppercase">
+                <th className="py-2 px-3">时间</th>
+                <th className="py-2 px-3">事件类型</th>
+                <th className="py-2 px-3">对端节点</th>
+                <th className="py-2 px-3">审计详情</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-800/60">
+              {filteredAudit.length === 0 ? (
+                <tr>
+                  <td colSpan={4} className="py-8 text-center text-slate-500">
+                    暂无安全审计记录
+                  </td>
+                </tr>
+              ) : (
+                filteredAudit.map((row) => {
+                  const ms =
+                    row.event_time > 1_000_000_000_000 ? row.event_time : row.event_time * 1000;
+                  return (
+                    <tr key={row.id} className="hover:bg-slate-800/25">
+                      <td className="py-2 px-3 font-mono text-slate-400 whitespace-nowrap">
+                        {new Date(ms).toLocaleString("zh-CN")}
+                      </td>
+                      <td className="py-2 px-3 whitespace-nowrap">
+                        <span className="px-2 py-0.5 rounded bg-slate-800 border border-slate-700 font-mono text-[11px] text-cyan-300">
+                          {row.event_type}
+                        </span>
+                      </td>
+                      <td className="py-2 px-3 font-mono text-slate-400 whitespace-nowrap">
+                        {row.peer_id
+                          ? row.peer_id.length > 16
+                            ? `${row.peer_id.slice(0, 10)}...${row.peer_id.slice(-4)}`
+                            : row.peer_id
+                          : "-"}
+                      </td>
+                      <td className="py-2 px-3 text-slate-300">{row.detail}</td>
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  );
+};

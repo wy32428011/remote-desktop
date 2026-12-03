@@ -1,0 +1,25 @@
+[package]
+name = "latency-test"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bytes.workspace = true
+parking_lot.workspace = true
+rd-capture = { path = "../../crates/rd-capture" }
+rd-codec = { path = "../../crates/rd-codec" }
+rd-core = { path = "../../crates/rd-core" }
+rd-media = { path = "../../crates/rd-media" }
+rd-network = { path = "../../crates/rd-network" }
+rd-protocol = { path = "../../crates/rd-protocol" }
+rd-render = { path = "../../crates/rd-render" }
+tokio.workspace = true
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+] }

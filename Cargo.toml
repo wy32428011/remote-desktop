@@ -1,0 +1,70 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/rd-core",
+    "crates/rd-protocol",
+    "crates/rd-platform-windows",
+    "crates/rd-security",
+    "crates/rd-storage",
+    "crates/rd-telemetry",
+    "crates/rd-qos",
+    "crates/rd-network",
+    "crates/rd-capture",
+    "crates/rd-codec",
+    "crates/rd-render",
+    "crates/rd-input",
+    "crates/rd-media",
+    "crates/rd-audio",
+    "crates/rd-clipboard",
+    "crates/rd-file-transfer",
+    "crates/rd-session",
+    "apps/desktop/src-tauri",
+    "tools/network-benchmark",
+    "tools/encoder-benchmark",
+    "tools/decoder-benchmark",
+    "tools/latency-test",
+]
+
+[workspace.package]
+version = "1.0.1"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+authors = ["RemoteDesktop Contributors"]
+
+[workspace.dependencies]
+anyhow = "1"
+argon2 = "0.6"
+base64 = "0.22"
+blake3 = "1.8"
+bytes = "1"
+futures-util = "0.3"
+hex = "0.4"
+if-addrs = "0.15"
+iroh = "1.5.0"
+iroh-mdns-address-lookup = "0.6.1"
+mousiki = "0.2.1"
+n0-future = "0.3"
+parking_lot = "0.12"
+prost = "0.14"
+prost-build = "0.14"
+protoc-bin-vendored-win32 = "3.3"
+protoc-bin-vendored-linux-x86_64 = "3.3"
+protoc-bin-vendored-macos-aarch_64 = "3.3"
+rand = "0.8"
+rusqlite = { version = "0.43", default-features = false, features = ["bundled", "modern_sqlite"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
+toml = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+windows = "0.101"
+zeroize = { version = "1.9", features = ["zeroize_derive"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

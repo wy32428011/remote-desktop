@@ -1,0 +1,18 @@
+syntax = "proto3";
+package rd.proto.v1;
+
+message AudioConfig {
+  bool enabled = 1;
+  bool microphone_enabled = 2;
+  string codec = 3; // "opus"
+  uint32 sample_rate = 4; // 48000
+  uint32 channels = 5; // 2
+  uint32 frame_duration_ms = 6; // 10 or 20
+  uint32 bitrate_kbps = 7;
+}
+
+message AudioControl {
+  bool enabled = 1;
+  bool muted = 2;
+  string reason = 3;
+}

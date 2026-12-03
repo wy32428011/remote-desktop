@@ -1,0 +1,58 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --rd-void: #070a10;
+    --rd-surface: #0d121c;
+    --rd-elevated: #121926;
+    --rd-border: rgba(148, 163, 184, 0.14);
+    --rd-border-active: rgba(34, 211, 238, 0.36);
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    background-color: var(--rd-void);
+    color: #e2e8f0;
+    font-family: "Segoe UI Variable Text", "PingFang SC", "Microsoft YaHei UI", "Segoe UI", system-ui, sans-serif;
+  }
+
+  code,
+  pre,
+  .font-mono {
+    font-family: "JetBrains Mono", "Cascadia Mono", "Consolas", ui-monospace, monospace;
+    font-variant-numeric: tabular-nums;
+  }
+
+  ::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: rgba(148, 163, 184, 0.18);
+    border-radius: 9999px;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: rgba(34, 211, 238, 0.35);
+  }
+}
+
+.telemetry-canvas {
+  background-color: #070a10;
+  background-image:
+    radial-gradient(ellipse 60% 45% at 22% 0%, rgba(34, 211, 238, 0.065), transparent 68%),
+    radial-gradient(ellipse 50% 40% at 88% 4%, rgba(16, 185, 129, 0.05), transparent 65%),
+    linear-gradient(rgba(148, 163, 184, 0.03) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(148, 163, 184, 0.03) 1px, transparent 1px);
+  background-size: 100% 100%, 100% 100%, 32px 32px, 32px 32px;
+}
+
+.console-card {
+  background: linear-gradient(180deg, rgba(16, 23, 36, 0.88) 0%, rgba(11, 16, 25, 0.94) 100%);
+  border: 1px solid rgba(148, 163, 184, 0.13);
+  box-shadow: 0 20px 50px -24px rgba(0, 0, 0, 0.9), inset 0 1px 0 rgba(255, 255, 255, 0.04);
+}

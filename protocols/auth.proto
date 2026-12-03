@@ -1,0 +1,47 @@
+syntax = "proto3";
+package rd.proto.v1;
+
+message PermissionSetProto {
+  bool view_desktop = 1;
+  bool control_mouse = 2;
+  bool control_keyboard = 3;
+  bool receive_audio = 4;
+  bool clipboard_read = 5;
+  bool clipboard_write = 6;
+  bool file_upload = 7;
+  bool file_download = 8;
+  bool switch_display = 9;
+  bool unattended = 10;
+}
+
+message AuthRequest {
+  string auth_method = 1; // "invite" | "password" | "trusted" | "resume" | "interactive"
+  string invite_id = 2;
+  string invite_token = 3;
+  string password = 4;
+  string resume_token = 5;
+  string previous_session_id = 6;
+  string requested_preset = 7; // "view_only" | "standard" | "full"
+  PermissionSetProto requested_permissions = 8;
+}
+
+message AuthResult {
+  bool accepted = 1;
+  uint32 session_epoch = 2;
+  string session_id = 3;
+  PermissionSetProto granted_permissions = 4;
+  string resume_token = 5;
+  uint64 resume_expires_unix_ms = 6;
+  string reason = 7;
+  uint32 retry_after_ms = 8;
+}
+
+message InvitePayloadProto {
+  uint32 version = 1;
+  string endpoint_id = 2;
+  repeated string relay_urls = 3;
+  repeated string direct_addresses = 4;
+  string invite_id = 5;
+  string invite_token = 6;
+  uint64 expires_in_seconds = 7;
+}

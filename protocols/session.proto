@@ -1,0 +1,114 @@
+syntax = "proto3";
+package rd.proto.v1;
+
+import "auth.proto";
+import "video.proto";
+import "audio.proto";
+
+message DisplayInfoProto {
+  string id = 1;
+  uint32 numeric_id = 2;
+  string name = 3;
+  string adapter_name = 4;
+  uint32 width = 5;
+  uint32 height = 6;
+  uint32 refresh_hz = 7;
+  int32 x = 8;
+  int32 y = 9;
+  uint32 rotation = 10; // 0, 90, 180, 270
+  bool is_primary = 11;
+  double scale_factor = 12;
+}
+
+message ClientHello {
+  uint32 protocol_version = 1;
+  string client_endpoint_id = 2;
+  string device_name = 3;
+  string platform = 4;
+  string role = 5; // "controller" | "viewer"
+  CapabilityManifestProto capabilities = 6;
+}
+
+message HostHello {
+  uint32 protocol_version = 1;
+  string host_endpoint_id = 2;
+  string device_name = 3;
+  string platform = 4;
+  CapabilityManifestProto capabilities = 5;
+  repeated DisplayInfoProto displays = 6;
+  uint32 active_display_numeric_id = 7;
+  bool unattended_allowed = 8;
+  bool audio_supported = 9;
+}
+
+message SessionStart {
+  string session_id = 1;
+  uint32 preferred_display_numeric_id = 2;
+  uint32 requested_width = 3;
+  uint32 requested_height = 4;
+  uint32 requested_fps = 5;
+  uint32 requested_bitrate_kbps = 6;
+  bool prefer_view_only = 7;
+  AudioConfig audio_config = 8;
+}
+
+message SessionStop {
+  string session_id = 1;
+  string reason = 2;
+  bool revoke_resume = 3;
+}
+
+message SessionResume {
+  string session_id = 1;
+  string resume_token = 2;
+  uint64 last_received_frame_id = 3;
+}
+
+message Ping {
+  uint64 timestamp_us = 1;
+  uint64 sequence = 2;
+}
+
+message Pong {
+  uint64 ping_timestamp_us = 1;
+  uint64 host_timestamp_us = 2;
+  uint64 sequence = 3;
+}
+
+message DisplayList {
+  repeated DisplayInfoProto displays = 1;
+  uint32 active_display_numeric_id = 2;
+  uint32 topology_epoch = 3;
+}
+
+message DisplaySwitch {
+  uint32 display_numeric_id = 1;
+  string display_id = 2;
+}
+
+message ClipboardUpdate {
+  uint64 transfer_id = 1;
+  string mime = 2;
+  uint64 byte_length = 3;
+  bytes blake3_hash = 4;
+}
+
+message ReceiverReport {
+  uint64 report_timestamp_us = 1;
+  uint32 config_id = 2;
+  uint64 last_complete_frame_id = 3;
+  double rx_fps = 4;
+  double render_fps = 5;
+  double frame_loss_rate = 6;
+  double packet_loss_rate = 7;
+  double goodput_kbps = 8;
+  double decode_time_ms = 9;
+  uint32 decode_queue_depth = 10;
+  double estimated_e2e_ms = 11;
+}
+
+message ErrorMessage {
+  uint32 code = 1;
+  string message = 2;
+  bool fatal = 3;
+}

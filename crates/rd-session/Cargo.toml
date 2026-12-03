@@ -1,0 +1,36 @@
+[package]
+name = "rd-session"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+blake3.workspace = true
+bytes.workspace = true
+hex.workspace = true
+parking_lot.workspace = true
+prost.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+
+rd-audio = { path = "../rd-audio" }
+rd-capture = { path = "../rd-capture" }
+rd-clipboard = { path = "../rd-clipboard" }
+rd-codec = { path = "../rd-codec" }
+rd-core = { path = "../rd-core" }
+rd-file-transfer = { path = "../rd-file-transfer" }
+rd-input = { path = "../rd-input" }
+rd-media = { path = "../rd-media" }
+rd-network = { path = "../rd-network" }
+rd-platform-windows = { path = "../rd-platform-windows" }
+rd-protocol = { path = "../rd-protocol" }
+rd-qos = { path = "../rd-qos" }
+rd-render = { path = "../rd-render" }
+rd-security = { path = "../rd-security" }
+rd-storage = { path = "../rd-storage" }
+rd-telemetry = { path = "../rd-telemetry" }

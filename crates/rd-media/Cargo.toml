@@ -1,0 +1,19 @@
+[package]
+name = "rd-media"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bytes.workspace = true
+parking_lot.workspace = true
+rd-capture = { path = "../rd-capture" }
+rd-codec = { path = "../rd-codec" }
+rd-core = { path = "../rd-core" }
+rd-network = { path = "../rd-network" }
+rd-protocol = { path = "../rd-protocol" }
+rd-telemetry = { path = "../rd-telemetry" }
+serde.workspace = true
+tokio.workspace = true
+tracing.workspace = true

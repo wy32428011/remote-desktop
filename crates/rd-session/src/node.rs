@@ -1,0 +1,912 @@
+use parking_lot::{Mutex, RwLock};
+use rd_capture::enumerate_displays;
+use rd_codec::probe_encode_capabilities;
+use rd_core::{
+    unix_ms, AppConfig, CapabilityManifest, DeviceIdentity, DisplayInfo, NetworkConfig,
+    QualityPresetId, RdError, Result, SessionPermissions, TrustStatus,
+};
+use rd_file_transfer::{prepare_incoming_receive, prepare_outgoing_offer, TransferRateLimiter};
+use rd_input::{create_input_injector, InputInjector};
+use rd_network::{LanPeer, NetworkDiagnostics, NetworkEngine};
+use rd_protocol::{pb, write_clipboard_stream, ControlFrame, MessageType, MAX_CLIPBOARD_BYTES};
+use rd_render::{probe_decode_capabilities, NativeDisplayFit, ViewportInputEvent};
+use rd_security::{
+    load_or_create_secret_key, reset_identity_secret_key, AuthRateLimiter, ConnectionInvite,
+    InviteManager, InviteSummary, PasswordGuard, ResumeTokenManager,
+};
+use rd_storage::{
+    QualityProfileRow, RelayConfigRow, SecurityAuditRow, SessionHistoryRow, Storage,
+    TrustedDeviceRow,
+};
+use rd_telemetry::{export_sanitized_diagnostics, TelemetryHub, TelemetrySnapshot};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::broadcast;
+use tracing::{info, warn};
+
+use crate::controller::{run_controller_session, ActiveControllerHandle};
+use crate::events::SessionEvent;
+use crate::host::{handle_incoming_connection, ActiveHostHandle};
+use crate::state::{
+    AuthDecision, ConnectOptions, SessionFsmState, SessionRole, SessionSnapshot, TransferUiItem,
+};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiagnosticsSummary {
+    pub identity: Option<DeviceIdentity>,
+    pub effective_policy: rd_core::EffectivePolicy,
+    pub network: Option<NetworkDiagnostics>,
+    pub telemetry: TelemetrySnapshot,
+    pub host_stats: Option<rd_media::HostVideoStats>,
+    pub viewport_stats: Option<rd_render::NativeViewportStats>,
+}
+
+pub struct SharedNodeCore {
+    pub data_dir: PathBuf,
+    pub config_path: PathBuf,
+    pub config: RwLock<AppConfig>,
+    pub local_password_hash: RwLock<Option<String>>,
+    pub local_identity: RwLock<Option<DeviceIdentity>>,
+    pub network: NetworkEngine,
+    pub storage: Arc<Storage>,
+    pub invites: Arc<InviteManager>,
+    pub resume_mgr: Arc<ResumeTokenManager>,
+    pub rate_limiter: Arc<AuthRateLimiter>,
+    pub telemetry: Arc<TelemetryHub>,
+    pub events_tx: broadcast::Sender<SessionEvent>,
+    pub snapshot: RwLock<SessionSnapshot>,
+    pub pending_auth: Mutex<HashMap<String, tokio::sync::oneshot::Sender<AuthDecision>>>,
+    pub transfers: Mutex<HashMap<u64, TransferUiItem>>,
+    pub file_limiter: Arc<TransferRateLimiter>,
+    pub next_transfer_id: AtomicU64,
+    pub next_epoch: AtomicU32,
+    pub capture_backend: RwLock<String>,
+    pub injector_factory: RwLock<Arc<dyn Fn() -> Box<dyn InputInjector> + Send + Sync>>,
+    pub auto_approve_for_test: RwLock<Option<SessionPermissions>>,
+    pub headless_audio: AtomicBool,
+    pub host_handle: Mutex<Option<Arc<ActiveHostHandle>>>,
+    pub controller_handle: Mutex<Option<Arc<ActiveControllerHandle>>>,
+    pub node_started: AtomicBool,
+}
+
+impl SharedNodeCore {
+    pub fn alloc_epoch(&self) -> u32 {
+        self.next_epoch.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub fn emit(&self, ev: SessionEvent) {
+        let _ = self.events_tx.send(ev);
+    }
+
+    pub fn receive_dir(&self) -> PathBuf {
+        let raw = self.config.read().file_transfer.receive_dir.clone();
+        if raw.trim().is_empty() {
+            self.data_dir.join("downloads")
+        } else {
+            PathBuf::from(raw)
+        }
+    }
+
+    pub fn record_transfer_item(&self, item: TransferUiItem) {
+        self.transfers.lock().insert(item.transfer_id, item.clone());
+        self.emit(SessionEvent::FileTransferUpdated(item));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_session_state(
+        &self,
+        state: SessionFsmState,
+        role: SessionRole,
+        session_id: &str,
+        session_epoch: u32,
+        peer_endpoint_id: &str,
+        peer_name: &str,
+        permissions: SessionPermissions,
+        displays: Vec<DisplayInfo>,
+        active_display_numeric_id: u32,
+        audio_available: bool,
+        audio_status: &str,
+    ) {
+        {
+            let mut snap = self.snapshot.write();
+            let _ = snap.state.transition(state);
+            snap.state = state;
+            snap.role = role;
+            snap.session_id = session_id.to_string();
+            snap.session_epoch = session_epoch;
+            snap.peer_endpoint_id = peer_endpoint_id.to_string();
+            snap.peer_device_name = peer_name.to_string();
+            snap.permissions = permissions;
+            if !displays.is_empty() || state == SessionFsmState::Closed || state == SessionFsmState::Idle
+            {
+                snap.displays = displays;
+            }
+            snap.active_display_numeric_id = active_display_numeric_id;
+            snap.audio_available = audio_available;
+            snap.audio_status = audio_status.to_string();
+            snap.clipboard_enabled = permissions.clipboard_read || permissions.clipboard_write;
+            snap.view_only = permissions.is_view_only();
+        }
+        self.emit(SessionEvent::SessionStateChanged {
+            state,
+            role,
+            session_id: session_id.to_string(),
+            peer_endpoint_id: peer_endpoint_id.to_string(),
+            peer_name: peer_name.to_string(),
+            session_epoch,
+        });
+    }
+}
+
+pub struct RemoteDesktopNode {
+    pub core: Arc<SharedNodeCore>,
+    accept_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl RemoteDesktopNode {
+    pub fn open(data_dir: &Path, config_path: Option<&Path>) -> Result<Self> {
+        rd_platform_windows::sysinfo::ensure_private_dir(data_dir)?;
+        let storage = Arc::new(Storage::open(&data_dir.join("db"))?);
+        let cfg_path = config_path
+            .map(PathBuf::from)
+            .unwrap_or_else(|| data_dir.join("config.toml"));
+
+        let mut config = if cfg_path.exists() {
+            let raw = std::fs::read_to_string(&cfg_path)
+                .map_err(|e| RdError::Config(format!("读取配置文件失败: {e}")))?;
+            AppConfig::from_toml_str(&raw)?
+        } else {
+            let def = AppConfig::default();
+            if let Ok(toml_str) = def.to_toml_string() {
+                let _ = std::fs::write(&cfg_path, toml_str);
+            }
+            def
+        };
+        // V1.0 policy enforces unattended_access = false
+        config.security.unattended_access = false;
+
+        let pwd_hash = storage.get_setting("host_password_hash").ok().flatten();
+        let (events_tx, _) = broadcast::channel(256);
+        let rate_limiter = Arc::new(AuthRateLimiter::new(config.security.max_auth_attempts));
+        let resume_ttl_ms = config.network.reconnect_window_ms.min(30_000);
+
+        let core = Arc::new(SharedNodeCore {
+            data_dir: data_dir.to_path_buf(),
+            config_path: cfg_path,
+            config: RwLock::new(config.clone()),
+            local_password_hash: RwLock::new(pwd_hash),
+            local_identity: RwLock::new(None),
+            network: NetworkEngine::new(),
+            storage,
+            invites: Arc::new(InviteManager::new()),
+            resume_mgr: Arc::new(ResumeTokenManager::new(resume_ttl_ms)),
+            rate_limiter,
+            telemetry: Arc::new(TelemetryHub::new(config.telemetry.sample_interval_ms)),
+            events_tx,
+            snapshot: RwLock::new(SessionSnapshot::default()),
+            pending_auth: Mutex::new(HashMap::new()),
+            transfers: Mutex::new(HashMap::new()),
+            file_limiter: Arc::new(TransferRateLimiter::default()),
+            next_transfer_id: AtomicU64::new(1),
+            next_epoch: AtomicU32::new(1),
+            capture_backend: RwLock::new("dxgi".into()),
+            injector_factory: RwLock::new(Arc::new(create_input_injector)),
+            auto_approve_for_test: RwLock::new(None),
+            headless_audio: AtomicBool::new(false),
+            host_handle: Mutex::new(None),
+            controller_handle: Mutex::new(None),
+            node_started: AtomicBool::new(false),
+        });
+
+        Ok(Self {
+            core,
+            accept_task: Mutex::new(None),
+        })
+    }
+
+    pub async fn start(&self) -> Result<DeviceIdentity> {
+        self.stop_accept_loop();
+        let key = load_or_create_secret_key(&self.core.data_dir)?;
+        let caps = CapabilityManifest {
+            video_encode: probe_encode_capabilities(),
+            video_decode: probe_decode_capabilities(),
+            hdr: false,
+        };
+        let cfg = self.core.config.read().clone();
+        let id = self
+            .core
+            .network
+            .start(
+                key,
+                cfg.application.name.clone(),
+                caps,
+                cfg.network.clone(),
+                cfg.security.clone(),
+            )
+            .await?;
+
+        let _ = self
+            .core
+            .storage
+            .upsert_local_device(&id.endpoint_id, &id.device_name);
+        *self.core.local_identity.write() = Some(id.clone());
+        self.core.node_started.store(true, Ordering::Release);
+
+        // Start incoming QUIC connection accept loop
+        let core_acc = Arc::clone(&self.core);
+        let handle = tokio::spawn(async move {
+            loop {
+                match core_acc.network.accept().await {
+                    Ok(conn) => {
+                        let c2 = Arc::clone(&core_acc);
+                        tokio::spawn(async move {
+                            handle_incoming_connection(c2, conn).await;
+                        });
+                    }
+                    Err(e) => {
+                        if !core_acc.node_started.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        warn!(error = %e, "host accept loop ended or failed");
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    }
+                }
+            }
+        });
+        *self.accept_task.lock() = Some(handle);
+
+        self.core.emit(SessionEvent::NodeStarted {
+            endpoint_id: id.endpoint_id.clone(),
+            device_name: id.device_name.clone(),
+        });
+        Ok(id)
+    }
+
+    fn stop_accept_loop(&self) {
+        self.core.node_started.store(false, Ordering::Release);
+        if let Some(h) = self.accept_task.lock().take() {
+            h.abort();
+        }
+    }
+
+    pub async fn shutdown(&self) {
+        self.disconnect();
+        self.stop_accept_loop();
+        self.core.network.shutdown().await;
+    }
+
+    // ---- Test Helpers ----
+    pub fn set_capture_backend_for_test(&self, backend: &str) {
+        *self.core.capture_backend.write() = backend.to_string();
+    }
+
+    pub fn set_injector_factory_for_test(
+        &self,
+        factory: Arc<dyn Fn() -> Box<dyn InputInjector> + Send + Sync>,
+    ) {
+        *self.core.injector_factory.write() = factory;
+    }
+
+    pub fn set_auto_approve_for_test(&self, perms: Option<SessionPermissions>) {
+        *self.core.auto_approve_for_test.write() = perms;
+    }
+
+    pub fn set_headless_audio(&self, headless: bool) {
+        self.core.headless_audio.store(headless, Ordering::Relaxed);
+    }
+
+    pub fn set_network_mode_for_test(&self, cfg: NetworkConfig) {
+        self.core.config.write().network = cfg;
+    }
+
+    // ---- Security / Identity / Invites ----
+    pub fn set_host_password(&self, password: &str) -> Result<()> {
+        let hash = PasswordGuard::hash_password(password)?;
+        self.core.storage.set_setting("host_password_hash", &hash)?;
+        *self.core.local_password_hash.write() = Some(hash);
+        let _ = self
+            .core
+            .storage
+            .append_security_audit("password_updated", "local", "updated Argon2id host password");
+        Ok(())
+    }
+
+    pub fn clear_host_password(&self) -> Result<()> {
+        self.core.storage.set_setting("host_password_hash", "")?;
+        *self.core.local_password_hash.write() = None;
+        let _ = self
+            .core
+            .storage
+            .append_security_audit("password_cleared", "local", "cleared host password");
+        Ok(())
+    }
+
+    pub fn has_host_password(&self) -> bool {
+        self.core
+            .local_password_hash
+            .read()
+            .as_deref()
+            .is_some_and(|s| !s.is_empty())
+    }
+
+    pub fn create_invite(&self, ttl_seconds: Option<u64>) -> Result<ConnectionInvite> {
+        let addr = self.core.network.get_address()?;
+        let ttl = ttl_seconds
+            .unwrap_or_else(|| self.core.config.read().security.invite_expiry_seconds)
+            .clamp(30, 86400);
+        let relay_urls: Vec<String> = addr.relay_urls().map(|u| u.to_string()).collect();
+        let direct_addrs: Vec<String> = addr.ip_addrs().map(|sa| sa.to_string()).collect();
+        let inv = self.core.invites.issue(
+            addr.id.to_string(),
+            relay_urls,
+            direct_addrs,
+            ttl,
+        );
+        let _ = self.core.storage.append_security_audit(
+            "invite_created",
+            &addr.id.to_string(),
+            &format!("invite_id={}, ttl={ttl}s", inv.invite_id),
+        );
+        Ok(inv)
+    }
+
+    pub fn revoke_all_invites(&self) {
+        self.core.invites.revoke_all();
+        let _ = self
+            .core
+            .storage
+            .append_security_audit("invites_revoked", "local", "all active invites revoked");
+    }
+
+    pub fn list_active_invites(&self) -> Vec<InviteSummary> {
+        self.core.invites.list_active()
+    }
+
+    pub async fn reset_device_identity(&self) -> Result<DeviceIdentity> {
+        self.disconnect();
+        self.core.invites.revoke_all();
+        self.core.resume_mgr.revoke_all();
+        let _ = self.core.storage.clear_all_trust_relations();
+        let _ = reset_identity_secret_key(&self.core.data_dir)?;
+        let _ = self.core.storage.append_security_audit(
+            "identity_reset",
+            "local",
+            "reset device SecretKey and cleared old trust relations",
+        );
+        self.start().await
+    }
+
+    // ---- Session Control ----
+    pub async fn connect(&self, opts: ConnectOptions) -> Result<()> {
+        self.connect_with_frame_hook(opts, None).await
+    }
+
+    pub async fn connect_with_frame_hook(
+        &self,
+        opts: ConnectOptions,
+        on_frame: Option<crate::controller::FrameHook>,
+    ) -> Result<()> {
+        if let Some(prev) = self.core.controller_handle.lock().take() {
+            prev.disconnect();
+        }
+        run_controller_session(Arc::clone(&self.core), opts, on_frame).await?;
+        Ok(())
+    }
+
+    pub fn disconnect(&self) {
+        if let Some(ctrl) = self.core.controller_handle.lock().take() {
+            ctrl.disconnect();
+        }
+        if let Some(host) = self.core.host_handle.lock().take() {
+            host.emergency_stop(&self.core, "本地结束当前被控会话");
+        }
+    }
+
+    pub fn emergency_stop(&self, reason: &str) {
+        if let Some(host) = self.core.host_handle.lock().take() {
+            host.emergency_stop(&self.core, reason);
+        }
+        if let Some(ctrl) = self.core.controller_handle.lock().take() {
+            ctrl.disconnect();
+        }
+        self.core.emit(SessionEvent::EmergencyStopped {
+            reason: reason.to_string(),
+        });
+    }
+
+    pub fn approve_auth_prompt(
+        &self,
+        request_id: &str,
+        permissions: SessionPermissions,
+    ) -> Result<()> {
+        let tx = self
+            .core
+            .pending_auth
+            .lock()
+            .remove(request_id)
+            .ok_or_else(|| RdError::Auth("待审批连接请求不存在或已超时".into()))?;
+        tx.send(AuthDecision::Approve(permissions))
+            .map_err(|_| RdError::Auth("发送审批决定失败".into()))
+    }
+
+    pub fn reject_auth_prompt(&self, request_id: &str, reason: &str) -> Result<()> {
+        let tx = self
+            .core
+            .pending_auth
+            .lock()
+            .remove(request_id)
+            .ok_or_else(|| RdError::Auth("待审批连接请求不存在或已超时".into()))?;
+        tx.send(AuthDecision::Reject(reason.to_string()))
+            .map_err(|_| RdError::Auth("发送拒绝决定失败".into()))
+    }
+
+    pub fn update_active_permissions(&self, permissions: SessionPermissions) -> Result<()> {
+        let host = self
+            .core
+            .host_handle
+            .lock()
+            .clone()
+            .ok_or_else(|| RdError::Protocol("当前没有活跃的被控会话".into()))?;
+        host.update_permissions(&self.core, permissions);
+        Ok(())
+    }
+
+    pub async fn switch_display(&self, display_id: &str, numeric_id: u32) -> Result<()> {
+        let ctrl = self
+            .core
+            .controller_handle
+            .lock()
+            .clone()
+            .ok_or_else(|| RdError::Protocol("当前没有活跃的控制端会话".into()))?;
+        let ep = ctrl.session_epoch.load(Ordering::Relaxed);
+        let cf = ControlFrame::from_proto(
+            MessageType::DisplaySwitch,
+            0,
+            ep,
+            &pb::DisplaySwitch {
+                display_numeric_id: numeric_id,
+                display_id: display_id.to_string(),
+            },
+        )?;
+        ctrl.send_control(cf);
+        Ok(())
+    }
+
+    pub fn set_quality_preset(&self, preset_id: &str, adaptive: bool) -> Result<()> {
+        let ctrl = self
+            .core
+            .controller_handle
+            .lock()
+            .clone()
+            .ok_or_else(|| RdError::Protocol("当前没有活跃的控制端会话".into()))?;
+        let preset = match preset_id.trim().to_ascii_lowercase().as_str() {
+            "ultra_low" => QualityPresetId::UltraLowBandwidth,
+            "smooth" => QualityPresetId::Smooth,
+            "balanced" => QualityPresetId::Balanced,
+            "2k60" => QualityPresetId::Uhd2k60,
+            "2k144" => QualityPresetId::HighRefresh144,
+            "4k60" => QualityPresetId::Uhd4k60,
+            "4k120" => QualityPresetId::Uhd4k120,
+            _ => QualityPresetId::Hd60,
+        };
+        let (w, h, fps, _, max_br) = preset.target_spec();
+        let ep = ctrl.session_epoch.load(Ordering::Relaxed);
+        let cf = ControlFrame::from_proto(
+            MessageType::SetQuality,
+            0,
+            ep,
+            &pb::SetQuality {
+                preset_id: preset_id.to_string(),
+                max_width: w,
+                max_height: h,
+                target_fps: fps,
+                max_bitrate_kbps: max_br,
+                adaptive,
+            },
+        )?;
+        ctrl.send_control(cf);
+        let mut snap = self.core.snapshot.write();
+        snap.quality_preset = preset_id.to_string();
+        snap.adaptive_bitrate = adaptive;
+        Ok(())
+    }
+
+    pub fn set_viewport_options(
+        &self,
+        fit_mode: &str,
+        cas_sharpening: f32,
+        view_only: bool,
+    ) -> Result<()> {
+        let ctrl = self
+            .core
+            .controller_handle
+            .lock()
+            .clone()
+            .ok_or_else(|| RdError::Protocol("当前没有活跃的控制端会话".into()))?;
+        let fit = match fit_mode.trim().to_ascii_lowercase().as_str() {
+            "fill" => NativeDisplayFit::Fill,
+            "actual" | "1:1" => NativeDisplayFit::Actual1To1,
+            _ => NativeDisplayFit::Fit,
+        };
+        if let Some(vp) = ctrl.viewport.lock().as_ref() {
+            vp.set_fit_mode(fit);
+            vp.set_cas_sharpening(cas_sharpening);
+            vp.set_view_only(view_only);
+        }
+        let mut snap = self.core.snapshot.write();
+        snap.fit_mode = fit_mode.to_string();
+        snap.cas_sharpening = cas_sharpening.clamp(0.0, 1.0);
+        snap.view_only = view_only;
+        Ok(())
+    }
+
+    pub fn focus_native_viewport(&self) -> Result<()> {
+        let ctrl = self
+            .core
+            .controller_handle
+            .lock()
+            .clone()
+            .ok_or_else(|| RdError::Protocol("当前没有活跃的原生视窗".into()))?;
+        let res = if let Some(vp) = ctrl.viewport.lock().as_ref() {
+            vp.focus_window();
+            Ok(())
+        } else {
+            Err(RdError::Render("当前会话处于无头模式或原生视窗已关闭".into()))
+        };
+        res
+    }
+
+    pub fn toggle_native_fullscreen(&self) -> Result<()> {
+        let ctrl = self
+            .core
+            .controller_handle
+            .lock()
+            .clone()
+            .ok_or_else(|| RdError::Protocol("当前没有活跃的原生视窗".into()))?;
+        if let Some(vp) = ctrl.viewport.lock().as_ref() {
+            vp.toggle_fullscreen();
+        }
+        Ok(())
+    }
+
+    pub fn inject_test_input(&self, ev: ViewportInputEvent) -> Result<()> {
+        let ctrl = self
+            .core
+            .controller_handle
+            .lock()
+            .clone()
+            .ok_or_else(|| RdError::Input("当前没有活跃的控制端会话".into()))?;
+        let tx = ctrl.input_tx.lock().clone();
+        tx.try_send(ev)
+            .map_err(|_| RdError::Input("输入通道繁忙".into()))
+    }
+
+    pub async fn send_file(&self, file_path: &Path) -> Result<u64> {
+        let tid = self.core.next_transfer_id.fetch_add(1, Ordering::Relaxed);
+        let ctrl_opt = self.core.controller_handle.lock().clone();
+        if let Some(ctrl) = ctrl_opt {
+            let (offer, _) = prepare_outgoing_offer(file_path, tid, true)?;
+            ctrl.pending_outgoing_files
+                .lock()
+                .insert(tid, file_path.to_path_buf());
+            self.core.record_transfer_item(TransferUiItem {
+                transfer_id: tid,
+                file_name: offer.file_name.clone(),
+                direction: "upload".into(),
+                transferred_bytes: 0,
+                total_bytes: offer.total_bytes,
+                rate_bytes_per_sec: 0,
+                status: "offering".into(),
+                blake3_verified: false,
+                error: None,
+            });
+            let ep = ctrl.session_epoch.load(Ordering::Relaxed);
+            let cf = ControlFrame::from_proto(MessageType::FileOffer, tid, ep, &offer)?;
+            ctrl.send_control(cf);
+            return Ok(tid);
+        }
+        let host_opt = self.core.host_handle.lock().clone();
+        if let Some(host) = host_opt {
+            let (offer, _) = prepare_outgoing_offer(file_path, tid, false)?;
+            host.pending_outgoing_files
+                .lock()
+                .insert(tid, file_path.to_path_buf());
+            self.core.record_transfer_item(TransferUiItem {
+                transfer_id: tid,
+                file_name: offer.file_name.clone(),
+                direction: "upload".into(),
+                transferred_bytes: 0,
+                total_bytes: offer.total_bytes,
+                rate_bytes_per_sec: 0,
+                status: "offering".into(),
+                blake3_verified: false,
+                error: None,
+            });
+            let cf = ControlFrame::from_proto(
+                MessageType::FileOffer,
+                tid,
+                host.session_epoch,
+                &offer,
+            )?;
+            let _ = host.ctrl_tx.send(cf).await;
+            return Ok(tid);
+        }
+        Err(RdError::FileTransfer("当前没有活跃会话，无法发送文件".into()))
+    }
+
+    pub async fn respond_incoming_file_offer(&self, transfer_id: u64, accept: bool) -> Result<()> {
+        let host = self
+            .core
+            .host_handle
+            .lock()
+            .clone()
+            .ok_or_else(|| RdError::FileTransfer("仅被控端待确认文件请求需要审批".into()))?;
+        let pending = host
+            .pending_incoming_files
+            .lock()
+            .remove(&transfer_id)
+            .ok_or_else(|| RdError::FileTransfer("找不到对应的文件传输请求".into()))?;
+        if !accept {
+            let cf = ControlFrame::from_proto(
+                MessageType::FileAccept,
+                transfer_id,
+                host.session_epoch,
+                &pb::FileAccept {
+                    transfer_id,
+                    accepted: false,
+                    resume_offset: 0,
+                    reason: "对端用户拒绝接收该文件".into(),
+                },
+            )?;
+            let _ = host.ctrl_tx.send(cf).await;
+            return Ok(());
+        }
+        let plan = prepare_incoming_receive(
+            &self.core.receive_dir(),
+            Some(&self.core.storage),
+            &pending.peer_id,
+            &pending.offer,
+            4 * 1024 * 1024 * 1024,
+        )?;
+        let resume_offset = plan.resume_offset;
+        host.active_incoming_plans.lock().insert(transfer_id, plan);
+        let cf = ControlFrame::from_proto(
+            MessageType::FileAccept,
+            transfer_id,
+            host.session_epoch,
+            &pb::FileAccept {
+                transfer_id,
+                accepted: true,
+                resume_offset,
+                reason: String::new(),
+            },
+        )?;
+        let _ = host.ctrl_tx.send(cf).await;
+        Ok(())
+    }
+
+    pub async fn send_clipboard_text_for_test(&self, text: &str) -> Result<()> {
+        let ctrl = self
+            .core
+            .controller_handle
+            .lock()
+            .clone()
+            .ok_or_else(|| RdError::Clipboard("没有活跃控制端会话".into()))?;
+        let conn = ctrl
+            .conn
+            .lock()
+            .clone()
+            .ok_or_else(|| RdError::Network("控制端未连接".into()))?;
+        let ep = ctrl.session_epoch.load(Ordering::Relaxed);
+        let tid = self.core.next_transfer_id.fetch_add(1, Ordering::Relaxed);
+        let bytes = text.as_bytes();
+        let hash = *blake3::hash(bytes).as_bytes();
+        let upd = pb::ClipboardUpdate {
+            transfer_id: tid,
+            mime: "text/plain; charset=utf-8".into(),
+            byte_length: bytes.len() as u64,
+            blake3_hash: hash.to_vec(),
+        };
+        let cf = ControlFrame::from_proto(MessageType::ClipboardUpdate, tid, ep, &upd)?;
+        ctrl.send_control(cf);
+        let mut uni = conn
+            .raw()
+            .open_uni()
+            .await
+            .map_err(|e| RdError::Network(format!("open uni failed: {e}")))?;
+        write_clipboard_stream(&mut uni, ep, tid, bytes, MAX_CLIPBOARD_BYTES).await?;
+        let _ = uni.finish();
+        Ok(())
+    }
+
+    pub fn simulate_drop_for_test(&self) {
+        if let Some(host) = self.core.host_handle.lock().take() {
+            host.stop.store(true, Ordering::Relaxed);
+            let _ = host.injector.lock().release_all_inputs();
+            if let Some(cap) = host.capture_handle.lock().take() {
+                cap.stop();
+            }
+            host.conn.close(77, b"simulated drop");
+        }
+    }
+
+    pub fn received_video_frames_count(&self) -> u64 {
+        self.core
+            .controller_handle
+            .lock()
+            .as_ref()
+            .map(|c| c.received_frame_count.load(Ordering::Relaxed))
+            .unwrap_or(0)
+    }
+
+    // ---- Queries & Config ----
+    pub fn identity(&self) -> Option<DeviceIdentity> {
+        self.core.local_identity.read().clone()
+    }
+
+    pub fn local_address(&self) -> Result<String> {
+        let addr = self.core.network.get_address()?;
+        Ok(serde_json::to_string(&addr).unwrap_or_default())
+    }
+
+    pub fn displays(&self) -> Vec<DisplayInfo> {
+        enumerate_displays().unwrap_or_default()
+    }
+
+    pub fn capabilities(&self) -> CapabilityManifest {
+        self.core
+            .local_identity
+            .read()
+            .as_ref()
+            .map(|i| i.capabilities.clone())
+            .unwrap_or_else(|| CapabilityManifest {
+                video_encode: probe_encode_capabilities(),
+                video_decode: probe_decode_capabilities(),
+                hdr: false,
+            })
+    }
+
+    pub fn lan_peers(&self) -> Vec<LanPeer> {
+        self.core.network.list_lan_peers()
+    }
+
+    pub fn trusted_devices(&self) -> Result<Vec<TrustedDeviceRow>> {
+        self.core.storage.list_trusted_devices()
+    }
+
+    pub fn upsert_trusted_device(
+        &self,
+        endpoint_id: &str,
+        alias: &str,
+        trust_level: TrustStatus,
+        favorite: bool,
+        platform: &str,
+        permissions: SessionPermissions,
+    ) -> Result<()> {
+        let mut clamped = permissions;
+        clamped.unattended = false;
+        self.core.storage.upsert_trusted_device(&TrustedDeviceRow {
+            endpoint_id: endpoint_id.to_string(),
+            alias: alias.to_string(),
+            trust_level,
+            favorite,
+            platform: platform.to_string(),
+            last_seen: unix_ms() as i64,
+            permissions: clamped,
+        })
+    }
+
+    pub fn remove_trusted_device(&self, endpoint_id: &str) -> Result<()> {
+        self.core.storage.remove_trusted_device(endpoint_id)
+    }
+
+    pub fn session_snapshot(&self) -> SessionSnapshot {
+        let mut s = self.core.snapshot.read().clone();
+        if let Some(ctrl) = self.core.controller_handle.lock().as_ref() {
+            s.native_viewport_open = ctrl
+                .viewport
+                .lock()
+                .as_ref()
+                .is_some_and(|v| v.is_open());
+        }
+        s
+    }
+
+    pub fn telemetry_snapshot(&self) -> TelemetrySnapshot {
+        self.core.telemetry.tick_history();
+        self.core.telemetry.snapshot()
+    }
+
+    pub fn session_history(&self, limit: usize) -> Result<Vec<SessionHistoryRow>> {
+        self.core.storage.list_session_history(limit)
+    }
+
+    pub fn security_audit(&self, limit: usize) -> Result<Vec<SecurityAuditRow>> {
+        self.core.storage.list_security_audit(limit)
+    }
+
+    pub fn list_transfers(&self) -> Vec<TransferUiItem> {
+        let mut items: Vec<_> = self.core.transfers.lock().values().cloned().collect();
+        items.sort_by_key(|i| std::cmp::Reverse(i.transfer_id));
+        items
+    }
+
+    pub fn file_transfer_history(&self, limit: usize) -> Result<Vec<rd_storage::FileTransferRecord>> {
+        self.core.storage.list_file_transfers(limit)
+    }
+
+    pub fn quality_profiles(&self) -> Result<Vec<QualityProfileRow>> {
+        self.core.storage.list_quality_profiles()
+    }
+
+    pub fn relay_configs(&self) -> Result<Vec<RelayConfigRow>> {
+        self.core.storage.list_relay_configs()
+    }
+
+    pub fn diagnostics_summary(&self) -> DiagnosticsSummary {
+        let net = self.core.network.diagnostics().ok();
+        let host_stats = self
+            .core
+            .host_handle
+            .lock()
+            .as_ref()
+            .and_then(|h| h.capture_handle.lock().as_ref().map(|c| c.stats()));
+        let viewport_stats = self
+            .core
+            .controller_handle
+            .lock()
+            .as_ref()
+            .and_then(|c| c.viewport.lock().as_ref().map(|v| v.stats()));
+        DiagnosticsSummary {
+            identity: self.identity(),
+            effective_policy: self.core.config.read().effective_policy(),
+            network: net,
+            telemetry: self.telemetry_snapshot(),
+            host_stats,
+            viewport_stats,
+        }
+    }
+
+    pub fn export_sanitized_diagnostics(&self) -> Result<String> {
+        let cfg = self.core.config.read().clone();
+        let id = self
+            .identity()
+            .map(|i| i.endpoint_id)
+            .unwrap_or_else(|| "unstarted".into());
+        let net_json = self
+            .core
+            .network
+            .diagnostics()
+            .ok()
+            .and_then(|d| serde_json::to_value(d).ok())
+            .unwrap_or(serde_json::Value::Null);
+        export_sanitized_diagnostics(&self.core.telemetry, &cfg, &id, net_json)
+    }
+
+    pub fn get_config(&self) -> AppConfig {
+        self.core.config.read().clone()
+    }
+
+    pub async fn update_config(&self, mut cfg: AppConfig) -> Result<AppConfig> {
+        cfg.security.unattended_access = false;
+        cfg.validate()?;
+        let toml_str = cfg.to_toml_string()?;
+        std::fs::write(&self.core.config_path, toml_str)
+            .map_err(|e| RdError::Config(format!("保存配置失败: {e}")))?;
+        let net_changed = cfg.network != self.core.config.read().network;
+        *self.core.config.write() = cfg.clone();
+        info!("updated app config on disk");
+        if net_changed && self.core.node_started.load(Ordering::Relaxed) {
+            self.start().await?;
+        }
+        Ok(cfg)
+    }
+
+    pub fn subscribe_events(&self) -> broadcast::Receiver<SessionEvent> {
+        self.core.events_tx.subscribe()
+    }
+}

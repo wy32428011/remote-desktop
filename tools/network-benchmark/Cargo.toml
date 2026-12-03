@@ -1,0 +1,13 @@
+[package]
+name = "network-benchmark"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bytes.workspace = true
+rd-core = { path = "../../crates/rd-core" }
+rd-network = { path = "../../crates/rd-network" }
+rd-protocol = { path = "../../crates/rd-protocol" }
+tokio.workspace = true

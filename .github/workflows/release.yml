@@ -1,0 +1,198 @@
+name: Auto Build & Release
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "版本号递增级别（默认 patch +1）"
+        required: true
+        default: "patch"
+        type: choice
+        options:
+          - patch
+          - minor
+          - major
+          - current
+      custom_version:
+        description: "自定义版本号（如 1.2.0，填写后优先于递增级别）"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build Windows Installers & Publish Release
+    runs-on: windows-latest
+    timeout-minutes: 45
+    if: >-
+      github.event_name == 'workflow_dispatch' || (
+        github.actor != 'github-actions[bot]' &&
+        !contains(github.event.head_commit.message, '[skip ci]') &&
+        !contains(github.event.head_commit.message, '[no-release]') &&
+        !startsWith(github.event.head_commit.message, 'chore(release):')
+      )
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: apps/desktop/pnpm-lock.yaml
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Cache Tauri Windows bundler tools
+        uses: actions/cache@v4
+        with:
+          path: ~/AppData/Local/tauri
+          key: tauri-tools-${{ runner.os }}-${{ hashFiles('apps/desktop/pnpm-lock.yaml') }}
+          restore-keys: |
+            tauri-tools-${{ runner.os }}-
+
+      - name: Plan release version
+        id: plan
+        shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BUMP_TYPE: ${{ inputs.bump || 'patch' }}
+          CUSTOM_VERSION: ${{ inputs.custom_version || '' }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          node .github/scripts/release.mjs plan
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Bump version in workspace manifests and Cargo.lock
+        if: steps.plan.outputs.should_release == 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          rustc --version
+          cargo --version
+          node --version
+          pnpm --version
+          node .github/scripts/release.mjs bump --version "${{ steps.plan.outputs.version }}"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Install frontend dependencies
+        if: steps.plan.outputs.should_release == 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          pnpm --dir apps/desktop install --frozen-lockfile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build Tauri Windows installers (NSIS & MSI)
+        if: steps.plan.outputs.should_release == 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          pnpm --dir apps/desktop tauri build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Collect installers and generate Release Notes & CHANGELOG
+        if: steps.plan.outputs.should_release == 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (Test-Path "release-artifacts") {
+            Remove-Item -Recurse -Force "release-artifacts"
+          }
+          New-Item -ItemType Directory -Path "release-artifacts" | Out-Null
+
+          $nsisFiles = @(Get-ChildItem -Path "target/release/bundle/nsis" -Filter "*-setup.exe" -File -ErrorAction SilentlyContinue)
+          $msiFiles = @(Get-ChildItem -Path "target/release/bundle/msi" -Filter "*.msi" -File -ErrorAction SilentlyContinue)
+
+          if ($nsisFiles.Count -eq 0) {
+            throw "NSIS installer (*-setup.exe) was not produced under target/release/bundle/nsis"
+          }
+          if ($msiFiles.Count -eq 0) {
+            throw "MSI installer (*.msi) was not produced under target/release/bundle/msi"
+          }
+
+          foreach ($f in ($nsisFiles + $msiFiles)) {
+            Copy-Item -Path $f.FullName -Destination "release-artifacts/" -Force
+          }
+
+          node .github/scripts/release.mjs notes `
+            --version "${{ steps.plan.outputs.version }}" `
+            --prev-tag "${{ steps.plan.outputs.prev_tag }}" `
+            --repo "${{ github.repository }}" `
+            --artifacts-dir "release-artifacts" `
+            --out "release-notes.md" `
+            --changelog "CHANGELOG.md"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Commit version bump, push tag, and publish GitHub Release
+        if: steps.plan.outputs.should_release == 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = "${{ steps.plan.outputs.tag }}"
+          $builtSha = "${{ steps.plan.outputs.built_sha }}"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add Cargo.toml Cargo.lock apps/desktop/package.json apps/desktop/src-tauri/tauri.conf.json CHANGELOG.md
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          git diff --cached --quiet
+          if ($LASTEXITCODE -ne 0) {
+            git commit -m "chore(release): $tag [skip ci]"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+          git tag -a "$tag" -m "Release $tag"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          git fetch origin main
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $remoteSha = (git rev-parse origin/main).Trim()
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          if ($remoteSha -eq $builtSha) {
+            git push origin HEAD:main
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            Write-Host "::warning::origin/main moved from $builtSha to $remoteSha while building; pushing tag $tag only without advancing main."
+          }
+
+          git push origin "$tag"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $assets = @(Get-ChildItem -Path "release-artifacts" -File | Sort-Object Name | ForEach-Object { $_.FullName })
+          if ($assets.Count -eq 0) {
+            throw "No release assets found in release-artifacts/"
+          }
+
+          gh release create "$tag" @assets --title "RemoteDesktop $tag" --notes-file "release-notes.md"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

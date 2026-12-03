@@ -1,0 +1,614 @@
+import React, { useEffect, useState } from "react";
+import {
+  Cpu,
+  FolderSync,
+  Lock,
+  Network,
+  RotateCcw,
+  Save,
+  Settings,
+  Sliders,
+  Volume2,
+} from "lucide-react";
+import { api } from "../services/tauri";
+import { useAppStore } from "../stores/appStore";
+import type { AppConfig, NetworkMode, ProxyMode, VideoCodec } from "../types";
+
+export const SettingsPage: React.FC = () => {
+  const storeConfig = useAppStore((s) => s.config);
+  const loadBootstrap = useAppStore((s) => s.loadBootstrap);
+  const pushToast = useAppStore((s) => s.pushToast);
+
+  const [draft, setDraft] = useState<AppConfig | null>(null);
+  const [relayUrlsText, setRelayUrlsText] = useState("");
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    if (storeConfig) {
+      const cloned: AppConfig = JSON.parse(JSON.stringify(storeConfig));
+      setDraft(cloned);
+      setRelayUrlsText(cloned.network.relay.custom_urls.join("\n"));
+    } else {
+      void api.getConfig().then((cfg) => {
+        setDraft(cfg);
+        setRelayUrlsText(cfg.network.relay.custom_urls.join("\n"));
+      });
+    }
+  }, [storeConfig]);
+
+  if (!draft) {
+    return (
+      <div className="max-w-5xl mx-auto py-16 text-center text-xs text-slate-500">
+        正在加载系统配置...
+      </div>
+    );
+  }
+
+  const handleReset = () => {
+    if (!storeConfig) return;
+    const cloned: AppConfig = JSON.parse(JSON.stringify(storeConfig));
+    setDraft(cloned);
+    setRelayUrlsText(cloned.network.relay.custom_urls.join("\n"));
+    pushToast("info", "已放弃未保存的设置更改");
+  };
+
+  const handleSave = async () => {
+    setSaving(true);
+    try {
+      const urls = relayUrlsText
+        .split(/\r?\n/)
+        .map((u) => u.trim())
+        .filter(Boolean);
+      const nextCfg: AppConfig = {
+        ...draft,
+        network: {
+          ...draft.network,
+          relay: {
+            ...draft.network.relay,
+            custom_urls: urls,
+          },
+        },
+        security: {
+          ...draft.security,
+          unattended_access: false,
+        },
+      };
+      const applied = await api.updateConfig(nextCfg);
+      setDraft(applied);
+      setRelayUrlsText(applied.network.relay.custom_urls.join("\n"));
+      await loadBootstrap();
+      pushToast("success", "系统配置已保存并持久化");
+    } catch (e) {
+      pushToast("error", `保存配置失败（请检查策略约束）: ${String(e)}`);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="space-y-5 max-w-6xl mx-auto">
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h1 className="text-xl font-semibold text-slate-100 flex items-center gap-2.5">
+            <Settings className="w-5 h-5 text-cyan-400" />
+            <span>系统参数与网络策略配置</span>
+          </h1>
+          <p className="text-xs text-slate-400 mt-1">
+            调整设备名称、Iroh 网络发现与中继模式、GPU 视频码率档位及剪贴板/文件安全选项
+          </p>
+        </div>
+
+        <div className="flex items-center gap-2.5">
+          <button
+            onClick={handleReset}
+            className="px-3.5 py-2 rounded-lg bg-slate-800/80 hover:bg-slate-800 border border-slate-700 text-xs font-medium text-slate-300 flex items-center gap-1.5 cursor-pointer"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            <span>还原</span>
+          </button>
+          <button
+            onClick={handleSave}
+            disabled={saving}
+            className="px-4 py-2 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+          >
+            <Save className="w-3.5 h-3.5" />
+            <span>{saving ? "应用中..." : "保存配置"}</span>
+          </button>
+        </div>
+      </div>
+
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        {/* 应用常规 */}
+        <div className="console-card rounded-xl p-5 space-y-4">
+          <h2 className="text-sm font-semibold text-slate-100 flex items-center gap-2">
+            <Sliders className="w-4 h-4 text-cyan-400" />
+            <span>应用常规与日志</span>
+          </h2>
+          <div className="space-y-3 text-xs">
+            <div>
+              <label className="block text-slate-400 mb-1">本机展示设备名称</label>
+              <input
+                value={draft.application.name}
+                onChange={(e) =>
+                  setDraft({
+                    ...draft,
+                    application: { ...draft.application, name: e.target.value },
+                  })
+                }
+                className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-slate-200 focus:outline-none focus:border-cyan-500/50"
+              />
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <label className="flex items-center justify-between px-3 py-2.5 rounded-lg bg-slate-950/75 border border-slate-800 cursor-pointer">
+                <span className="text-slate-300">最小化到系统托盘</span>
+                <input
+                  type="checkbox"
+                  checked={draft.application.minimize_to_tray}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      application: {
+                        ...draft.application,
+                        minimize_to_tray: e.target.checked,
+                      },
+                    })
+                  }
+                  className="accent-cyan-400"
+                />
+              </label>
+
+              <div>
+                <label className="block text-slate-400 mb-1">日志级别</label>
+                <select
+                  value={draft.logging.level}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      logging: { ...draft.logging, level: e.target.value },
+                    })
+                  }
+                  className="w-full px-2.5 py-2 rounded-lg bg-slate-950 border border-slate-800 text-slate-200 focus:outline-none"
+                >
+                  <option value="info">info</option>
+                  <option value="debug">debug</option>
+                  <option value="warn">warn</option>
+                  <option value="error">error</option>
+                </select>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* Iroh 网络策略 */}
+        <div className="console-card rounded-xl p-5 space-y-4">
+          <h2 className="text-sm font-semibold text-slate-100 flex items-center gap-2">
+            <Network className="w-4 h-4 text-emerald-400" />
+            <span>Iroh 网络与 Relay 策略</span>
+          </h2>
+          <div className="space-y-3 text-xs">
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-slate-400 mb-1">网络模式 (network.mode)</label>
+                <select
+                  value={draft.network.mode}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      network: { ...draft.network, mode: e.target.value as NetworkMode },
+                    })
+                  }
+                  className="w-full px-2.5 py-2 rounded-lg bg-slate-950 border border-slate-800 text-slate-200 focus:outline-none"
+                >
+                  <option value="auto">auto (自动直连与回退)</option>
+                  <option value="lan_only">lan_only (仅限局域网)</option>
+                  <option value="private">private (自建私有节点/中继)</option>
+                  <option value="direct_only">direct_only (禁用一切中继)</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-slate-400 mb-1">代理模式</label>
+                <select
+                  value={draft.network.proxy_mode}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      network: { ...draft.network, proxy_mode: e.target.value as ProxyMode },
+                    })
+                  }
+                  className="w-full px-2.5 py-2 rounded-lg bg-slate-950 border border-slate-800 text-slate-200 focus:outline-none"
+                >
+                  <option value="direct">direct (直连网络)</option>
+                  <option value="system_env">system_env (跟随系统环境变量)</option>
+                </select>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+              {[
+                { key: "lan_discovery" as const, label: "LAN mDNS 发现" },
+                { key: "official_discovery" as const, label: "官方节点发现" },
+                { key: "ipv4_enabled" as const, label: "启用 IPv4" },
+                { key: "ipv6_enabled" as const, label: "启用 IPv6" },
+                { key: "reconnect_enabled" as const, label: "30s 会话快恢复" },
+              ].map((item) => (
+                <label
+                  key={item.key}
+                  className="flex items-center justify-between px-2.5 py-2 rounded-lg bg-slate-950/75 border border-slate-800 cursor-pointer"
+                >
+                  <span className="text-slate-300">{item.label}</span>
+                  <input
+                    type="checkbox"
+                    checked={draft.network[item.key]}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        network: { ...draft.network, [item.key]: e.target.checked },
+                      })
+                    }
+                    className="accent-cyan-400"
+                  />
+                </label>
+              ))}
+              <label className="flex items-center justify-between px-2.5 py-2 rounded-lg bg-slate-950/75 border border-slate-800 cursor-pointer">
+                <span className="text-slate-300">QUIC Datagram</span>
+                <input
+                  type="checkbox"
+                  checked={draft.network.quic.datagram_enabled}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      network: {
+                        ...draft.network,
+                        quic: { ...draft.network.quic, datagram_enabled: e.target.checked },
+                      },
+                    })
+                  }
+                  className="accent-cyan-400"
+                />
+              </label>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <label className="flex items-center justify-between px-3 py-2 rounded-lg bg-slate-950/75 border border-slate-800 cursor-pointer">
+                <span className="text-slate-300">允许官方 Relay</span>
+                <input
+                  type="checkbox"
+                  checked={draft.network.relay.official_enabled}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      network: {
+                        ...draft.network,
+                        relay: { ...draft.network.relay, official_enabled: e.target.checked },
+                      },
+                    })
+                  }
+                  className="accent-cyan-400"
+                />
+              </label>
+              <label className="flex items-center justify-between px-3 py-2 rounded-lg bg-slate-950/75 border border-slate-800 cursor-pointer">
+                <span className="text-slate-300">启用私有自建 Relay</span>
+                <input
+                  type="checkbox"
+                  checked={draft.network.relay.custom_enabled}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      network: {
+                        ...draft.network,
+                        relay: { ...draft.network.relay, custom_enabled: e.target.checked },
+                      },
+                    })
+                  }
+                  className="accent-cyan-400"
+                />
+              </label>
+            </div>
+
+            <div>
+              <label className="block text-slate-400 mb-1">
+                私有 Relay URL 列表（每行一个 https:// 地址）
+              </label>
+              <textarea
+                rows={2}
+                value={relayUrlsText}
+                onChange={(e) => setRelayUrlsText(e.target.value)}
+                placeholder="https://relay.example.com"
+                className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 font-mono text-[11px] text-cyan-300 placeholder:text-slate-600 focus:outline-none focus:border-cyan-500/50"
+              />
+            </div>
+          </div>
+        </div>
+
+        {/* GPU 视频管线配置 */}
+        <div className="console-card rounded-xl p-5 space-y-4">
+          <h2 className="text-sm font-semibold text-slate-100 flex items-center gap-2">
+            <Cpu className="w-4 h-4 text-cyan-400" />
+            <span>GPU 硬件编码与自适应码率</span>
+          </h2>
+          <div className="space-y-3 text-xs">
+            <div className="grid grid-cols-3 gap-3">
+              <div>
+                <label className="block text-slate-400 mb-1">首选视频编码</label>
+                <select
+                  value={draft.video.codec}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      video: { ...draft.video, codec: e.target.value as VideoCodec },
+                    })
+                  }
+                  className="w-full px-2.5 py-2 rounded-lg bg-slate-950 border border-slate-800 text-slate-200 focus:outline-none"
+                >
+                  <option value="h264">H.264 (AVC)</option>
+                  <option value="hevc">H.265 (HEVC)</option>
+                  <option value="av1">AV1</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-slate-400 mb-1">目标帧率 (FPS)</label>
+                <input
+                  type="number"
+                  min={15}
+                  max={120}
+                  value={draft.video.fps}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      video: { ...draft.video, fps: Number(e.target.value) || 60 },
+                    })
+                  }
+                  className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 font-mono text-slate-200"
+                />
+              </div>
+              <div>
+                <label className="block text-slate-400 mb-1">目标宽度</label>
+                <input
+                  type="number"
+                  min={640}
+                  max={3840}
+                  value={draft.video.width}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      video: { ...draft.video, width: Number(e.target.value) || 1920 },
+                    })
+                  }
+                  className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 font-mono text-slate-200"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-slate-400 mb-1">初始码率 (kbps)</label>
+                <input
+                  type="number"
+                  min={500}
+                  max={50000}
+                  value={draft.video.initial_bitrate_kbps}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      video: {
+                        ...draft.video,
+                        initial_bitrate_kbps: Number(e.target.value) || 8000,
+                      },
+                    })
+                  }
+                  className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 font-mono text-slate-200"
+                />
+              </div>
+              <div>
+                <label className="block text-slate-400 mb-1">上限码率 (kbps)</label>
+                <input
+                  type="number"
+                  min={1000}
+                  max={80000}
+                  value={draft.video.max_bitrate_kbps}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      video: {
+                        ...draft.video,
+                        max_bitrate_kbps: Number(e.target.value) || 20000,
+                      },
+                    })
+                  }
+                  className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 font-mono text-slate-200"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-3 gap-2">
+              <label className="flex items-center justify-between px-2.5 py-2 rounded-lg bg-slate-950/75 border border-slate-800 cursor-pointer">
+                <span className="text-slate-300">自适应码率</span>
+                <input
+                  type="checkbox"
+                  checked={draft.video.adaptive_bitrate}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      video: { ...draft.video, adaptive_bitrate: e.target.checked },
+                    })
+                  }
+                  className="accent-cyan-400"
+                />
+              </label>
+              <label className="flex items-center justify-between px-2.5 py-2 rounded-lg bg-slate-950/75 border border-slate-800 cursor-pointer">
+                <span className="text-slate-300">自适应分辨率</span>
+                <input
+                  type="checkbox"
+                  checked={draft.video.adaptive_resolution}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      video: { ...draft.video, adaptive_resolution: e.target.checked },
+                    })
+                  }
+                  className="accent-cyan-400"
+                />
+              </label>
+              <label className="flex items-center justify-between px-2.5 py-2 rounded-lg bg-slate-950/75 border border-slate-800 cursor-pointer">
+                <span className="text-slate-300">自适应帧率</span>
+                <input
+                  type="checkbox"
+                  checked={draft.video.adaptive_fps}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      video: { ...draft.video, adaptive_fps: e.target.checked },
+                    })
+                  }
+                  className="accent-cyan-400"
+                />
+              </label>
+            </div>
+          </div>
+        </div>
+
+        {/* 音频、传输与安全门禁 */}
+        <div className="console-card rounded-xl p-5 space-y-4">
+          <h2 className="text-sm font-semibold text-slate-100 flex items-center gap-2">
+            <FolderSync className="w-4 h-4 text-emerald-400" />
+            <span>音频、传输与授权参数</span>
+          </h2>
+          <div className="space-y-3 text-xs">
+            <div className="grid grid-cols-2 gap-2">
+              <label className="flex items-center justify-between px-3 py-2 rounded-lg bg-slate-950/75 border border-slate-800 cursor-pointer">
+                <span className="text-slate-300 flex items-center gap-1.5">
+                  <Volume2 className="w-3.5 h-3.5 text-cyan-400" /> 系统音频传输
+                </span>
+                <input
+                  type="checkbox"
+                  checked={draft.audio.enabled}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      audio: { ...draft.audio, enabled: e.target.checked },
+                    })
+                  }
+                  className="accent-cyan-400"
+                />
+              </label>
+
+              <label className="flex items-center justify-between px-3 py-2 rounded-lg bg-slate-950/75 border border-slate-800 cursor-pointer">
+                <span className="text-slate-300">剪贴板自动同步</span>
+                <input
+                  type="checkbox"
+                  checked={draft.clipboard.enabled}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      clipboard: { ...draft.clipboard, enabled: e.target.checked },
+                    })
+                  }
+                  className="accent-cyan-400"
+                />
+              </label>
+
+              <label className="flex items-center justify-between px-3 py-2 rounded-lg bg-slate-950/75 border border-slate-800 cursor-pointer">
+                <span className="text-slate-300">启用文件传输</span>
+                <input
+                  type="checkbox"
+                  checked={draft.file_transfer.enabled}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      file_transfer: { ...draft.file_transfer, enabled: e.target.checked },
+                    })
+                  }
+                  className="accent-cyan-400"
+                />
+              </label>
+
+              <label className="flex items-center justify-between px-3 py-2 rounded-lg bg-slate-950/75 border border-slate-800 cursor-pointer">
+                <span className="text-slate-300">入站文件人工确认</span>
+                <input
+                  type="checkbox"
+                  checked={draft.file_transfer.require_confirmation}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      file_transfer: {
+                        ...draft.file_transfer,
+                        require_confirmation: e.target.checked,
+                      },
+                    })
+                  }
+                  className="accent-cyan-400"
+                />
+              </label>
+            </div>
+
+            <div>
+              <label className="block text-slate-400 mb-1">文件接收沙箱目录 (为空时使用默认 Downloads)</label>
+              <input
+                value={draft.file_transfer.receive_dir}
+                onChange={(e) =>
+                  setDraft({
+                    ...draft,
+                    file_transfer: { ...draft.file_transfer, receive_dir: e.target.value },
+                  })
+                }
+                placeholder="默认: 用户下载目录/RemoteDesktop"
+                className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 font-mono text-[11px] text-slate-200 focus:outline-none focus:border-cyan-500/50"
+              />
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-slate-400 mb-1">邀请默认有效期 (秒)</label>
+                <input
+                  type="number"
+                  min={30}
+                  max={3600}
+                  value={draft.security.invite_expiry_seconds}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      security: {
+                        ...draft.security,
+                        invite_expiry_seconds: Number(e.target.value) || 300,
+                      },
+                    })
+                  }
+                  className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 font-mono text-slate-200"
+                />
+              </div>
+              <div>
+                <label className="block text-slate-400 mb-1">连续鉴权失败限流阈值</label>
+                <input
+                  type="number"
+                  min={1}
+                  max={20}
+                  value={draft.security.max_auth_attempts}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      security: {
+                        ...draft.security,
+                        max_auth_attempts: Number(e.target.value) || 5,
+                      },
+                    })
+                  }
+                  className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 font-mono text-slate-200"
+                />
+              </div>
+            </div>
+
+            <div className="flex items-center justify-between px-3 py-2 rounded-lg bg-slate-900/90 border border-slate-800 text-slate-400">
+              <span className="flex items-center gap-1.5">
+                <Lock className="w-3.5 h-3.5 text-amber-400" />
+                <span>无人值守访问 (V1.0 安全锁定禁用)</span>
+              </span>
+              <span className="font-mono text-[11px] text-slate-500">DISABLED</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};

@@ -1,0 +1,11 @@
+[package]
+name = "rd-qos"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rd-core = { path = "../rd-core" }
+rd-telemetry = { path = "../rd-telemetry" }
+serde.workspace = true
+tracing.workspace = true

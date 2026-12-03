@@ -1,0 +1,440 @@
+export type NavTab =
+  | "home"
+  | "devices"
+  | "session"
+  | "files"
+  | "history"
+  | "diagnostics"
+  | "security"
+  | "settings";
+
+export type NetworkMode = "lan_only" | "auto" | "private" | "direct_only";
+export type ProxyMode = "direct" | "system_env";
+export type TrustStatus = "untrusted" | "ask_each_time" | "trusted" | "blocked";
+export type VideoCodec = "h264" | "hevc" | "av1";
+export type SurfaceFormat = "nv12" | "bgra8";
+export type PathKind = "direct_lan" | "direct_wan" | "relay" | "unknown";
+export type SessionFsmState =
+  | "idle"
+  | "connecting"
+  | "authenticating"
+  | "active"
+  | "degraded"
+  | "reconnecting"
+  | "closed";
+export type SessionRole = "none" | "host" | "controller";
+
+export interface CodecProfile {
+  codec: VideoCodec;
+  profile: string;
+  width: number;
+  height: number;
+  fps: number;
+  surface: SurfaceFormat;
+  hardware: boolean;
+}
+
+export interface CapabilityManifest {
+  video_encode: CodecProfile[];
+  video_decode: CodecProfile[];
+  hdr: boolean;
+}
+
+export interface DeviceIdentity {
+  endpoint_id: string;
+  device_name: string;
+  device_code?: string | null;
+  platform: string;
+  capabilities: CapabilityManifest;
+  trust_status: TrustStatus;
+}
+
+export interface DisplayInfo {
+  id: string;
+  numeric_id: number;
+  name: string;
+  adapter_name: string;
+  width: number;
+  height: number;
+  refresh_hz: number;
+  x: number;
+  y: number;
+  rotation: "Deg0" | "Deg90" | "Deg180" | "Deg270";
+  is_primary: boolean;
+  scale_factor: number;
+}
+
+export interface SessionPermissions {
+  view_desktop: boolean;
+  control_mouse: boolean;
+  control_keyboard: boolean;
+  receive_audio: boolean;
+  clipboard_read: boolean;
+  clipboard_write: boolean;
+  file_upload: boolean;
+  file_download: boolean;
+  switch_display: boolean;
+  unattended: boolean;
+}
+
+export interface SessionSnapshot {
+  state: SessionFsmState;
+  role: SessionRole;
+  session_id: string;
+  session_epoch: number;
+  peer_endpoint_id: string;
+  peer_device_name: string;
+  permissions: SessionPermissions;
+  displays: DisplayInfo[];
+  active_display_numeric_id: number;
+  topology_epoch: number;
+  audio_status: string;
+  audio_available: boolean;
+  clipboard_enabled: boolean;
+  adaptive_bitrate: boolean;
+  quality_preset: string;
+  native_viewport_open: boolean;
+  fit_mode: string;
+  cas_sharpening: number;
+  view_only: boolean;
+  last_error?: string | null;
+}
+
+export interface TelemetryPoint {
+  timestamp_ms: number;
+  render_fps: number;
+  capture_fps: number;
+  rtt_ms: number;
+  bitrate_kbps: number;
+}
+
+export interface TelemetrySnapshot {
+  connected: boolean;
+  session_id: string;
+  session_epoch: number;
+  path_kind: PathKind;
+  path_label: string;
+  selected_remote_addr: string;
+  relay_url?: string | null;
+  relay_traffic_ratio: number;
+  rtt_ms?: number | null;
+  rtt_baseline_ms?: number | null;
+  rtt_p95_ms?: number | null;
+  capture_fps: number;
+  encode_fps: number;
+  render_fps: number;
+  encode_ms?: number | null;
+  encode_p95_ms?: number | null;
+  decode_ms?: number | null;
+  decode_p95_ms?: number | null;
+  render_ms?: number | null;
+  send_queue_age_ms: number;
+  video_queue_depth: number;
+  decode_queue_depth: number;
+  bitrate_kbps: number;
+  packet_loss_rate: number;
+  frame_loss_rate: number;
+  frames_encoded: number;
+  frames_decoded: number;
+  frames_dropped: number;
+  codec_name: string;
+  hardware_accelerated: boolean;
+  width: number;
+  height: number;
+  estimated_pipeline_latency_ms?: number | null;
+  sample_window_ms: number;
+  estimation_method: string;
+  missing_fields: string[];
+  history: TelemetryPoint[];
+}
+
+export interface ConnectionInvite {
+  version: number;
+  endpoint_id: string;
+  relay_urls: string[];
+  direct_addresses: string[];
+  invite_id: string;
+  invite_token: string;
+  expires_in_seconds: number;
+}
+
+export interface InviteIssueResponse {
+  invite: ConnectionInvite;
+  compact_link: string;
+  json_pretty: string;
+}
+
+export interface InviteSummary {
+  invite_id: string;
+  remaining_seconds: number;
+  redeemed: boolean;
+}
+
+export interface LanPeer {
+  endpoint_id: string;
+  device_name: string;
+  addrs: string[];
+  last_seen_ms: number;
+}
+
+export interface TrustedDeviceRow {
+  endpoint_id: string;
+  alias: string;
+  trust_level: TrustStatus;
+  favorite: boolean;
+  platform: string;
+  last_seen: number;
+  permissions: SessionPermissions;
+}
+
+export interface PendingAuthPrompt {
+  request_id: string;
+  peer_endpoint_id: string;
+  peer_device_name: string;
+  peer_platform: string;
+  auth_method: string;
+  requested_preset: string;
+  requested_permissions: SessionPermissions;
+  created_at_unix_ms: number;
+}
+
+export interface PendingFileOfferPrompt {
+  transfer_id: number;
+  peer_endpoint_id: string;
+  file_name: string;
+  total_bytes: number;
+  is_upload: boolean;
+}
+
+export interface TransferUiItem {
+  transfer_id: number;
+  file_name: string;
+  direction: string;
+  transferred_bytes: number;
+  total_bytes: number;
+  rate_bytes_per_sec: number;
+  status: string;
+  blake3_verified: boolean;
+  error?: string | null;
+}
+
+export interface FileTransferRecord {
+  transfer_id: string;
+  peer_id: string;
+  file_name: string;
+  direction: string;
+  total_bytes: number;
+  hash: string;
+  offset: number;
+  status: string;
+  updated_at: number;
+}
+
+export interface SessionHistoryRow {
+  id: number;
+  session_id: string;
+  peer_id: string;
+  peer_name: string;
+  direction: string;
+  path_kind: string;
+  started_at: number;
+  duration_ms: number;
+  result: string;
+}
+
+export interface SecurityAuditRow {
+  id: number;
+  event_type: string;
+  peer_id: string;
+  detail: string;
+  event_time: number;
+}
+
+export interface QualityProfileRow {
+  id: string;
+  label: string;
+  width: number;
+  height: number;
+  fps: number;
+  bitrate_kbps: number;
+}
+
+export interface RelayConfigRow {
+  id: number;
+  relay_url: string;
+  enabled: boolean;
+  profile: string;
+}
+
+export interface AppConfig {
+  application: {
+    name: string;
+    language: string;
+    auto_start: boolean;
+    minimize_to_tray: boolean;
+  };
+  network: {
+    mode: NetworkMode;
+    ipv4_enabled: boolean;
+    ipv6_enabled: boolean;
+    lan_discovery: boolean;
+    official_discovery: boolean;
+    connection_timeout_ms: number;
+    reconnect_enabled: boolean;
+    reconnect_window_ms: number;
+    proxy_mode: ProxyMode;
+    relay: {
+      official_enabled: boolean;
+      custom_enabled: boolean;
+      custom_urls: string[];
+    };
+    quic: {
+      datagram_enabled: boolean;
+      heartbeat_interval_ms: number;
+    };
+  };
+  video: {
+    codec: VideoCodec;
+    width: number;
+    height: number;
+    fps: number;
+    initial_bitrate_kbps: number;
+    max_bitrate_kbps: number;
+    adaptive_bitrate: boolean;
+    adaptive_resolution: boolean;
+    adaptive_fps: boolean;
+    b_frames: number;
+    gop_seconds: number;
+    capture_queue_size: number;
+    video_queue_size: number;
+    relay_profile: {
+      initial_width: number;
+      initial_height: number;
+      initial_bitrate_kbps: number;
+      max_bitrate_kbps: number;
+      initial_fps: number;
+    };
+  };
+  audio: {
+    enabled: boolean;
+    microphone_enabled: boolean;
+    codec: string;
+    sample_rate: number;
+    frame_duration_ms: number;
+  };
+  input: {
+    mouse_enabled: boolean;
+    keyboard_enabled: boolean;
+    reset_on_disconnect: boolean;
+  };
+  clipboard: {
+    enabled: boolean;
+    max_text_bytes: number;
+  };
+  file_transfer: {
+    enabled: boolean;
+    require_confirmation: boolean;
+    adaptive_limit: boolean;
+    receive_dir: string;
+  };
+  security: {
+    require_connection_confirmation: boolean;
+    unattended_access: boolean;
+    invite_expiry_seconds: number;
+    max_auth_attempts: number;
+  };
+  logging: {
+    level: string;
+    max_file_size_mb: number;
+    max_files: number;
+  };
+  telemetry: {
+    enabled: boolean;
+    external_upload: boolean;
+    sample_interval_ms: number;
+  };
+}
+
+export interface EffectivePolicy {
+  mode: NetworkMode;
+  official_discovery_active: boolean;
+  lan_discovery_active: boolean;
+  official_relay_active: boolean;
+  custom_relay_active: boolean;
+  active_custom_relays: string[];
+  public_candidates_allowed: boolean;
+  portmapper_enabled: boolean;
+  unattended_allowed: boolean;
+  notices: string[];
+}
+
+export interface NetworkDiagnostics {
+  mode: string;
+  endpoint_id: string;
+  bound_sockets: string[];
+  direct_addresses: string[];
+  home_relay_url?: string | null;
+  home_relay_connected: boolean;
+  ipv4_available: boolean;
+  ipv6_available: boolean;
+  datagram_enabled: boolean;
+}
+
+export interface DiagnosticsSummary {
+  identity?: DeviceIdentity | null;
+  effective_policy: EffectivePolicy;
+  network?: NetworkDiagnostics | null;
+  telemetry: TelemetrySnapshot;
+  host_stats?: Record<string, unknown> | null;
+  viewport_stats?: Record<string, unknown> | null;
+}
+
+export interface ConnectOptions {
+  endpoint_id: string;
+  relay_urls: string[];
+  direct_addrs: string[];
+  auth_method: "invite" | "password" | "trusted" | "interactive";
+  invite_id: string;
+  invite_token: string;
+  password: string;
+  requested_preset: "view_only" | "standard" | "full";
+  requested_permissions?: SessionPermissions | null;
+  preferred_codec?: string | null;
+  quality_preset: string;
+  cas_sharpening: number;
+  headless_viewport: boolean;
+}
+
+export interface BootstrapState {
+  identity?: DeviceIdentity | null;
+  displays: DisplayInfo[];
+  capabilities: CapabilityManifest;
+  session: SessionSnapshot;
+  telemetry: TelemetrySnapshot;
+  config: AppConfig;
+  has_host_password: boolean;
+  is_elevated: boolean;
+  quality_profiles: QualityProfileRow[];
+  relay_configs: RelayConfigRow[];
+}
+
+export type SessionEventPayload =
+  | { type: "node_started"; endpoint_id: string; device_name: string }
+  | {
+      type: "session_state_changed";
+      state: SessionFsmState;
+      role: SessionRole;
+      session_id: string;
+      peer_endpoint_id: string;
+      peer_name: string;
+      session_epoch: number;
+    }
+  | ({ type: "auth_prompt_requested" } & PendingAuthPrompt)
+  | { type: "permissions_updated"; session_id: string; permissions: SessionPermissions }
+  | { type: "path_updated"; active_path_kind: PathKind; selected_remote_addr: string }
+  | { type: "audio_notice"; available: boolean; message: string }
+  | ({ type: "file_offer_received" } & PendingFileOfferPrompt)
+  | ({ type: "file_transfer_updated" } & TransferUiItem)
+  | { type: "security_audit_logged"; event_type: string; peer_id: string; detail: string }
+  | { type: "emergency_stopped"; reason: string }
+  | { type: "notice"; level: string; message: string };

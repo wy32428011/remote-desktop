@@ -1,0 +1,18 @@
+[package]
+name = "rd-file-transfer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+blake3.workspace = true
+bytes.workspace = true
+hex.workspace = true
+parking_lot.workspace = true
+rd-core = { path = "../rd-core" }
+rd-network = { path = "../rd-network" }
+rd-protocol = { path = "../rd-protocol" }
+rd-storage = { path = "../rd-storage" }
+serde.workspace = true
+tokio.workspace = true
+tracing.workspace = true

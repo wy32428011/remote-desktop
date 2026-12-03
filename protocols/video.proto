@@ -1,0 +1,58 @@
+syntax = "proto3";
+package rd.proto.v1;
+
+message CodecProfileProto {
+  string codec = 1;   // "h264" | "hevc" | "av1"
+  string profile = 2; // "high" | "main"
+  uint32 width = 3;
+  uint32 height = 4;
+  uint32 fps = 5;
+  string surface = 6; // "nv12" | "bgra8"
+  bool hardware = 7;
+}
+
+message CapabilityManifestProto {
+  repeated CodecProfileProto video_encode = 1;
+  repeated CodecProfileProto video_decode = 2;
+  bool hdr = 3;
+}
+
+message VideoConfig {
+  uint32 config_id = 1;
+  string codec = 2;
+  string profile = 3;
+  uint32 width = 4;
+  uint32 height = 5;
+  uint32 fps = 6;
+  uint32 bitrate_kbps = 7;
+  string surface = 8;
+  bool hardware = 9;
+  bool full_range = 10;
+  bool hdr = 11;
+  bytes parameter_sets = 12; // Annex-B SPS/PPS/VPS
+  uint32 display_numeric_id = 13;
+  uint32 display_rotation = 14;
+  uint32 topology_epoch = 15;
+}
+
+message VideoConfigAck {
+  uint32 config_id = 1;
+  bool accepted = 2;
+  string decoder_name = 3;
+  bool hardware_decoding = 4;
+  string reason = 5;
+}
+
+message RequestKeyframe {
+  uint32 config_id = 1;
+  string reason = 2;
+}
+
+message SetQuality {
+  string preset_id = 1;
+  uint32 max_width = 2;
+  uint32 max_height = 3;
+  uint32 target_fps = 4;
+  uint32 max_bitrate_kbps = 5;
+  bool adaptive = 6;
+}

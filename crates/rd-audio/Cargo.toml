@@ -1,0 +1,16 @@
+[package]
+name = "rd-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bytes.workspace = true
+mousiki.workspace = true
+parking_lot.workspace = true
+rd-core = { path = "../rd-core" }
+rd-network = { path = "../rd-network" }
+rd-platform-windows = { path = "../rd-platform-windows" }
+rd-protocol = { path = "../rd-protocol" }
+tokio.workspace = true
+tracing.workspace = true
