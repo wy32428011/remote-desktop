@@ -1,4 +1,4 @@
-name: Auto Build & Release
+name: Auto Build & Release (5 Platforms)
 
 on:
   push:
@@ -21,6 +21,19 @@ on:
         required: false
         default: ""
         type: string
+      platforms:
+        description: "本次构建的目标平台范围"
+        required: true
+        default: "all"
+        type: choice
+        options:
+          - all
+          - desktop
+          - windows
+          - macos
+          - linux
+          - android
+          - ios
 
 permissions:
   contents: write
@@ -30,10 +43,10 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  release:
-    name: Build Windows Installers & Publish Release
-    runs-on: windows-latest
-    timeout-minutes: 45
+  plan:
+    name: Plan Release Version & Matrix
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     if: >-
       github.event_name == 'workflow_dispatch' || (
         github.actor != 'github-actions[bot]' &&
@@ -41,13 +54,71 @@ jobs:
         !contains(github.event.head_commit.message, '[no-release]') &&
         !startsWith(github.event.head_commit.message, 'chore(release):')
       )
-
+    outputs:
+      should_release: ${{ steps.plan.outputs.should_release }}
+      version: ${{ steps.plan.outputs.version }}
+      tag: ${{ steps.plan.outputs.tag }}
+      prev_tag: ${{ steps.plan.outputs.prev_tag }}
+      built_sha: ${{ steps.plan.outputs.built_sha }}
+      run_windows: ${{ steps.matrix.outputs.run_windows }}
+      run_macos: ${{ steps.matrix.outputs.run_macos }}
+      run_linux: ${{ steps.matrix.outputs.run_linux }}
+      run_android: ${{ steps.matrix.outputs.run_android }}
+      run_ios: ${{ steps.matrix.outputs.run_ios }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
-          persist-credentials: true
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Plan release version
+        id: plan
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BUMP_TYPE: ${{ inputs.bump || 'patch' }}
+          CUSTOM_VERSION: ${{ inputs.custom_version || '' }}
+        run: node .github/scripts/release.mjs plan
+
+      - name: Resolve target platforms
+        id: matrix
+        env:
+          SELECTED_PLATFORMS: ${{ inputs.platforms || 'all' }}
+        run: |
+          set -euo pipefail
+          SEL="${SELECTED_PLATFORMS}"
+          win=false; mac=false; lin=false; and=false; ios=false
+          case "$SEL" in
+            all)     win=true; mac=true; lin=true; and=true; ios=true ;;
+            desktop) win=true; mac=true; lin=true ;;
+            windows) win=true ;;
+            macos)   mac=true ;;
+            linux)   lin=true ;;
+            android) and=true ;;
+            ios)     ios=true ;;
+            *)       echo "Unsupported platforms selector: $SEL" >&2; exit 1 ;;
+          esac
+          {
+            echo "run_windows=$win"
+            echo "run_macos=$mac"
+            echo "run_linux=$lin"
+            echo "run_android=$and"
+            echo "run_ios=$ios"
+          } >> "$GITHUB_OUTPUT"
+
+  build-windows:
+    name: Build Windows (NSIS + MSI)
+    needs: plan
+    if: needs.plan.outputs.should_release == 'true' && needs.plan.outputs.run_windows == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
@@ -64,8 +135,10 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Cache Rust dependencies and build artifacts
+      - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-x64
 
       - name: Cache Tauri Windows bundler tools
         uses: actions/cache@v4
@@ -75,131 +148,398 @@ jobs:
           restore-keys: |
             tauri-tools-${{ runner.os }}-
 
-      - name: Plan release version
-        id: plan
-        shell: pwsh
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          BUMP_TYPE: ${{ inputs.bump || 'patch' }}
-          CUSTOM_VERSION: ${{ inputs.custom_version || '' }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          node .github/scripts/release.mjs plan
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Bump version in workspace manifests and Cargo.lock
-        if: steps.plan.outputs.should_release == 'true'
+      - name: Sync workspace version
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          rustc --version
-          cargo --version
-          node --version
-          pnpm --version
-          node .github/scripts/release.mjs bump --version "${{ steps.plan.outputs.version }}"
+          node .github/scripts/release.mjs bump --version "${{ needs.plan.outputs.version }}"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Install frontend dependencies
-        if: steps.plan.outputs.should_release == 'true'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           pnpm --dir apps/desktop install --frozen-lockfile
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Build Tauri Windows installers (NSIS & MSI)
-        if: steps.plan.outputs.should_release == 'true'
+      - name: Build Windows packages
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          pnpm --dir apps/desktop tauri build
+          node scripts/package.mjs build --platform windows --out release-artifacts
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Collect installers and generate Release Notes & CHANGELOG
-        if: steps.plan.outputs.should_release == 'true'
-        shell: pwsh
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: pkg-windows
+          path: |
+            release-artifacts/*.exe
+            release-artifacts/*.msi
+          if-no-files-found: error
+
+  build-macos:
+    name: Build macOS (Universal DMG)
+    needs: plan
+    if: needs.plan.outputs.should_release == 'true' && needs.plan.outputs.run_macos == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: apps/desktop/pnpm-lock.yaml
+
+      - name: Setup Rust toolchain (Universal Apple Silicon + Intel)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-universal
+
+      - name: Sync workspace version
+        run: node .github/scripts/release.mjs bump --version "${{ needs.plan.outputs.version }}"
+
+      - name: Install frontend dependencies
+        run: pnpm --dir apps/desktop install --frozen-lockfile
+
+      - name: Build macOS Universal DMG
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: node scripts/package.mjs build --platform macos --arch universal --out release-artifacts
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: pkg-macos
+          path: |
+            release-artifacts/*.dmg
+            release-artifacts/*.app.tar.gz
+          if-no-files-found: error
+
+  build-linux:
+    name: Build Linux (AppImage + DEB + RPM)
+    needs: plan
+    if: needs.plan.outputs.should_release == 'true' && needs.plan.outputs.run_linux == 'true'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux Tauri system dependencies
         run: |
-          $ErrorActionPreference = 'Stop'
-          if (Test-Path "release-artifacts") {
-            Remove-Item -Recurse -Force "release-artifacts"
-          }
-          New-Item -ItemType Directory -Path "release-artifacts" | Out-Null
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            rpm
 
-          $nsisFiles = @(Get-ChildItem -Path "target/release/bundle/nsis" -Filter "*-setup.exe" -File -ErrorAction SilentlyContinue)
-          $msiFiles = @(Get-ChildItem -Path "target/release/bundle/msi" -Filter "*.msi" -File -ErrorAction SilentlyContinue)
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
 
-          if ($nsisFiles.Count -eq 0) {
-            throw "NSIS installer (*-setup.exe) was not produced under target/release/bundle/nsis"
-          }
-          if ($msiFiles.Count -eq 0) {
-            throw "MSI installer (*.msi) was not produced under target/release/bundle/msi"
-          }
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: apps/desktop/pnpm-lock.yaml
 
-          foreach ($f in ($nsisFiles + $msiFiles)) {
-            Copy-Item -Path $f.FullName -Destination "release-artifacts/" -Force
-          }
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
 
-          node .github/scripts/release.mjs notes `
-            --version "${{ steps.plan.outputs.version }}" `
-            --prev-tag "${{ steps.plan.outputs.prev_tag }}" `
-            --repo "${{ github.repository }}" `
-            --artifacts-dir "release-artifacts" `
-            --out "release-notes.md" `
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-x64
+
+      - name: Sync workspace version
+        run: node .github/scripts/release.mjs bump --version "${{ needs.plan.outputs.version }}"
+
+      - name: Install frontend dependencies
+        run: pnpm --dir apps/desktop install --frozen-lockfile
+
+      - name: Build Linux packages
+        env:
+          NO_STRIP: "true"
+        run: node scripts/package.mjs build --platform linux --out release-artifacts
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: pkg-linux
+          path: |
+            release-artifacts/*.AppImage
+            release-artifacts/*.deb
+            release-artifacts/*.rpm
+          if-no-files-found: error
+
+  build-android:
+    name: Build Android (Universal APK + AAB)
+    needs: plan
+    if: needs.plan.outputs.should_release == 'true' && needs.plan.outputs.run_android == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: apps/desktop/pnpm-lock.yaml
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android NDK and Build Tools
+        run: |
+          set -euo pipefail
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;28.2.13676358"
+          echo "NDK_HOME=${ANDROID_HOME}/ndk/28.2.13676358" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/28.2.13676358" >> "$GITHUB_ENV"
+
+      - name: Setup Rust toolchain (Android targets)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: android-universal
+
+      - name: Sync workspace version
+        run: node .github/scripts/release.mjs bump --version "${{ needs.plan.outputs.version }}"
+
+      - name: Install frontend dependencies
+        run: pnpm --dir apps/desktop install --frozen-lockfile
+
+      - name: Build Android APK & AAB
+        run: node scripts/package.mjs build --platform android --arch universal --out release-artifacts
+
+      - name: Upload Android artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: pkg-android
+          path: |
+            release-artifacts/*.apk
+            release-artifacts/*.aab
+          if-no-files-found: error
+
+  build-ios:
+    name: Build iOS (IPA / XCArchive)
+    needs: plan
+    if: needs.plan.outputs.should_release == 'true' && needs.plan.outputs.run_ios == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: apps/desktop/pnpm-lock.yaml
+
+      - name: Setup Rust toolchain (iOS arm64)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ios-arm64
+
+      - name: Sync workspace version
+        run: node .github/scripts/release.mjs bump --version "${{ needs.plan.outputs.version }}"
+
+      - name: Install frontend dependencies
+        run: pnpm --dir apps/desktop install --frozen-lockfile
+
+      - name: Import iOS signing certificate (when secrets configured)
+        id: ios_signing
+        env:
+          CERT_B64: ${{ secrets.APPLE_IOS_CERTIFICATE_BASE64 }}
+          CERT_PASS: ${{ secrets.APPLE_IOS_CERTIFICATE_PASSWORD }}
+          PROFILE_B64: ${{ secrets.APPLE_IOS_PROVISION_PROFILE_BASE64 }}
+          TEAM_ID: ${{ secrets.APPLE_DEVELOPMENT_TEAM }}
+        run: |
+          set -euo pipefail
+          if [ -n "$CERT_B64" ] && [ -n "$PROFILE_B64" ] && [ -n "$TEAM_ID" ]; then
+            KEYCHAIN_PATH="$RUNNER_TEMP/ios-signing.keychain-db"
+            KEYCHAIN_PASS="$(openssl rand -hex 16)"
+            security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+            security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            echo "$CERT_B64" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+            security import "$RUNNER_TEMP/cert.p12" -P "$CERT_PASS" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+            security list-keychain -d user -s "$KEYCHAIN_PATH"
+            mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+            echo "$PROFILE_B64" | base64 --decode > "$HOME/Library/MobileDevice/Provisioning Profiles/ci.mobileprovision"
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::未配置 Apple iOS 签名 Secrets，将自动构建未签名 .xcarchive.zip 归档产物。"
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build iOS IPA or unsigned XCArchive
+        env:
+          APPLE_DEVELOPMENT_TEAM: ${{ secrets.APPLE_DEVELOPMENT_TEAM }}
+          IOS_EXPORT_METHOD: ${{ secrets.APPLE_IOS_EXPORT_METHOD || 'ad-hoc' }}
+        run: |
+          set -euo pipefail
+          if [ "${{ steps.ios_signing.outputs.signed }}" = "true" ]; then
+            node scripts/package.mjs build --platform ios --ios-export-method "$IOS_EXPORT_METHOD" --out release-artifacts
+          else
+            node scripts/package.mjs build --platform ios --ios-unsigned --out release-artifacts
+          fi
+
+      - name: Cleanup temporary iOS keychain
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/cert.p12" || true
+          security delete-keychain "$RUNNER_TEMP/ios-signing.keychain-db" 2>/dev/null || true
+
+      - name: Upload iOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: pkg-ios
+          path: |
+            release-artifacts/*.ipa
+            release-artifacts/*.xcarchive.zip
+          if-no-files-found: error
+
+  publish:
+    name: Aggregate Multi-Platform Assets & Publish Release
+    needs: [plan, build-windows, build-macos, build-linux, build-android, build-ios]
+    if: >-
+      always() &&
+      needs.plan.outputs.should_release == 'true' &&
+      !contains(needs.*.result, 'failure') &&
+      !contains(needs.*.result, 'cancelled')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup Rust toolchain (for Cargo.lock version sync)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Download all platform build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: pkg-*
+          path: release-artifacts
+          merge-multiple: true
+
+      - name: Sync workspace version and Cargo.lock
+        run: node .github/scripts/release.mjs bump --version "${{ needs.plan.outputs.version }}"
+
+      - name: Generate unified multi-platform Release Notes, SHA256SUMS.txt & latest.json
+        run: |
+          set -euo pipefail
+          ls -la release-artifacts
+          node .github/scripts/release.mjs notes \
+            --version "${{ needs.plan.outputs.version }}" \
+            --prev-tag "${{ needs.plan.outputs.prev_tag }}" \
+            --repo "${{ github.repository }}" \
+            --artifacts-dir "release-artifacts" \
+            --out "release-notes.md" \
             --changelog "CHANGELOG.md"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-          if (-not (Test-Path "release-artifacts/latest.json")) {
-            throw "Update manifest release-artifacts/latest.json was not generated"
-          }
-          if (-not (Test-Path "release-artifacts/SHA256SUMS.txt")) {
-            throw "Checksum manifest release-artifacts/SHA256SUMS.txt was not generated"
-          }
+          test -f release-artifacts/latest.json
+          test -f release-artifacts/SHA256SUMS.txt
 
       - name: Commit version bump, push tag, and publish GitHub Release
-        if: steps.plan.outputs.should_release == 'true'
-        shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          $ErrorActionPreference = 'Stop'
-          $tag = "${{ steps.plan.outputs.tag }}"
-          $builtSha = "${{ steps.plan.outputs.built_sha }}"
+          set -euo pipefail
+          TAG="${{ needs.plan.outputs.tag }}"
+          BUILT_SHA="${{ needs.plan.outputs.built_sha }}"
 
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
           git add Cargo.toml Cargo.lock apps/desktop/package.json apps/desktop/src-tauri/tauri.conf.json CHANGELOG.md
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(release): ${TAG} [skip ci]"
+          fi
 
-          git diff --cached --quiet
-          if ($LASTEXITCODE -ne 0) {
-            git commit -m "chore(release): $tag [skip ci]"
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
-
-          git tag -a "$tag" -m "Release $tag"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
+          git tag -a "${TAG}" -m "Release ${TAG}"
           git fetch origin main
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-          $remoteSha = (git rev-parse origin/main).Trim()
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-          if ($remoteSha -eq $builtSha) {
+          REMOTE_SHA="$(git rev-parse origin/main)"
+          if [ "${REMOTE_SHA}" = "${BUILT_SHA}" ]; then
             git push origin HEAD:main
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          } else {
-            Write-Host "::warning::origin/main moved from $builtSha to $remoteSha while building; pushing tag $tag only without advancing main."
-          }
+          else
+            echo "::warning::origin/main moved from ${BUILT_SHA} to ${REMOTE_SHA} while building; pushing tag ${TAG} only without advancing main."
+          fi
+          git push origin "${TAG}"
 
-          git push origin "$tag"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          shopt -s nullglob
+          ASSETS=(release-artifacts/*)
+          if [ "${#ASSETS[@]}" -eq 0 ]; then
+            echo "No release assets found in release-artifacts/" >&2
+            exit 1
+          fi
 
-          $assets = @(Get-ChildItem -Path "release-artifacts" -File | Sort-Object Name | ForEach-Object { $_.FullName })
-          if ($assets.Count -eq 0) {
-            throw "No release assets found in release-artifacts/"
-          }
-
-          gh release create "$tag" @assets --latest --title "RemoteDesktop $tag" --notes-file "release-notes.md"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          gh release create "${TAG}" "${ASSETS[@]}" --latest --title "RemoteDesktop ${TAG}" --notes-file "release-notes.md"

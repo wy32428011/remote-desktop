@@ -125,6 +125,7 @@ pub(crate) struct NativeFrameQueue {
     dropped: u64,
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 impl NativeFrameQueue {
     pub(crate) fn new() -> Self {
         Self {

@@ -363,6 +363,14 @@ impl WindowUserState {
                     }
                     true
                 }
+                // Ctrl+Alt+End -> send remote Ctrl+Alt+Del (SAS), matching Windows RDP convention.
+                0x4F if extended => {
+                    if !self.shared.view_only.load(Ordering::Relaxed) {
+                        (self.on_input)(ViewportInputEvent::ReleaseAllInputs("send_cad".into()));
+                        (self.on_input)(ViewportInputEvent::SystemShortcut(4));
+                    }
+                    return;
+                }
                 _ => false,
             };
             if handled_local {

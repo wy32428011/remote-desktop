@@ -1,4 +1,6 @@
-use rd_core::{RdError, Result};
+#[cfg(target_os = "windows")]
+use rd_core::RdError;
+use rd_core::Result;
 
 pub fn clipboard_sequence_number() -> u32 {
     #[cfg(target_os = "windows")]

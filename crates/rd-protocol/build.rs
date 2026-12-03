@@ -1,24 +1,39 @@
 use std::path::PathBuf;
 
 fn main() {
-    #[cfg(target_os = "windows")]
-    let (protoc, inc) = (
-        protoc_bin_vendored_win32::protoc_bin_path(),
-        protoc_bin_vendored_win32::include_path(),
-    );
-    #[cfg(target_os = "linux")]
-    let (protoc, inc) = (
-        protoc_bin_vendored_linux_x86_64::protoc_bin_path(),
-        protoc_bin_vendored_linux_x86_64::include_path(),
-    );
-    #[cfg(target_os = "macos")]
-    let (protoc, inc) = (
-        protoc_bin_vendored_macos_aarch_64::protoc_bin_path(),
-        protoc_bin_vendored_macos_aarch_64::include_path(),
-    );
+    println!("cargo:rerun-if-env-changed=PROTOC");
+    println!("cargo:rerun-if-env-changed=PROTOC_INCLUDE");
 
-    std::env::set_var("PROTOC", &protoc);
-    std::env::set_var("PROTOC_INCLUDE", &inc);
+    // Prefer explicit host PROTOC when provided (e.g. macOS x86_64 or Linux ARM64 CI runners);
+    // otherwise use the vendored host protoc binary so cross-compiling Android/iOS works offline.
+    if std::env::var_os("PROTOC").is_none() {
+        #[cfg(all(target_os = "windows", any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")))]
+        let vendored = Some((
+            protoc_bin_vendored_win32::protoc_bin_path(),
+            protoc_bin_vendored_win32::include_path(),
+        ));
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let vendored = Some((
+            protoc_bin_vendored_linux_x86_64::protoc_bin_path(),
+            protoc_bin_vendored_linux_x86_64::include_path(),
+        ));
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let vendored = Some((
+            protoc_bin_vendored_macos_aarch_64::protoc_bin_path(),
+            protoc_bin_vendored_macos_aarch_64::include_path(),
+        ));
+        #[cfg(not(any(
+            all(target_os = "windows", any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")),
+            all(target_os = "linux", target_arch = "x86_64"),
+            all(target_os = "macos", target_arch = "aarch64")
+        )))]
+        let vendored: Option<(PathBuf, PathBuf)> = None;
+
+        if let Some((protoc, inc)) = vendored {
+            std::env::set_var("PROTOC", &protoc);
+            std::env::set_var("PROTOC_INCLUDE", &inc);
+        }
+    }
 
     let proto_dir = PathBuf::from("../../protocols");
     let protos = [

@@ -20,3 +20,6 @@ Thumbs.db
 *.sqlite-shm
 release-artifacts/
 release-notes.md
+dist-packages/
+apps/desktop/src-tauri/gen/android/
+apps/desktop/src-tauri/gen/apple/

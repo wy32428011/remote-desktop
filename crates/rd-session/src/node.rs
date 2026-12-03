@@ -672,6 +672,28 @@ impl RemoteDesktopNode {
         Ok(())
     }
 
+    pub fn send_system_shortcut(&self, shortcut: u32) -> Result<()> {
+        if rd_input::SystemShortcut::from_u32(shortcut).is_none() {
+            return Err(RdError::Input(format!("不支持的系统快捷键编号: {shortcut}")));
+        }
+        let snap = self.core.snapshot.read();
+        if snap.view_only || !snap.permissions.control_keyboard {
+            return Err(RdError::PermissionDenied(
+                "当前处于只读模式或未授予键盘控制权限，无法发送系统组合键".into(),
+            ));
+        }
+        drop(snap);
+        let ctrl = self
+            .core
+            .controller_handle
+            .lock()
+            .clone()
+            .ok_or_else(|| RdError::Input("当前没有活跃的控制端会话".into()))?;
+        let tx = ctrl.input_tx.lock().clone();
+        tx.try_send(ViewportInputEvent::SystemShortcut(shortcut))
+            .map_err(|_| RdError::Input("输入通道繁忙".into()))
+    }
+
     pub fn inject_test_input(&self, ev: ViewportInputEvent) -> Result<()> {
         let ctrl = self
             .core

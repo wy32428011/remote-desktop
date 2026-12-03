@@ -1,9 +1,11 @@
+mod helper_worker;
 mod updater;
 
 use rd_core::{
     AppConfig, CapabilityManifest, DeviceIdentity, DisplayInfo, SessionPermissions, TrustStatus,
 };
 use rd_network::LanPeer;
+use rd_platform_windows::system_service::{self, SystemServiceStatus};
 use rd_security::{ConnectionInvite, InviteSummary};
 use rd_session::{
     ConnectOptions, DiagnosticsSummary, RemoteDesktopNode, SessionEvent, SessionSnapshot,
@@ -46,8 +48,71 @@ pub struct BootstrapState {
     pub config: AppConfig,
     pub has_host_password: bool,
     pub is_elevated: bool,
+    pub system_service: SystemServiceStatus,
     pub quality_profiles: Vec<QualityProfileRow>,
     pub relay_configs: Vec<RelayConfigRow>,
+}
+
+/// Handles headless Windows Service / SYSTEM Session Helper / SCM management CLI flags
+/// BEFORE initializing Tauri or WebView2. Returns `Some(exit_code)` if a service mode ran.
+pub fn try_run_service_cli_mode() -> Option<i32> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let first = args.first()?.as_str();
+    match first {
+        "--service" => match system_service::run_windows_service_main() {
+            Ok(()) => Some(0),
+            Err(_) => Some(1),
+        },
+        "--session-helper" => {
+            let mut parent_pid: Option<u32> = None;
+            let mut session_id: u32 = 0;
+            let mut i = 1usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--parent-pid" if i + 1 < args.len() => {
+                        parent_pid = args[i + 1].parse().ok();
+                        i += 2;
+                    }
+                    "--session-id" if i + 1 < args.len() => {
+                        session_id = args[i + 1].parse().unwrap_or(0);
+                        i += 2;
+                    }
+                    _ => i += 1,
+                }
+            }
+            match helper_worker::run_session_helper_main(parent_pid, session_id) {
+                Ok(()) => Some(0),
+                Err(_) => Some(1),
+            }
+        }
+        "--install-service" => match system_service::install_and_start_system_service_elevated() {
+            Ok(()) => Some(0),
+            Err(_) => Some(1),
+        },
+        "--install-service-if-elevated" => {
+            if rd_platform_windows::sysinfo::is_process_elevated() {
+                let _ = system_service::install_and_start_system_service_elevated();
+            }
+            Some(0)
+        }
+        "--uninstall-service" => {
+            match system_service::stop_and_uninstall_system_service_elevated() {
+                Ok(()) => Some(0),
+                Err(_) => Some(1),
+            }
+        }
+        "--uninstall-service-if-elevated" => {
+            if rd_platform_windows::sysinfo::is_process_elevated() {
+                let _ = system_service::stop_and_uninstall_system_service_elevated();
+            }
+            Some(0)
+        }
+        "--stop-service" => {
+            let _ = system_service::stop_system_service_if_running();
+            Some(0)
+        }
+        _ => None,
+    }
 }
 
 fn map_err(e: impl std::fmt::Display) -> String {
@@ -66,6 +131,7 @@ fn get_bootstrap_state(state: State<'_, AppState>) -> Result<BootstrapState, Str
         config: node.get_config(),
         has_host_password: node.has_host_password(),
         is_elevated: rd_platform_windows::sysinfo::is_process_elevated(),
+        system_service: system_service::query_system_service_status(),
         quality_profiles: node.quality_profiles().unwrap_or_default(),
         relay_configs: node.relay_configs().unwrap_or_default(),
     })
@@ -76,6 +142,34 @@ fn relaunch_as_admin(app: AppHandle) -> Result<(), String> {
     rd_platform_windows::sysinfo::relaunch_elevated().map_err(map_err)?;
     app.exit(0);
     Ok(())
+}
+
+#[tauri::command]
+async fn get_system_service_status() -> SystemServiceStatus {
+    tokio::task::spawn_blocking(system_service::query_system_service_status)
+        .await
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+async fn install_system_service() -> Result<SystemServiceStatus, String> {
+    tokio::task::spawn_blocking(system_service::install_and_start_system_service)
+        .await
+        .map_err(map_err)?
+        .map_err(map_err)
+}
+
+#[tauri::command]
+async fn uninstall_system_service() -> Result<SystemServiceStatus, String> {
+    tokio::task::spawn_blocking(system_service::stop_and_uninstall_system_service)
+        .await
+        .map_err(map_err)?
+        .map_err(map_err)
+}
+
+#[tauri::command]
+fn send_system_shortcut(state: State<'_, AppState>, shortcut: u32) -> Result<(), String> {
+    state.node.send_system_shortcut(shortcut).map_err(map_err)
 }
 
 #[tauri::command]
@@ -543,6 +637,7 @@ fn emit_session_snapshot(app: &AppHandle, snap: SessionSnapshot) {
     let _ = app.emit("session:snapshot", snap);
 }
 
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .setup(|app| {
@@ -569,6 +664,12 @@ pub fn run() {
                 cleared_proxy_vars = ?proxy_report.env_vars_cleared,
                 "RemoteDesktop desktop console starting"
             );
+
+            // If already running elevated and the user previously installed the SYSTEM helper service,
+            // quietly ensure it is running and aligned with the current executable path.
+            tauri::async_runtime::spawn_blocking(|| {
+                system_service::sync_existing_service_if_elevated();
+            });
 
             let app_handle = app.handle().clone();
             let node_start = Arc::clone(&node);
@@ -644,6 +745,10 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_bootstrap_state,
             relaunch_as_admin,
+            get_system_service_status,
+            install_system_service,
+            uninstall_system_service,
+            send_system_shortcut,
             get_local_address,
             list_lan_peers,
             create_invite,

@@ -40,6 +40,7 @@ pub enum SystemShortcut {
     TaskManager = 1,
     AltTab = 2,
     LockScreen = 3,
+    CtrlAltDel = 4,
 }
 
 impl SystemShortcut {
@@ -49,6 +50,7 @@ impl SystemShortcut {
             1 => Some(Self::TaskManager),
             2 => Some(Self::AltTab),
             3 => Some(Self::LockScreen),
+            4 => Some(Self::CtrlAltDel),
             _ => None,
         }
     }
@@ -272,5 +274,25 @@ mod tests {
                 "SendInput on rd-host-input thread must not fail with ERROR_ACCESS_DENIED (5): {msg}"
             );
         }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn direct_system_input_worker_and_cad_shortcut_mapping_work() {
+        assert_eq!(SystemShortcut::from_u32(4), Some(SystemShortcut::CtrlAltDel));
+        let worker = windows::DirectSystemInputWorker::start();
+        let rect = worker.virtual_desktop();
+        assert!(rect.width > 0 && rect.height > 0);
+        assert!(worker
+            .send_items(vec![
+                rd_platform_windows::system_service::HelperInputItem::Mouse {
+                    dx: 0,
+                    dy: 0,
+                    mouse_data: 0,
+                    flags: 0x0001, // MOUSEEVENTF_MOVE
+                },
+            ])
+            .is_ok());
+        drop(worker);
     }
 }

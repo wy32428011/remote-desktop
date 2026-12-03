@@ -1,13 +1,20 @@
 {
   "name": "rd-desktop",
   "private": true,
-  "version": "1.0.4",
+  "version": "1.0.5",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
     "preview": "vite preview",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "package:doctor": "node ../../scripts/package.mjs doctor",
+    "package:windows": "node ../../scripts/package.mjs build --platform windows",
+    "package:macos": "node ../../scripts/package.mjs build --platform macos --arch universal",
+    "package:linux": "node ../../scripts/package.mjs build --platform linux",
+    "package:android": "node ../../scripts/package.mjs build --platform android --arch universal",
+    "package:ios": "node ../../scripts/package.mjs build --platform ios",
+    "package:all": "node ../../scripts/package.mjs build --platform all"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.13.0",

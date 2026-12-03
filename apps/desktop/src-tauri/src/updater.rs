@@ -137,10 +137,33 @@ impl Drop for InFlightGuard<'_> {
 }
 
 pub fn detect_installed_bundle_kind() -> &'static str {
-    match tauri::utils::platform::bundle_type() {
-        Some(tauri::utils::config::BundleType::Msi) => "msi",
-        Some(tauri::utils::config::BundleType::Nsis) => "nsis",
-        _ => "portable",
+    #[cfg(target_os = "android")]
+    {
+        return "apk";
+    }
+    #[cfg(target_os = "ios")]
+    {
+        return "ipa";
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        match tauri::utils::platform::bundle_type() {
+            Some(tauri::utils::config::BundleType::Msi) => "msi",
+            Some(tauri::utils::config::BundleType::Nsis) => "nsis",
+            Some(tauri::utils::config::BundleType::App) => "dmg",
+            Some(tauri::utils::config::BundleType::Deb) => "deb",
+            Some(tauri::utils::config::BundleType::Rpm) => "rpm",
+            Some(tauri::utils::config::BundleType::AppImage) => "appimage",
+            _ => {
+                if cfg!(target_os = "macos") {
+                    "dmg"
+                } else if cfg!(target_os = "linux") {
+                    "appimage"
+                } else {
+                    "portable"
+                }
+            }
+        }
     }
 }
 
@@ -214,6 +237,13 @@ pub fn validate_installer_filename(name: &str, kind: &str) -> anyhow::Result<()>
     match kind {
         "nsis" if lower.ends_with(".exe") => Ok(()),
         "msi" if lower.ends_with(".msi") => Ok(()),
+        "dmg" if lower.ends_with(".dmg") => Ok(()),
+        "appimage" if lower.ends_with(".appimage") => Ok(()),
+        "deb" if lower.ends_with(".deb") => Ok(()),
+        "rpm" if lower.ends_with(".rpm") => Ok(()),
+        "apk" if lower.ends_with(".apk") => Ok(()),
+        "aab" if lower.ends_with(".aab") => Ok(()),
+        "ipa" if lower.ends_with(".ipa") => Ok(()),
         "nsis" => Err(anyhow::anyhow!("NSIS 安装包文件名必须以 .exe 结尾")),
         "msi" => Err(anyhow::anyhow!("MSI 安装包文件名必须以 .msi 结尾")),
         other => Err(anyhow::anyhow!("不支持的安装包类型: {other}")),
@@ -422,10 +452,28 @@ fn select_platform_asset<'a>(
     manifest: &'a ReleaseManifest,
     installed_bundle_kind: &str,
 ) -> Option<(&'static str, &'a ReleasePlatformAsset)> {
-    let candidates: &[&str] = match installed_bundle_kind {
-        "msi" => &["windows-x86_64-msi", "windows-x86_64"],
-        "nsis" => &["windows-x86_64-nsis", "windows-x86_64"],
-        _ => &["windows-x86_64", "windows-x86_64-nsis", "windows-x86_64-msi"],
+    let candidates: &[&str] = if cfg!(target_os = "macos") {
+        if cfg!(target_arch = "aarch64") {
+            &["macos-aarch64-dmg", "macos-universal-dmg", "macos-aarch64"]
+        } else {
+            &["macos-x86_64-dmg", "macos-universal-dmg", "macos-x86_64"]
+        }
+    } else if cfg!(target_os = "linux") {
+        match installed_bundle_kind {
+            "deb" => &["linux-x86_64-deb", "linux-x86_64-appimage", "linux-x86_64"],
+            "rpm" => &["linux-x86_64-rpm", "linux-x86_64-appimage", "linux-x86_64"],
+            _ => &["linux-x86_64-appimage", "linux-x86_64-deb", "linux-x86_64"],
+        }
+    } else if cfg!(target_os = "android") {
+        &["android-universal-apk", "android-aarch64-apk", "android-universal-aab"]
+    } else if cfg!(target_os = "ios") {
+        &["ios-arm64-ipa", "ios-arm64"]
+    } else {
+        match installed_bundle_kind {
+            "msi" => &["windows-x86_64-msi", "windows-x86_64"],
+            "nsis" => &["windows-x86_64-nsis", "windows-x86_64"],
+            _ => &["windows-x86_64", "windows-x86_64-nsis", "windows-x86_64-msi"],
+        }
     };
     for key in candidates {
         if let Some(asset) = manifest.platforms.get(*key) {
@@ -476,10 +524,43 @@ fn normalize_available_update(
         match explicit_kind.trim().to_ascii_lowercase().as_str() {
             "nsis" => "nsis",
             "msi" => "msi",
+            "dmg" => "dmg",
+            "appimage" => "appimage",
+            "deb" => "deb",
+            "rpm" => "rpm",
+            "apk" => "apk",
+            "aab" => "aab",
+            "ipa" => "ipa",
             other => return Err(anyhow::anyhow!("更新清单包含未知安装包类型: {other}")),
         }
-    } else if platform_key.ends_with("-msi") || derived_filename.to_ascii_lowercase().ends_with(".msi") {
+    } else if platform_key.ends_with("-msi")
+        || derived_filename.to_ascii_lowercase().ends_with(".msi")
+    {
         "msi"
+    } else if platform_key.ends_with("-dmg")
+        || derived_filename.to_ascii_lowercase().ends_with(".dmg")
+    {
+        "dmg"
+    } else if platform_key.ends_with("-appimage")
+        || derived_filename.to_ascii_lowercase().ends_with(".appimage")
+    {
+        "appimage"
+    } else if platform_key.ends_with("-deb")
+        || derived_filename.to_ascii_lowercase().ends_with(".deb")
+    {
+        "deb"
+    } else if platform_key.ends_with("-rpm")
+        || derived_filename.to_ascii_lowercase().ends_with(".rpm")
+    {
+        "rpm"
+    } else if platform_key.ends_with("-apk")
+        || derived_filename.to_ascii_lowercase().ends_with(".apk")
+    {
+        "apk"
+    } else if platform_key.ends_with("-ipa")
+        || derived_filename.to_ascii_lowercase().ends_with(".ipa")
+    {
+        "ipa"
     } else {
         "nsis"
     };
@@ -908,8 +989,13 @@ impl UpdateManager {
             st.error = None;
         });
 
-        // Gracefully close active remote desktop sessions & release all injected inputs before launching installer.
+        // Gracefully close active remote desktop sessions, release all injected inputs,
+        // and stop the SYSTEM helper service if elevated so the installer can overwrite binaries cleanly.
         node.disconnect();
+        let _ = tokio::task::spawn_blocking(
+            rd_platform_windows::system_service::stop_system_service_if_running,
+        )
+        .await;
         tokio::time::sleep(Duration::from_millis(150)).await;
 
         if let Err(err) = launch_windows_installer(&final_path, kind) {

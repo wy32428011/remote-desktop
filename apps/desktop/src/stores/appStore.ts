@@ -18,6 +18,7 @@ import type {
   SecurityAuditRow,
   SessionHistoryRow,
   SessionSnapshot,
+  SystemServiceStatus,
   TelemetrySnapshot,
   TransferUiItem,
   TrustedDeviceRow,
@@ -42,6 +43,7 @@ interface AppStore {
   config: AppConfig | null;
   hasHostPassword: boolean;
   isElevated: boolean;
+  systemService: SystemServiceStatus | null;
   qualityProfiles: QualityProfileRow[];
   relayConfigs: RelayConfigRow[];
   lanPeers: LanPeer[];
@@ -74,6 +76,7 @@ interface AppStore {
   upsertTransfer: (item: TransferUiItem) => void;
   setActiveInvite: (inv: InviteIssueResponse | null) => void;
   loadBootstrap: () => Promise<void>;
+  refreshSystemServiceStatus: () => Promise<SystemServiceStatus | null>;
   refreshDevices: () => Promise<void>;
   refreshHistoryAndAudit: () => Promise<void>;
   refreshTransfers: () => Promise<void>;
@@ -99,6 +102,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
   config: null,
   hasHostPassword: false,
   isElevated: false,
+  systemService: null,
   qualityProfiles: [],
   relayConfigs: [],
   lanPeers: [],
@@ -188,11 +192,22 @@ export const useAppStore = create<AppStore>((set, get) => ({
         config: boot.config,
         hasHostPassword: boot.has_host_password,
         isElevated: boot.is_elevated,
+        systemService: boot.system_service,
         qualityProfiles: boot.quality_profiles,
         relayConfigs: boot.relay_configs,
       });
     } catch (e) {
       get().pushToast("error", `初始化控制台状态失败: ${String(e)}`);
+    }
+  },
+
+  refreshSystemServiceStatus: async () => {
+    try {
+      const systemService = await api.getSystemServiceStatus();
+      set({ systemService });
+      return systemService;
+    } catch {
+      return null;
     }
   },
 
@@ -252,6 +267,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
         activeInvites,
         securityAudit,
         hasHostPassword: boot.has_host_password,
+        systemService: boot.system_service,
       });
     } catch (e) {
       get().pushToast("error", `刷新安全信息失败: ${String(e)}`);

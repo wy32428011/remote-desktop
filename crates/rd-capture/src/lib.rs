@@ -106,8 +106,14 @@ fn create_dxgi_or_fallback(display_id: Option<&str>) -> CaptureResult<Box<dyn Sc
     #[cfg(target_os = "windows")]
     {
         let mut cap = dxgi_windows::DxgiCapture::new(display_id.map(str::to_string));
-        cap.initialize()?;
-        Ok(Box::new(cap))
+        match cap.initialize() {
+            Ok(()) => Ok(Box::new(cap)),
+            Err(CaptureError::ProtectedOrLocked) => {
+                // Keep capturer alive so starting the SYSTEM service or unlocking recovers automatically.
+                Ok(Box::new(cap))
+            }
+            Err(e) => Err(e),
+        }
     }
     #[cfg(not(target_os = "windows"))]
     {

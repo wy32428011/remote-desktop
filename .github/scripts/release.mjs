@@ -273,6 +273,8 @@ function cmdPlan() {
   });
 }
 
+const BOOLEAN_FLAGS = new Set(["skip-changelog"]);
+
 function parseCliArgs(args) {
   const result = {};
   for (let i = 0; i < args.length; i += 1) {
@@ -281,6 +283,16 @@ function parseCliArgs(args) {
       continue;
     }
     const key = token.slice(2);
+    if (BOOLEAN_FLAGS.has(key)) {
+      const next = i + 1 < args.length ? args[i + 1] : "";
+      if (next === "true" || next === "false") {
+        result[key] = next;
+        i += 1;
+      } else {
+        result[key] = "true";
+      }
+      continue;
+    }
     const val = i + 1 < args.length ? args[i + 1] : "";
     if (val.startsWith("--")) {
       result[key] = "";
@@ -374,13 +386,157 @@ function renderCommitSections(commits, repo) {
   return parts.join("\n");
 }
 
+const PLATFORM_ORDER = ["windows", "macos", "linux", "android", "ios"];
+const PLATFORM_DISPLAY = {
+  windows: "Windows",
+  macos: "macOS",
+  linux: "Linux",
+  android: "Android",
+  ios: "iOS",
+};
+
+const MANIFEST_INSTALLER_KINDS = new Set([
+  "nsis",
+  "msi",
+  "dmg",
+  "appimage",
+  "deb",
+  "rpm",
+  "apk",
+  "aab",
+  "ipa",
+]);
+
+function detectArch(lower, defaultArch) {
+  if (lower.includes("universal")) return "universal";
+  if (lower.includes("aarch64") || lower.includes("arm64")) return "aarch64";
+  if (lower.includes("armv7") || lower.includes("armeabi")) return "armv7";
+  if (lower.includes("x86_64") || lower.includes("x64") || lower.includes("amd64")) return "x86_64";
+  return defaultArch;
+}
+
+function classifyArtifact(name) {
+  const lower = name.toLowerCase();
+  if (lower.endsWith(".exe")) {
+    const arch = detectArch(lower, "x86_64");
+    return {
+      platform: "windows",
+      arch,
+      installerKind: "nsis",
+      platformKey: `windows-${arch}-nsis`,
+      typeLabel: `Windows ${arch === "aarch64" ? "ARM64" : "x64"} NSIS 安装程序`,
+    };
+  }
+  if (lower.endsWith(".msi")) {
+    const arch = detectArch(lower, "x86_64");
+    return {
+      platform: "windows",
+      arch,
+      installerKind: "msi",
+      platformKey: `windows-${arch}-msi`,
+      typeLabel: `Windows ${arch === "aarch64" ? "ARM64" : "x64"} MSI 安装包`,
+    };
+  }
+  if (lower.endsWith(".dmg")) {
+    const arch = detectArch(lower, "universal");
+    const archLabel = arch === "universal" ? "Universal" : arch === "aarch64" ? "Apple Silicon" : "Intel x64";
+    return {
+      platform: "macos",
+      arch,
+      installerKind: "dmg",
+      platformKey: `macos-${arch}-dmg`,
+      typeLabel: `macOS (${archLabel}) DMG 镜像`,
+    };
+  }
+  if (lower.endsWith(".app.tar.gz")) {
+    const arch = detectArch(lower, "universal");
+    const archLabel = arch === "universal" ? "Universal" : arch === "aarch64" ? "Apple Silicon" : "Intel x64";
+    return {
+      platform: "macos",
+      arch,
+      installerKind: "app",
+      platformKey: `macos-${arch}-app`,
+      typeLabel: `macOS (${archLabel}) APP 归档`,
+    };
+  }
+  if (lower.endsWith(".appimage")) {
+    const arch = detectArch(lower, "x86_64");
+    return {
+      platform: "linux",
+      arch,
+      installerKind: "appimage",
+      platformKey: `linux-${arch}-appimage`,
+      typeLabel: `Linux (${arch}) AppImage`,
+    };
+  }
+  if (lower.endsWith(".deb")) {
+    const arch = detectArch(lower, "x86_64");
+    return {
+      platform: "linux",
+      arch,
+      installerKind: "deb",
+      platformKey: `linux-${arch}-deb`,
+      typeLabel: `Linux (${arch}) DEB 安装包`,
+    };
+  }
+  if (lower.endsWith(".rpm")) {
+    const arch = detectArch(lower, "x86_64");
+    return {
+      platform: "linux",
+      arch,
+      installerKind: "rpm",
+      platformKey: `linux-${arch}-rpm`,
+      typeLabel: `Linux (${arch}) RPM 安装包`,
+    };
+  }
+  if (lower.endsWith(".apk")) {
+    const arch = detectArch(lower, "universal");
+    return {
+      platform: "android",
+      arch,
+      installerKind: "apk",
+      platformKey: `android-${arch}-apk`,
+      typeLabel: `Android (${arch}) APK 安装包`,
+    };
+  }
+  if (lower.endsWith(".aab")) {
+    const arch = detectArch(lower, "universal");
+    return {
+      platform: "android",
+      arch,
+      installerKind: "aab",
+      platformKey: `android-${arch}-aab`,
+      typeLabel: `Android (${arch}) AAB 商店包`,
+    };
+  }
+  if (lower.endsWith(".ipa")) {
+    return {
+      platform: "ios",
+      arch: "arm64",
+      installerKind: "ipa",
+      platformKey: "ios-arm64-ipa",
+      typeLabel: "iOS (arm64) IPA 安装包",
+    };
+  }
+  if (lower.endsWith(".xcarchive.zip")) {
+    return {
+      platform: "ios",
+      arch: "arm64",
+      installerKind: "xcarchive",
+      platformKey: "ios-arm64-xcarchive",
+      typeLabel: "iOS (arm64) 未签名 XCArchive 归档",
+    };
+  }
+  return null;
+}
+
 function collectInstallers(artifactsDir) {
   if (!artifactsDir || !fs.existsSync(artifactsDir)) {
     return [];
   }
   const entries = fs
     .readdirSync(artifactsDir, { withFileTypes: true })
-    .filter((d) => d.isFile() && /\.(exe|msi)$/i.test(d.name))
+    .filter((d) => d.isFile() && classifyArtifact(d.name) !== null)
     .map((d) => d.name)
     .sort();
 
@@ -388,23 +544,33 @@ function collectInstallers(artifactsDir) {
   const checksumLines = [];
 
   for (const name of entries) {
+    const meta = classifyArtifact(name);
+    if (!meta) continue;
     const fullPath = path.join(artifactsDir, name);
     const buf = fs.readFileSync(fullPath);
     const sha256 = crypto.createHash("sha256").update(buf).digest("hex");
     const sizeMiB = (buf.length / (1024 * 1024)).toFixed(2);
-    const installerKind = name.toLowerCase().endsWith(".msi") ? "msi" : "nsis";
-    const typeLabel =
-      installerKind === "msi" ? "Windows x64 MSI 安装包" : "Windows x64 NSIS 安装程序";
     items.push({
       name,
-      typeLabel,
-      installerKind,
+      platform: meta.platform,
+      arch: meta.arch,
+      platformKey: meta.platformKey,
+      typeLabel: meta.typeLabel,
+      installerKind: meta.installerKind,
+      isUnsigned: name.toLowerCase().includes("unsigned"),
       size: buf.length,
       sizeMiB,
       sha256,
     });
     checksumLines.push(`${sha256}  ${name}`);
   }
+
+  items.sort((a, b) => {
+    const pa = PLATFORM_ORDER.indexOf(a.platform);
+    const pb = PLATFORM_ORDER.indexOf(b.platform);
+    if (pa !== pb) return pa - pb;
+    return a.name.localeCompare(b.name);
+  });
 
   if (checksumLines.length > 0) {
     fs.writeFileSync(
@@ -434,18 +600,58 @@ function writeUpdateManifest(
   });
 
   const platforms = {};
-  const nsis = installers.find((item) => item.installerKind === "nsis");
-  const msi = installers.find((item) => item.installerKind === "msi");
+  const chosenByKey = new Map();
 
-  if (nsis) {
-    platforms["windows-x86_64-nsis"] = toPlatformAsset(nsis);
+  for (const item of installers) {
+    if (!MANIFEST_INSTALLER_KINDS.has(item.installerKind)) {
+      continue;
+    }
+    const existing = chosenByKey.get(item.platformKey);
+    // Prefer signed artifacts over unsigned artifacts when mapping the same platform key
+    if (!existing || (existing.isUnsigned && !item.isUnsigned)) {
+      chosenByKey.set(item.platformKey, item);
+      platforms[item.platformKey] = toPlatformAsset(item);
+    }
   }
-  if (msi) {
-    platforms["windows-x86_64-msi"] = toPlatformAsset(msi);
+
+  const pickFirst = (...keys) => {
+    for (const k of keys) {
+      if (platforms[k]) return platforms[k];
+    }
+    return null;
+  };
+
+  // Convenience fallback aliases matching apps/desktop/src-tauri/src/updater.rs
+  const winFallback = pickFirst("windows-x86_64-nsis", "windows-x86_64-msi");
+  if (winFallback) {
+    platforms["windows-x86_64"] = winFallback;
   }
-  const fallback = nsis || msi;
-  if (fallback) {
-    platforms["windows-x86_64"] = toPlatformAsset(fallback);
+  const macArmFallback = pickFirst("macos-aarch64-dmg", "macos-universal-dmg");
+  if (macArmFallback) {
+    platforms["macos-aarch64"] = macArmFallback;
+  }
+  const macX64Fallback = pickFirst("macos-x86_64-dmg", "macos-universal-dmg");
+  if (macX64Fallback) {
+    platforms["macos-x86_64"] = macX64Fallback;
+  }
+  const linuxFallback = pickFirst(
+    "linux-x86_64-appimage",
+    "linux-x86_64-deb",
+    "linux-x86_64-rpm"
+  );
+  if (linuxFallback) {
+    platforms["linux-x86_64"] = linuxFallback;
+  }
+  const androidFallback = pickFirst(
+    "android-universal-apk",
+    "android-aarch64-apk",
+    "android-universal-aab"
+  );
+  if (androidFallback) {
+    platforms["android-universal"] = androidFallback;
+  }
+  if (platforms["ios-arm64-ipa"]) {
+    platforms["ios-arm64"] = platforms["ios-arm64-ipa"];
   }
 
   const manifest = {
@@ -512,6 +718,7 @@ function cmdNotes(args) {
   const artifactsDir = (opts["artifacts-dir"] || "").trim();
   const outPath = (opts.out || "release-notes.md").trim();
   const changelogPath = (opts.changelog || "CHANGELOG.md").trim();
+  const skipChangelog = opts["skip-changelog"] === "true";
 
   const tag = `v${version}`;
   const pubDate = new Date().toISOString();
@@ -521,7 +728,9 @@ function cmdNotes(args) {
   const installers = collectInstallers(artifactsDir);
 
   if (installers.length === 0) {
-    throw new Error(`No .exe or .msi installers found in ${artifactsDir}`);
+    throw new Error(
+      `No supported release packages (.exe/.msi/.dmg/.AppImage/.deb/.rpm/.apk/.aab/.ipa/.xcarchive.zip) found in ${artifactsDir}`
+    );
   }
 
   writeUpdateManifest(artifactsDir, {
@@ -533,6 +742,10 @@ function cmdNotes(args) {
     installers,
   });
 
+  const detectedPlatforms = PLATFORM_ORDER.filter((p) =>
+    installers.some((item) => item.platform === p)
+  ).map((p) => PLATFORM_DISPLAY[p]);
+
   const compareLine = prevTag && repo
     ? `**完整变更对比**: https://github.com/${repo}/compare/${prevTag}...${tag}`
     : repo
@@ -542,35 +755,39 @@ function cmdNotes(args) {
   const notesParts = [
     `## RemoteDesktop ${tag}`,
     "",
-    `> 发布日期：${today} | 目标平台：Windows x64`,
+    `> 发布日期：${today} | 目标平台：${detectedPlatforms.join(" · ")}`,
     "",
     "### 更新内容",
     "",
     commitMarkdown.trimEnd(),
     "",
-    "### 安装包下载与校验 (SHA-256)",
+    "### 多平台安装包下载与校验 (SHA-256)",
     "",
-    "| 文件名 | 类型 | 大小 | SHA-256 |",
-    "| :--- | :--- | :--- | :--- |",
+    "| 平台 | 文件名 | 类型 | 大小 | SHA-256 |",
+    "| :--- | :--- | :--- | :--- | :--- |",
   ];
 
   for (const item of installers) {
     notesParts.push(
-      `| \`${item.name}\` | ${item.typeLabel} | \`${item.sizeMiB} MiB\` | \`${item.sha256}\` |`
+      `| ${PLATFORM_DISPLAY[item.platform]} | \`${item.name}\` | ${item.typeLabel} | \`${item.sizeMiB} MiB\` | \`${item.sha256}\` |`
     );
   }
 
   notesParts.push(
     "",
-    "> 提示：完整校验文件 `SHA256SUMS.txt` 与自动更新清单 `latest.json` 已附带在 Release 资产中。",
+    "> 提示：完整校验文件 `SHA256SUMS.txt` 与多平台自动更新清单 `latest.json` 已附带在 Release 资产中。",
     "",
     compareLine,
     ""
   );
 
   fs.writeFileSync(outPath, notesParts.join("\n"), "utf-8");
-  updateChangelog(changelogPath, version, today, commitMarkdown, compareLine);
-  console.log(`Generated ${outPath} and updated ${changelogPath} for ${tag}`);
+  if (!skipChangelog) {
+    updateChangelog(changelogPath, version, today, commitMarkdown, compareLine);
+    console.log(`Generated ${outPath} and updated ${changelogPath} for ${tag}`);
+  } else {
+    console.log(`Generated ${outPath} and latest.json for ${tag} (changelog skipped)`);
+  }
 }
 
 function main() {

@@ -929,6 +929,14 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
     };
 
     // Start Capture+Encode pipeline
+    // If host is currently at Lock Screen / Secure Desktop and SYSTEM helper is running, wake display first
+    // so the monitor immediately exits power-save and renders the login password screen.
+    if rd_platform_windows::dpi::is_secure_desktop_likely_active() {
+        rd_platform_windows::dpi::wake_display_if_asleep();
+        if let Ok(mut hc) = rd_platform_windows::system_service::SystemHelperClient::connect(250) {
+            let _ = hc.request(&rd_platform_windows::system_service::HelperRequest::WakeDisplay);
+        }
+    }
     let cap_handle_box = match HostCaptureEncodeHandle::start(HostVideoPipelineConfig {
         capture_backend: cap_backend.clone(),
         display_id: if cap_backend.eq_ignore_ascii_case("synthetic") {
@@ -1983,13 +1991,21 @@ impl InputFailureReporter {
             return;
         }
         let elevated = rd_platform_windows::sysinfo::is_process_elevated();
+        let secure_desktop = rd_platform_windows::dpi::is_secure_desktop_likely_active();
         let err_text = err.to_string();
-        let msg = if !elevated && (err_text.contains("UIPI") || err_text.contains("SendInput 返回 0"))
+        let msg = if secure_desktop
+            || err_text.contains("Winlogon")
+            || err_text.contains("系统权限服务")
         {
-            "被控端输入注入被 Windows 安全隔离 (UIPI) 拦截：目标前台窗口为管理员权限，而被控端当前为普通权限。请在被控端点击「以管理员身份重启」后再控制，或切回普通权限窗口。".to_string()
+            format!(
+                "被控端当前正处于 Windows 锁屏/登录密码界面或 UAC 安全桌面，普通管理员权限无法采集安全桌面或注入键鼠 ({action})。请在被控端主页或安全中心点击「一键启用系统权限服务」后即可正常显示锁屏并输入密码。"
+            )
+        } else if !elevated && (err_text.contains("UIPI") || err_text.contains("SendInput 返回 0"))
+        {
+            "被控端输入注入被 Windows 安全隔离 (UIPI) 拦截：目标前台窗口为管理员权限，而被控端当前为普通权限。请在被控端启用「系统权限服务」（推荐）或点击「以管理员身份重启」。".to_string()
         } else if err_text.contains("UIPI") || err_text.contains("SendInput 返回 0") {
             format!(
-                "被控端已处于管理员权限，但键鼠注入仍被 Windows 安全桌面 / UIPI 或安全策略拦截 ({action})：{err_text}。若目标为 UAC 弹窗、锁屏界面或受保护系统窗口 (PPL)，普通管理员权限仍受限制；否则请检查安全软件拦截。"
+                "被控端已处于管理员权限，但键鼠注入仍被 Windows 安全桌面 / UIPI 或安全策略拦截 ({action})：{err_text}。请在被控端启用「系统权限服务」（LocalSystem）以支持锁屏/登录密码/UAC 控制。"
             )
         } else {
             format!("被控端键鼠注入失败 ({action}): {err_text}")

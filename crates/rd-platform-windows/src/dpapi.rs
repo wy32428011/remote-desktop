@@ -1,4 +1,6 @@
-use rd_core::{RdError, Result};
+#[cfg(target_os = "windows")]
+use rd_core::RdError;
+use rd_core::Result;
 
 /// Protects secret bytes with Windows DPAPI (`CryptProtectData`) bound to the current user.
 pub fn protect_bytes(plaintext: &[u8]) -> Result<Vec<u8>> {

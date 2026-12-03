@@ -1,18 +1,27 @@
-use rd_core::{DisplayInfo, RdError, Result};
+#[cfg(target_os = "windows")]
+use rd_core::RdError;
+use rd_core::{DisplayInfo, Result};
 
-use crate::{
-    map_normalized_to_virtual_desktop, DesktopRect, InputInjector, MouseBtn,
-    PressedStateTracker, SystemShortcut,
-};
+#[cfg(target_os = "windows")]
+use crate::{map_normalized_to_virtual_desktop, DesktopRect};
+use crate::{InputInjector, MouseBtn, PressedStateTracker, SystemShortcut};
 
 #[cfg(target_os = "windows")]
 mod imp {
     use super::*;
-    use rd_platform_windows::dpi::{attach_active_input_desktop, ThreadDpiGuard};
+    use rd_platform_windows::dpi::{
+        attach_active_input_desktop_if_changed, is_running_as_system,
+        is_secure_desktop_likely_active, wake_display_if_asleep, ThreadDpiGuard,
+    };
     use rd_platform_windows::sysinfo::check_foreground_uipi_blocked;
+    use rd_platform_windows::system_service::{
+        request_service_send_sas, HelperInputItem, HelperRequest, HelperResponse,
+        SystemHelperClient, MAX_INPUT_BATCH_ITEMS,
+    };
     use std::mem::size_of;
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
+    use tracing::{debug, info, warn};
     use windows::Win32::Foundation::GetLastError;
     use windows::Win32::System::Shutdown::LockWorkStation;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -28,6 +37,244 @@ mod imp {
         SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
     };
 
+    fn helper_items_from_inputs(inputs: &[INPUT]) -> Vec<HelperInputItem> {
+        let mut out = Vec::with_capacity(inputs.len().min(MAX_INPUT_BATCH_ITEMS));
+        for inp in inputs.iter().take(MAX_INPUT_BATCH_ITEMS) {
+            unsafe {
+                if inp.r#type == INPUT_MOUSE {
+                    let mi = inp.Anonymous.mi;
+                    out.push(HelperInputItem::Mouse {
+                        dx: mi.dx,
+                        dy: mi.dy,
+                        mouse_data: mi.mouseData,
+                        flags: mi.dwFlags.0,
+                    });
+                } else if inp.r#type == INPUT_KEYBOARD {
+                    let ki = inp.Anonymous.ki;
+                    out.push(HelperInputItem::Key {
+                        vk: ki.wVk.0,
+                        scan: ki.wScan,
+                        flags: ki.dwFlags.0,
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    fn inputs_from_helper_items(items: &[HelperInputItem]) -> Vec<INPUT> {
+        let mut out = Vec::with_capacity(items.len().min(MAX_INPUT_BATCH_ITEMS));
+        for item in items.iter().take(MAX_INPUT_BATCH_ITEMS) {
+            match *item {
+                HelperInputItem::Mouse {
+                    dx,
+                    dy,
+                    mouse_data,
+                    flags,
+                } => out.push(INPUT {
+                    r#type: INPUT_MOUSE,
+                    Anonymous: INPUT_0 {
+                        mi: MOUSEINPUT {
+                            dx,
+                            dy,
+                            mouseData: mouse_data,
+                            dwFlags: MOUSE_EVENT_FLAGS(flags),
+                            time: 0,
+                            dwExtraInfo: 0,
+                        },
+                    },
+                }),
+                HelperInputItem::Key { vk, scan, flags } => out.push(INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: VIRTUAL_KEY(vk),
+                            wScan: scan,
+                            dwFlags: KEYBD_EVENT_FLAGS(flags),
+                            time: 0,
+                            dwExtraInfo: 0,
+                        },
+                    },
+                }),
+            }
+        }
+        out
+    }
+
+    enum DirectSysCmd {
+        SendItems {
+            items: Vec<HelperInputItem>,
+            reply: mpsc::SyncSender<Result<()>>,
+        },
+        VirtualDesktop {
+            reply: mpsc::SyncSender<DesktopRect>,
+        },
+        LockWorkstation {
+            reply: mpsc::SyncSender<Result<()>>,
+        },
+        WakeDisplay {
+            reply: mpsc::SyncSender<Result<()>>,
+        },
+        Shutdown,
+    }
+
+    /// Dedicated OS input thread used inside `rd-desktop.exe --session-helper` (running as
+    /// `NT AUTHORITY\SYSTEM` in the active console session). Owns no windows/hooks so
+    /// `SetThreadDesktop` can freely switch between `Default` and `Winlogon` (Lock Screen / UAC).
+    pub struct DirectSystemInputWorker {
+        tx: Option<mpsc::SyncSender<DirectSysCmd>>,
+        worker: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl DirectSystemInputWorker {
+        pub fn start() -> Self {
+            let (tx, rx) = mpsc::sync_channel::<DirectSysCmd>(128);
+            let worker = std::thread::Builder::new()
+                .name("rd-helper-input".into())
+                .spawn(move || {
+                    let _dpi = ThreadDpiGuard::enter_per_monitor_v2();
+                    let _ = attach_active_input_desktop_if_changed(true);
+                    let mut last_desktop_sync = Instant::now();
+
+                    while let Ok(cmd) = rx.recv() {
+                        if last_desktop_sync.elapsed() >= Duration::from_millis(80) {
+                            let _ = attach_active_input_desktop_if_changed(false);
+                            last_desktop_sync = Instant::now();
+                        }
+                        match cmd {
+                            DirectSysCmd::SendItems { items, reply } => {
+                                let raw = inputs_from_helper_items(&items);
+                                let res = if raw.is_empty() {
+                                    Ok(())
+                                } else {
+                                    let sent = unsafe { SendInput(&raw, size_of::<INPUT>() as i32) };
+                                    if sent > 0 {
+                                        Ok(())
+                                    } else {
+                                        let _ = attach_active_input_desktop_if_changed(true);
+                                        last_desktop_sync = Instant::now();
+                                        let retry =
+                                            unsafe { SendInput(&raw, size_of::<INPUT>() as i32) };
+                                        if retry > 0 {
+                                            Ok(())
+                                        } else {
+                                            let err = unsafe { GetLastError() };
+                                            Err(RdError::Input(format!(
+                                                "SYSTEM 助手 SendInput 返回 0 (last_error={err:?})"
+                                            )))
+                                        }
+                                    }
+                                };
+                                let _ = reply.send(res);
+                            }
+                            DirectSysCmd::VirtualDesktop { reply } => {
+                                let _ = attach_active_input_desktop_if_changed(false);
+                                let rect = unsafe {
+                                    DesktopRect {
+                                        x: GetSystemMetrics(SM_XVIRTUALSCREEN),
+                                        y: GetSystemMetrics(SM_YVIRTUALSCREEN),
+                                        width: GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                                        height: GetSystemMetrics(SM_CYVIRTUALSCREEN),
+                                    }
+                                };
+                                let _ = reply.send(rect);
+                            }
+                            DirectSysCmd::LockWorkstation { reply } => {
+                                let _ = attach_active_input_desktop_if_changed(false);
+                                let res = unsafe { LockWorkStation() }
+                                    .map_err(|e| RdError::Input(format!("LockWorkStation 失败: {e}")));
+                                let _ = reply.send(res);
+                            }
+                            DirectSysCmd::WakeDisplay { reply } => {
+                                wake_display_if_asleep();
+                                let _ = attach_active_input_desktop_if_changed(true);
+                                let wake_move = [WindowsInputInjector::make_mouse_input(
+                                    0,
+                                    0,
+                                    0,
+                                    MOUSEEVENTF_MOVE.0,
+                                )];
+                                unsafe {
+                                    let _ = SendInput(&wake_move, size_of::<INPUT>() as i32);
+                                }
+                                let _ = reply.send(Ok(()));
+                            }
+                            DirectSysCmd::Shutdown => break,
+                        }
+                    }
+                })
+                .ok();
+            Self {
+                tx: worker.as_ref().map(|_| tx),
+                worker,
+            }
+        }
+
+        pub fn send_items(&self, items: Vec<HelperInputItem>) -> Result<()> {
+            let tx = self
+                .tx
+                .as_ref()
+                .ok_or_else(|| RdError::Input("SYSTEM 输入工作线程不可用".into()))?;
+            let (rtx, rrx) = mpsc::sync_channel(1);
+            tx.send(DirectSysCmd::SendItems { items, reply: rtx })
+                .map_err(|_| RdError::Input("SYSTEM 输入工作线程已退出".into()))?;
+            rrx.recv_timeout(Duration::from_secs(2))
+                .map_err(|_| RdError::Input("SYSTEM 输入工作线程响应超时".into()))?
+        }
+
+        pub fn virtual_desktop(&self) -> DesktopRect {
+            if let Some(tx) = &self.tx {
+                let (rtx, rrx) = mpsc::sync_channel(1);
+                if tx.send(DirectSysCmd::VirtualDesktop { reply: rtx }).is_ok() {
+                    if let Ok(rect) = rrx.recv_timeout(Duration::from_millis(500)) {
+                        return rect;
+                    }
+                }
+            }
+            DesktopRect {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            }
+        }
+
+        pub fn lock_workstation(&self) -> Result<()> {
+            let tx = self
+                .tx
+                .as_ref()
+                .ok_or_else(|| RdError::Input("SYSTEM 输入工作线程不可用".into()))?;
+            let (rtx, rrx) = mpsc::sync_channel(1);
+            tx.send(DirectSysCmd::LockWorkstation { reply: rtx })
+                .map_err(|_| RdError::Input("SYSTEM 输入工作线程已退出".into()))?;
+            rrx.recv_timeout(Duration::from_secs(2))
+                .map_err(|_| RdError::Input("SYSTEM 锁屏请求超时".into()))?
+        }
+
+        pub fn wake_display(&self) -> Result<()> {
+            let tx = self
+                .tx
+                .as_ref()
+                .ok_or_else(|| RdError::Input("SYSTEM 输入工作线程不可用".into()))?;
+            let (rtx, rrx) = mpsc::sync_channel(1);
+            tx.send(DirectSysCmd::WakeDisplay { reply: rtx })
+                .map_err(|_| RdError::Input("SYSTEM 输入工作线程已退出".into()))?;
+            rrx.recv_timeout(Duration::from_secs(2))
+                .map_err(|_| RdError::Input("SYSTEM 唤醒显示请求超时".into()))?
+        }
+    }
+
+    impl Drop for DirectSystemInputWorker {
+        fn drop(&mut self) {
+            if let Some(tx) = self.tx.take() {
+                let _ = tx.send(DirectSysCmd::Shutdown);
+            }
+            if let Some(h) = self.worker.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
     enum InputWorkerCmd {
         SendInputs {
             inputs: Vec<INPUT>,
@@ -38,6 +285,9 @@ mod imp {
             reply: mpsc::SyncSender<DesktopRect>,
         },
         LockWorkstation {
+            reply: mpsc::SyncSender<Result<()>>,
+        },
+        SendSas {
             reply: mpsc::SyncSender<Result<()>>,
         },
         Shutdown,
@@ -68,9 +318,38 @@ mod imp {
             }
         }
 
+        fn ensure_helper_client<'a>(
+            helper: &'a mut Option<SystemHelperClient>,
+            last_probe: &mut Instant,
+            force_probe: bool,
+        ) -> Option<&'a mut SystemHelperClient> {
+            if is_running_as_system() {
+                return None;
+            }
+            if helper.is_none()
+                && (force_probe || last_probe.elapsed() >= Duration::from_secs(2))
+            {
+                *last_probe = Instant::now();
+                match SystemHelperClient::connect(120) {
+                    Ok(c) => {
+                        info!("WindowsInputInjector connected to SYSTEM helper service");
+                        *helper = Some(c);
+                    }
+                    Err(e) => {
+                        debug!(error = %e, "SYSTEM helper service not connected for input");
+                    }
+                }
+            }
+            helper.as_mut()
+        }
+
         fn worker_loop(rx: mpsc::Receiver<InputWorkerCmd>) {
             let _dpi = ThreadDpiGuard::enter_per_monitor_v2();
-            attach_active_input_desktop();
+            let _ = attach_active_input_desktop_if_changed(true);
+
+            let mut helper: Option<SystemHelperClient> = None;
+            let mut last_helper_probe = Instant::now() - Duration::from_secs(10);
+            let _ = Self::ensure_helper_client(&mut helper, &mut last_helper_probe, true);
 
             let mut last_fg_hwnd: isize = 0;
             let mut last_uipi_check = Instant::now() - Duration::from_secs(5);
@@ -83,9 +362,11 @@ mod imp {
                         check_uipi,
                         reply,
                     } => {
-                        let res = Self::exec_send_inputs(
+                        let res = Self::exec_send_inputs_with_helper(
                             &inputs,
                             check_uipi,
+                            &mut helper,
+                            &mut last_helper_probe,
                             &mut last_fg_hwnd,
                             &mut last_uipi_check,
                             &mut cached_uipi_reason,
@@ -93,24 +374,152 @@ mod imp {
                         let _ = reply.send(res);
                     }
                     InputWorkerCmd::VirtualDesktop { reply } => {
-                        let rect = unsafe {
-                            DesktopRect {
-                                x: GetSystemMetrics(SM_XVIRTUALSCREEN),
-                                y: GetSystemMetrics(SM_YVIRTUALSCREEN),
-                                width: GetSystemMetrics(SM_CXVIRTUALSCREEN),
-                                height: GetSystemMetrics(SM_CYVIRTUALSCREEN),
+                        let rect = if let Some(client) =
+                            Self::ensure_helper_client(&mut helper, &mut last_helper_probe, false)
+                        {
+                            match client.request_with_timeout(&HelperRequest::GetVirtualDesktop, 400)
+                            {
+                                Ok(HelperResponse::VirtualDesktop {
+                                    x,
+                                    y,
+                                    width,
+                                    height,
+                                }) if width > 0 && height > 0 => DesktopRect {
+                                    x,
+                                    y,
+                                    width,
+                                    height,
+                                },
+                                Err(_) => {
+                                    helper = None;
+                                    Self::local_virtual_desktop()
+                                }
+                                _ => Self::local_virtual_desktop(),
                             }
+                        } else {
+                            Self::local_virtual_desktop()
                         };
                         let _ = reply.send(rect);
                     }
                     InputWorkerCmd::LockWorkstation { reply } => {
-                        let res = unsafe { LockWorkStation() }
-                            .map_err(|e| RdError::Input(format!("LockWorkStation 失败: {e}")));
+                        let res = if let Some(client) =
+                            Self::ensure_helper_client(&mut helper, &mut last_helper_probe, true)
+                        {
+                            match client.request_with_timeout(&HelperRequest::LockWorkstation, 1500)
+                            {
+                                Ok(HelperResponse::Ok) => Ok(()),
+                                Ok(HelperResponse::Error { message }) => {
+                                    Err(RdError::Input(message))
+                                }
+                                _ => {
+                                    helper = None;
+                                    unsafe { LockWorkStation() }.map_err(|e| {
+                                        RdError::Input(format!("LockWorkStation 失败: {e}"))
+                                    })
+                                }
+                            }
+                        } else {
+                            unsafe { LockWorkStation() }
+                                .map_err(|e| RdError::Input(format!("LockWorkStation 失败: {e}")))
+                        };
+                        let _ = reply.send(res);
+                    }
+                    InputWorkerCmd::SendSas { reply } => {
+                        let res = if is_running_as_system() {
+                            request_service_send_sas()
+                                .map_err(|e| RdError::Input(format!("SendSAS 失败: {e}")))
+                        } else if let Some(client) =
+                            Self::ensure_helper_client(&mut helper, &mut last_helper_probe, true)
+                        {
+                            match client.request_with_timeout(&HelperRequest::SendSas, 2000) {
+                                Ok(HelperResponse::Ok) => Ok(()),
+                                Ok(HelperResponse::Error { message }) => {
+                                    Err(RdError::Input(message))
+                                }
+                                Err(e) => {
+                                    helper = None;
+                                    Err(RdError::Input(format!("调用系统服务发送 Ctrl+Alt+Del 失败: {e}")))
+                                }
+                                _ => Err(RdError::Input("发送 Ctrl+Alt+Del 返回异常响应".into())),
+                            }
+                        } else {
+                            Err(RdError::Input(
+                                "发送 Ctrl+Alt+Del 需要被控端启用「系统权限服务」（LocalSystem）。请在被控端主页或安全中心点击「一键启用系统权限服务」。".into(),
+                            ))
+                        };
                         let _ = reply.send(res);
                     }
                     InputWorkerCmd::Shutdown => break,
                 }
             }
+        }
+
+        fn local_virtual_desktop() -> DesktopRect {
+            unsafe {
+                DesktopRect {
+                    x: GetSystemMetrics(SM_XVIRTUALSCREEN),
+                    y: GetSystemMetrics(SM_YVIRTUALSCREEN),
+                    width: GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                    height: GetSystemMetrics(SM_CYVIRTUALSCREEN),
+                }
+            }
+        }
+
+        fn exec_send_inputs_with_helper(
+            inputs: &[INPUT],
+            check_uipi: bool,
+            helper: &mut Option<SystemHelperClient>,
+            last_helper_probe: &mut Instant,
+            last_fg_hwnd: &mut isize,
+            last_uipi_check: &mut Instant,
+            cached_uipi_reason: &mut Option<String>,
+        ) -> Result<()> {
+            if inputs.is_empty() {
+                return Ok(());
+            }
+
+            // Route through the LocalSystem active-session helper whenever connected.
+            // This bypasses UIPI cleanly and injects directly into Winlogon (Lock Screen / Login
+            // password field / UAC) even when the Tauri UI runs with standard privileges.
+            if let Some(client) = Self::ensure_helper_client(helper, last_helper_probe, false) {
+                let items = helper_items_from_inputs(inputs);
+                match client.request_with_timeout(&HelperRequest::SendInputs { items }, 1500) {
+                    Ok(HelperResponse::Ok) => return Ok(()),
+                    Ok(HelperResponse::Error { message }) => {
+                        warn!(error = %message, "SYSTEM helper input execution returned error");
+                        return Err(RdError::Input(message));
+                    }
+                    Ok(_) => return Ok(()),
+                    Err(e) => {
+                        warn!(error = %e, "SYSTEM helper input pipe dropped; falling back / reconnecting");
+                        *helper = None;
+                    }
+                }
+            }
+
+            let local_res = Self::exec_send_inputs(
+                inputs,
+                check_uipi,
+                last_fg_hwnd,
+                last_uipi_check,
+                cached_uipi_reason,
+            );
+            if local_res.is_ok() {
+                return Ok(());
+            }
+
+            // On failure (e.g. just switched to Lock Screen / UAC), immediately probe the SYSTEM helper
+            // once in case the service was started after this session began.
+            if let Some(client) = Self::ensure_helper_client(helper, last_helper_probe, true) {
+                let items = helper_items_from_inputs(inputs);
+                if let Ok(HelperResponse::Ok) =
+                    client.request_with_timeout(&HelperRequest::SendInputs { items }, 1500)
+                {
+                    return Ok(());
+                }
+            }
+
+            local_res
         }
 
         fn exec_send_inputs(
@@ -144,7 +553,7 @@ mod imp {
             }
 
             // Retry once after re-attaching the dedicated OS input thread to the active input desktop
-            attach_active_input_desktop();
+            let _ = attach_active_input_desktop_if_changed(true);
             let retry = unsafe { SendInput(inputs, size_of::<INPUT>() as i32) };
             if retry > 0 {
                 if check_uipi {
@@ -160,6 +569,11 @@ mod imp {
                 return Err(RdError::Input(reason));
             }
             let err = unsafe { GetLastError() };
+            if is_secure_desktop_likely_active() {
+                return Err(RdError::Input(format!(
+                    "SendInput 返回 0 (last_error={err:?})，被控端当前正处于 Windows 锁屏/登录密码界面或 UAC 安全桌面 (Winlogon)，普通管理员权限无法跨桌面注入。请在被控端启用「系统权限服务」以支持锁屏画面显示与密码输入"
+                )));
+            }
             if rd_platform_windows::sysinfo::is_process_elevated() {
                 Err(RdError::Input(format!(
                     "SendInput 返回 0 (last_error={err:?})，被控端已为管理员权限，可能处于安全桌面/锁屏/受保护进程或被安全策略拦截"
@@ -464,6 +878,19 @@ mod imp {
                         }
                     }
                 }
+                SystemShortcut::CtrlAltDel => {
+                    if let Some(tx) = &self.tx {
+                        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+                        tx.send(InputWorkerCmd::SendSas { reply: reply_tx })
+                            .map_err(|_| RdError::Input("输入注入工作线程已退出".into()))?;
+                        reply_rx
+                            .recv_timeout(Duration::from_secs(3))
+                            .map_err(|_| RdError::Input("等待 Ctrl+Alt+Del (SendSAS) 响应超时".into()))??;
+                    } else {
+                        request_service_send_sas()
+                            .map_err(|e| RdError::Input(format!("SendSAS 失败: {e}")))?;
+                    }
+                }
             }
             Ok(())
         }
@@ -529,6 +956,6 @@ mod imp {
 }
 
 #[cfg(target_os = "windows")]
-pub use imp::WindowsInputInjector;
+pub use imp::{DirectSystemInputWorker, WindowsInputInjector};
 #[cfg(not(target_os = "windows"))]
 pub use imp::StubInputInjector;

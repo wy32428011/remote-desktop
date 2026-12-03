@@ -1,12 +1,28 @@
 //! Windows DXGI Desktop Duplication capturer with multi-adapter support,
 //! active-desktop/DPI attachment, rotation tracking, GPU HDR->SDR tone-mapping, and GDI fallback.
 
+#[cfg(target_os = "windows")]
 use rd_core::{monotonic_us, DisplayInfo, DisplayRotation};
-use rd_platform_windows::dpi::{attach_active_input_desktop, ThreadDpiGuard};
+#[cfg(target_os = "windows")]
+use rd_platform_windows::dpi::{
+    active_input_desktop_name, attach_active_input_desktop_if_changed,
+    current_thread_desktop_name, is_running_as_system, is_secure_desktop_likely_active,
+    wake_display_if_asleep, DesktopAttachOutcome, ThreadDpiGuard,
+};
+#[cfg(target_os = "windows")]
+use rd_platform_windows::system_service::{
+    HelperRequest, HelperResponse, ShmFrameReader, SystemHelperClient,
+};
+#[cfg(target_os = "windows")]
 use std::mem::size_of;
+#[cfg(target_os = "windows")]
 use std::ptr;
+#[cfg(target_os = "windows")]
+use std::time::{Duration, Instant};
+#[cfg(target_os = "windows")]
 use tracing::{debug, info, warn};
 
+#[cfg(target_os = "windows")]
 use crate::{CaptureError, CaptureResult, CapturedFrame, FrameSurface, ScreenCapture};
 
 #[cfg(target_os = "windows")]
@@ -24,10 +40,11 @@ mod imp {
         D3D11CreateDevice, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader,
         ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D,
         ID3D11VertexShader, D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_RENDER_TARGET,
-        D3D11_BIND_SHADER_RESOURCE, D3D11_BUFFER_DESC, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-        D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_FILTER_MIN_MAG_MIP_POINT, D3D11_SAMPLER_DESC,
-        D3D11_SDK_VERSION, D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC,
-        D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DEFAULT, D3D11_VIEWPORT,
+        D3D11_BIND_SHADER_RESOURCE, D3D11_BUFFER_DESC, D3D11_CPU_ACCESS_READ,
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+        D3D11_FILTER_MIN_MAG_MIP_POINT, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
+        D3D11_SAMPLER_DESC, D3D11_SDK_VERSION, D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC,
+        D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11_VIEWPORT,
     };
     use windows::Win32::Graphics::Dxgi::Common::{
         DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
@@ -46,6 +63,10 @@ mod imp {
         BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EnumDisplaySettingsW,
         GetDC, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DEVMODEW,
         DIB_RGB_COLORS, ENUM_CURRENT_SETTINGS, HBITMAP, HDC, HGDIOBJ, SRCCOPY,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DrawIconEx, GetCursorInfo, GetIconInfo, CURSORINFO, CURSOR_SHOWING, DI_NORMAL, HICON,
+        ICONINFO,
     };
 
     struct OutputEntry {
@@ -757,6 +778,8 @@ mod imp {
         stride: u32,
         byte_len: usize,
         last_hash: Option<u64>,
+        last_desktop_check: Instant,
+        last_dxgi_retry: Instant,
     }
     unsafe impl Send for GdiSession {}
     impl Drop for GdiSession {
@@ -771,9 +794,56 @@ mod imp {
         }
     }
 
+    struct SystemHelperSession {
+        info: DisplayInfo,
+        client: SystemHelperClient,
+        shm: ShmFrameReader,
+        entered_at: Instant,
+        last_default_check: Instant,
+    }
+    unsafe impl Send for SystemHelperSession {}
+    impl Drop for SystemHelperSession {
+        fn drop(&mut self) {
+            let _ = self.client.request_with_timeout(&HelperRequest::CaptureStop, 400);
+        }
+    }
+
     enum CaptureBackend {
         Dxgi(DxgiSession),
         Gdi(GdiSession),
+        SystemHelper(SystemHelperSession),
+    }
+
+    /// Draws the live OS cursor onto a GDI memory DC so Lock Screen / Login Screen / GDI fallback
+    /// captures always show a visible pointer for clicking password fields.
+    unsafe fn draw_cursor_onto_dc(mem_dc: HDC, info: &DisplayInfo) {
+        let mut ci = CURSORINFO {
+            cbSize: size_of::<CURSORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetCursorInfo(&mut ci).is_err()
+            || (ci.flags.0 & CURSOR_SHOWING.0) == 0
+            || ci.hCursor.is_invalid()
+        {
+            return;
+        }
+        let hicon = HICON(ci.hCursor.0);
+        let mut hot_x = 0i32;
+        let mut hot_y = 0i32;
+        let mut ii = ICONINFO::default();
+        if GetIconInfo(hicon, &mut ii).is_ok() {
+            hot_x = ii.xHotspot as i32;
+            hot_y = ii.yHotspot as i32;
+            if !ii.hbmMask.is_invalid() {
+                let _ = DeleteObject(ii.hbmMask.into());
+            }
+            if !ii.hbmColor.is_invalid() {
+                let _ = DeleteObject(ii.hbmColor.into());
+            }
+        }
+        let x = ci.ptScreenPos.x - info.x - hot_x;
+        let y = ci.ptScreenPos.y - info.y - hot_y;
+        let _ = DrawIconEx(mem_dc, x, y, hicon, 0, 0, 0, None, DI_NORMAL);
     }
 
     fn create_d3d11_device_for_adapter(
@@ -887,7 +957,68 @@ mod imp {
             stride,
             byte_len,
             last_hash: None,
+            last_desktop_check: Instant::now(),
+            last_dxgi_retry: Instant::now(),
         })
+    }
+
+    fn open_system_helper_session(
+        target_id: Option<&str>,
+    ) -> CaptureResult<(DisplayInfo, CaptureBackend)> {
+        let mut client = SystemHelperClient::connect(500).map_err(|e| {
+            warn!(error = %e, "SYSTEM helper service unavailable for secure desktop capture");
+            CaptureError::ProtectedOrLocked
+        })?;
+        let _ = client.request_with_timeout(&HelperRequest::WakeDisplay, 500);
+        let resp = client
+            .request_with_timeout(
+                &HelperRequest::CaptureStart {
+                    display_id: target_id.map(str::to_string),
+                },
+                3000,
+            )
+            .map_err(|e| {
+                warn!(error = %e, "SYSTEM helper CaptureStart IPC failed");
+                CaptureError::ProtectedOrLocked
+            })?;
+        match resp {
+            HelperResponse::CaptureStarted {
+                shm_name,
+                shm_size,
+                display: disp,
+                desktop_name,
+            } => {
+                let shm = ShmFrameReader::open(&shm_name, shm_size as usize).map_err(|e| {
+                    CaptureError::Backend(format!("映射系统助手共享内存帧失败: {e}"))
+                })?;
+                info!(
+                    display = %disp.id,
+                    width = disp.width,
+                    height = disp.height,
+                    desktop = %desktop_name,
+                    "switched screen capture to SYSTEM helper for secure desktop"
+                );
+                let now = Instant::now();
+                Ok((
+                    disp.clone(),
+                    CaptureBackend::SystemHelper(SystemHelperSession {
+                        info: disp,
+                        client,
+                        shm,
+                        entered_at: now,
+                        last_default_check: now,
+                    }),
+                ))
+            }
+            HelperResponse::Error { message } => {
+                warn!(error = %message, "SYSTEM helper refused CaptureStart");
+                Err(CaptureError::ProtectedOrLocked)
+            }
+            other => {
+                warn!(resp = ?other, "unexpected SYSTEM helper CaptureStart response");
+                Err(CaptureError::ProtectedOrLocked)
+            }
+        }
     }
 
     fn capture_gdi_snapshot(info: &DisplayInfo) -> CaptureResult<CapturedFrame> {
@@ -949,6 +1080,7 @@ mod imp {
         let res = if blt_res.is_err() {
             Err(CaptureError::ProtectedOrLocked)
         } else {
+            unsafe { draw_cursor_onto_dc(mem_dc, info) };
             let pixels = unsafe { std::slice::from_raw_parts(bits_ptr_void as *const u8, byte_len) };
             Ok(CapturedFrame {
                 width: info.width,
@@ -971,8 +1103,19 @@ mod imp {
         res
     }
 
-    fn open_capture_backend(target_id: Option<&str>) -> CaptureResult<(DisplayInfo, CaptureBackend)> {
-        attach_active_input_desktop();
+    fn open_capture_backend(
+        target_id: Option<&str>,
+        allow_system_helper: bool,
+    ) -> CaptureResult<(DisplayInfo, CaptureBackend)> {
+        let attach_outcome = attach_active_input_desktop_if_changed(true);
+        let running_as_system = is_running_as_system();
+        if matches!(attach_outcome, DesktopAttachOutcome::AccessDenied) && !running_as_system {
+            if allow_system_helper {
+                return open_system_helper_session(target_id);
+            }
+            return Err(CaptureError::ProtectedOrLocked);
+        }
+
         let _dpi = ThreadDpiGuard::enter_per_monitor_v2();
         let entries = enumerate_outputs_internal()?;
         if entries.is_empty() {
@@ -1043,6 +1186,8 @@ mod imp {
                     height = info.height,
                     refresh_hz = info.refresh_hz,
                     rotation = ?info.rotation,
+                    desktop = ?attach_outcome.desktop_name(),
+                    as_system = running_as_system,
                     cursor_overlay = cursor_overlay.is_some(),
                     "DXGI Desktop Duplication initialized"
                 );
@@ -1063,10 +1208,35 @@ mod imp {
                 ))
             }
             Err(err) if err.code() == DXGI_ERROR_ACCESS_DENIED => {
-                warn!("DXGI access denied (lock screen or protected desktop); using GDI fallback");
+                if !running_as_system {
+                    if allow_system_helper {
+                        if let Ok(helper_session) = open_system_helper_session(target_id) {
+                            return Ok(helper_session);
+                        }
+                    }
+                    if is_secure_desktop_likely_active() {
+                        warn!(
+                            "DXGI access denied on secure desktop (Winlogon/UAC) and SYSTEM helper unavailable"
+                        );
+                        return Err(CaptureError::ProtectedOrLocked);
+                    }
+                }
+                warn!(
+                    desktop = ?attach_outcome.desktop_name(),
+                    as_system = running_as_system,
+                    "DXGI access denied; using active-desktop GDI fallback with cursor"
+                );
                 Ok((info.clone(), CaptureBackend::Gdi(open_gdi_session(info)?)))
             }
             Err(err) => {
+                if !running_as_system && is_secure_desktop_likely_active() {
+                    if allow_system_helper {
+                        if let Ok(helper_session) = open_system_helper_session(target_id) {
+                            return Ok(helper_session);
+                        }
+                    }
+                    return Err(CaptureError::ProtectedOrLocked);
+                }
                 warn!(error = %err, "DXGI DuplicateOutput failed; falling back to GDI");
                 Ok((info.clone(), CaptureBackend::Gdi(open_gdi_session(info)?)))
             }
@@ -1087,13 +1257,32 @@ mod imp {
         target_id: Option<String>,
         active_info: DisplayInfo,
         backend: Option<CaptureBackend>,
+        allow_system_helper: bool,
     }
 
     impl DxgiCapture {
         pub fn new(target_id: Option<String>) -> Self {
-            Self {
-                target_id,
-                active_info: DisplayInfo {
+            Self::new_with_options(target_id, !is_running_as_system())
+        }
+
+        pub fn new_for_system_helper(target_id: Option<String>) -> Self {
+            Self::new_with_options(target_id, false)
+        }
+
+        fn new_with_options(target_id: Option<String>, allow_system_helper: bool) -> Self {
+            let initial_info = enumerate_displays()
+                .ok()
+                .and_then(|list| {
+                    if let Some(ref tid) = target_id {
+                        list.iter()
+                            .find(|d| d.id == *tid || d.numeric_id.to_string() == *tid)
+                            .cloned()
+                    } else {
+                        list.iter().find(|d| d.is_primary).cloned()
+                    }
+                    .or_else(|| list.into_iter().next())
+                })
+                .unwrap_or(DisplayInfo {
                     id: "display-0".into(),
                     numeric_id: 0,
                     name: "Primary".into(),
@@ -1106,25 +1295,34 @@ mod imp {
                     rotation: DisplayRotation::Deg0,
                     is_primary: true,
                     scale_factor: 1.0,
-                },
+                });
+            Self {
+                target_id,
+                active_info: initial_info,
                 backend: None,
+                allow_system_helper,
             }
         }
 
         fn rebuild(&mut self) -> CaptureResult<()> {
             self.backend = None;
-            let (info, backend) = open_capture_backend(self.target_id.as_deref())?;
+            let (info, backend) =
+                open_capture_backend(self.target_id.as_deref(), self.allow_system_helper)?;
             self.active_info = info;
             self.backend = Some(backend);
             Ok(())
         }
 
-        fn capture_timeout(&mut self, timeout_ms: u32) -> CaptureResult<Option<CapturedFrame>> {
+        fn capture_timeout(
+            &mut self,
+            timeout_ms: u32,
+            force_helper: bool,
+        ) -> CaptureResult<Option<CapturedFrame>> {
             if self.backend.is_none() {
                 self.rebuild()?;
             }
 
-            let mut need_rebuild = false;
+            let mut drop_backend = false;
             let mut fallback_gdi_info: Option<DisplayInfo> = None;
 
             let res = match self.backend.as_mut().unwrap() {
@@ -1190,7 +1388,7 @@ mod imp {
                                 unsafe { acquired.GetDesc(&mut src_desc) };
 
                                 if src_desc.Width != session.info.width || src_desc.Height != session.info.height {
-                                    need_rebuild = true;
+                                    drop_backend = true;
                                     Err(CaptureError::ResolutionChanged)
                                 } else {
                                     let mut dirty_area_ratio = if !session.sent_first_frame { 1.0f32 } else { 0.0f32 };
@@ -1293,61 +1491,184 @@ mod imp {
                             if e.code() == DXGI_ERROR_ACCESS_LOST
                                 || e.code() == DXGI_ERROR_INVALID_CALL =>
                         {
-                            need_rebuild = true;
+                            drop_backend = true;
                             Err(CaptureError::AccessLost)
                         }
                         Err(e)
                             if e.code() == DXGI_ERROR_DEVICE_REMOVED
                                 || e.code() == DXGI_ERROR_DEVICE_RESET =>
                         {
-                            need_rebuild = true;
+                            drop_backend = true;
                             Err(CaptureError::DeviceReset)
                         }
                         Err(e) => Err(CaptureError::Backend(format!("AcquireNextFrame 失败: {e}"))),
                     }
                 }
                 CaptureBackend::Gdi(session) => {
+                    // Track desktop transitions (Default <-> Winlogon) and periodically retry GPU DXGI upgrade.
+                    if session.last_desktop_check.elapsed() >= Duration::from_millis(200) {
+                        session.last_desktop_check = Instant::now();
+                        match attach_active_input_desktop_if_changed(false) {
+                            DesktopAttachOutcome::Switched(name) => {
+                                info!(desktop = %name, "active input desktop changed while in GDI mode; rebuilding capture");
+                                self.backend = None;
+                                return Err(CaptureError::AccessLost);
+                            }
+                            DesktopAttachOutcome::AccessDenied if !is_running_as_system() => {
+                                self.backend = None;
+                                return Err(CaptureError::AccessLost);
+                            }
+                            _ => {}
+                        }
+                    }
+                    if session.last_dxgi_retry.elapsed() >= Duration::from_millis(1500) {
+                        session.last_dxgi_retry = Instant::now();
+                        self.backend = None;
+                        return Err(CaptureError::AccessLost);
+                    }
+
                     let _dpi = ThreadDpiGuard::enter_per_monitor_v2();
                     let screen_dc = unsafe { GetDC(None) };
                     if screen_dc.is_invalid() {
-                        return Err(CaptureError::ProtectedOrLocked);
-                    }
-                    let blt = unsafe {
-                        BitBlt(
-                            session.mem_dc,
-                            0,
-                            0,
-                            session.info.width as i32,
-                            session.info.height as i32,
-                            Some(screen_dc),
-                            session.info.x,
-                            session.info.y,
-                            SRCCOPY,
-                        )
-                    };
-                    unsafe { ReleaseDC(None, screen_dc) };
-                    if blt.is_err() {
-                        return Err(CaptureError::ProtectedOrLocked);
-                    }
-                    let pixels = unsafe {
-                        std::slice::from_raw_parts(session.bits_ptr, session.byte_len)
-                    };
-                    let h = sample_frame_hash(pixels);
-                    if session.last_hash == Some(h) {
-                        Ok(None)
+                        drop_backend = true;
+                        Err(CaptureError::ProtectedOrLocked)
                     } else {
-                        session.last_hash = Some(h);
-                        Ok(Some(CapturedFrame {
-                            width: session.info.width,
-                            height: session.info.height,
-                            timestamp_us: monotonic_us(),
-                            display_numeric_id: session.info.numeric_id,
-                            dirty_area_ratio: 1.0,
-                            surface: FrameSurface::CpuBgra {
-                                data: pixels.to_vec(),
-                                stride: session.stride,
-                            },
-                        }))
+                        let blt = unsafe {
+                            BitBlt(
+                                session.mem_dc,
+                                0,
+                                0,
+                                session.info.width as i32,
+                                session.info.height as i32,
+                                Some(screen_dc),
+                                session.info.x,
+                                session.info.y,
+                                SRCCOPY,
+                            )
+                        };
+                        unsafe { ReleaseDC(None, screen_dc) };
+                        if blt.is_err() {
+                            drop_backend = true;
+                            Err(CaptureError::ProtectedOrLocked)
+                        } else {
+                            unsafe { draw_cursor_onto_dc(session.mem_dc, &session.info) };
+                            let pixels = unsafe {
+                                std::slice::from_raw_parts(session.bits_ptr, session.byte_len)
+                            };
+                            let h = sample_frame_hash(pixels);
+                            if !force_helper && session.last_hash == Some(h) {
+                                Ok(None)
+                            } else {
+                                session.last_hash = Some(h);
+                                Ok(Some(CapturedFrame {
+                                    width: session.info.width,
+                                    height: session.info.height,
+                                    timestamp_us: monotonic_us(),
+                                    display_numeric_id: session.info.numeric_id,
+                                    dirty_area_ratio: 1.0,
+                                    surface: FrameSurface::CpuBgra {
+                                        data: pixels.to_vec(),
+                                        stride: session.stride,
+                                    },
+                                }))
+                            }
+                        }
+                    }
+                }
+                CaptureBackend::SystemHelper(session) => {
+                    // Once Windows unlocks back to `Default`, return smoothly to in-process zero-copy GPU DXGI.
+                    if session.entered_at.elapsed() >= Duration::from_millis(600)
+                        && session.last_default_check.elapsed() >= Duration::from_millis(400)
+                    {
+                        session.last_default_check = Instant::now();
+                        if !is_secure_desktop_likely_active() {
+                            info!("Windows returned to Default desktop; switching back to in-process GPU DXGI");
+                            self.backend = None;
+                            return Err(CaptureError::AccessLost);
+                        }
+                    }
+
+                    let resp = session.client.request_with_timeout(
+                        &HelperRequest::CaptureFrame {
+                            force: force_helper,
+                            timeout_ms,
+                        },
+                        2500,
+                    );
+                    match resp {
+                        Ok(HelperResponse::CaptureFrameResult {
+                            has_frame,
+                            desktop_is_default,
+                            desktop_name: _,
+                            width,
+                            height,
+                            stride,
+                            timestamp_us,
+                            display_numeric_id,
+                            dirty_area_ratio,
+                            shm_name,
+                            shm_size,
+                        }) => {
+                            if let Some(new_name) = shm_name {
+                                if new_name != session.shm.name()
+                                    || shm_size as usize != session.shm.size()
+                                {
+                                    match ShmFrameReader::open(&new_name, shm_size as usize) {
+                                        Ok(reader) => {
+                                            session.shm = reader;
+                                            session.info.width = width;
+                                            session.info.height = height;
+                                            self.active_info.width = width;
+                                            self.active_info.height = height;
+                                        }
+                                        Err(e) => {
+                                            warn!(error = %e, "failed remapping helper SHM");
+                                            self.backend = None;
+                                            return Err(CaptureError::AccessLost);
+                                        }
+                                    }
+                                }
+                            }
+                            if desktop_is_default
+                                && session.entered_at.elapsed() >= Duration::from_millis(600)
+                                && !is_secure_desktop_likely_active()
+                            {
+                                info!("SYSTEM helper confirmed Default desktop active; resuming in-process GPU DXGI");
+                                self.backend = None;
+                                return Err(CaptureError::AccessLost);
+                            }
+                            if !has_frame {
+                                Ok(None)
+                            } else {
+                                let byte_len = (stride as usize).saturating_mul(height as usize);
+                                match session.shm.copy_prefix(byte_len) {
+                                    Ok(data) => Ok(Some(CapturedFrame {
+                                        width,
+                                        height,
+                                        timestamp_us,
+                                        display_numeric_id,
+                                        dirty_area_ratio,
+                                        surface: FrameSurface::CpuBgra { data, stride },
+                                    })),
+                                    Err(e) => {
+                                        warn!(error = %e, "reading frame from SYSTEM helper SHM failed");
+                                        drop_backend = true;
+                                        Err(CaptureError::AccessLost)
+                                    }
+                                }
+                            }
+                        }
+                        Ok(HelperResponse::Error { message }) => {
+                            warn!(error = %message, "SYSTEM helper capture frame error");
+                            drop_backend = true;
+                            Err(CaptureError::AccessLost)
+                        }
+                        Ok(_) => Ok(None),
+                        Err(e) => {
+                            warn!(error = %e, "SYSTEM helper pipe capture error");
+                            drop_backend = true;
+                            Err(CaptureError::AccessLost)
+                        }
                     }
                 }
             };
@@ -1356,8 +1677,8 @@ mod imp {
                 self.backend = Some(CaptureBackend::Gdi(open_gdi_session(info)?));
                 return self.capture_forced();
             }
-            if need_rebuild {
-                let _ = self.rebuild();
+            if drop_backend {
+                self.backend = None;
             }
             res
         }
@@ -1369,11 +1690,11 @@ mod imp {
         }
 
         fn capture_frame(&mut self) -> CaptureResult<Option<CapturedFrame>> {
-            self.capture_timeout(8)
+            self.capture_timeout(8, false)
         }
 
         fn capture_forced(&mut self) -> CaptureResult<Option<CapturedFrame>> {
-            if let Ok(Some(f)) = self.capture_timeout(2) {
+            if let Ok(Some(f)) = self.capture_timeout(2, true) {
                 return Ok(Some(f));
             }
             if self.backend.is_none() {
@@ -1400,8 +1721,9 @@ mod imp {
                 }
                 Some(CaptureBackend::Gdi(session)) => {
                     session.last_hash = None;
-                    self.capture_timeout(2)
+                    self.capture_timeout(2, true)
                 }
+                Some(CaptureBackend::SystemHelper(_)) => self.capture_timeout(8, true),
                 None => Ok(None),
             }
         }
@@ -1424,10 +1746,195 @@ mod imp {
             debug!("DXGI capture stopped and GPU duplication resources released");
         }
     }
+
+    /// Capture engine used inside the `NT AUTHORITY\SYSTEM` active-console-session helper process.
+    /// Captures any active desktop (`Winlogon`, `Default`, UAC) via DXGI (with GPU cursor + reusable
+    /// staging readback) or GDI (with cursor overlay) and writes BGRA pixels directly into caller-provided
+    /// shared memory without intermediate frame allocations.
+    pub struct SystemHelperCaptureEngine {
+        capture: DxgiCapture,
+        staging: Option<(usize, u32, u32, ID3D11Texture2D)>,
+    }
+    unsafe impl Send for SystemHelperCaptureEngine {}
+
+    pub struct HelperCapturedFrameMeta {
+        pub width: u32,
+        pub height: u32,
+        pub stride: u32,
+        pub timestamp_us: u64,
+        pub display_numeric_id: u32,
+        pub dirty_area_ratio: f32,
+        pub desktop_name: String,
+        pub desktop_is_default: bool,
+    }
+
+    impl SystemHelperCaptureEngine {
+        pub fn start(display_id: Option<String>) -> CaptureResult<(Self, DisplayInfo, String)> {
+            wake_display_if_asleep();
+            let mut capture = DxgiCapture::new_for_system_helper(display_id);
+            capture.initialize()?;
+            let disp = capture.active_display();
+            let desktop = current_thread_desktop_name()
+                .or_else(|| active_input_desktop_name().ok())
+                .unwrap_or_else(|| "Unknown".to_string());
+            Ok((
+                Self {
+                    capture,
+                    staging: None,
+                },
+                disp,
+                desktop,
+            ))
+        }
+
+        pub fn active_display(&self) -> DisplayInfo {
+            self.capture.active_display()
+        }
+
+        pub fn switch_display(&mut self, display_id: &str) -> CaptureResult<DisplayInfo> {
+            self.staging = None;
+            self.capture.switch_display(display_id)?;
+            Ok(self.capture.active_display())
+        }
+
+        pub fn current_desktop_name(&self) -> String {
+            current_thread_desktop_name()
+                .or_else(|| active_input_desktop_name().ok())
+                .unwrap_or_else(|| "Unknown".to_string())
+        }
+
+        fn ensure_staging_copy(
+            staging: &mut Option<(usize, u32, u32, ID3D11Texture2D)>,
+            device: &ID3D11Device,
+            context: &ID3D11DeviceContext,
+            texture: &ID3D11Texture2D,
+            width: u32,
+            height: u32,
+            dst_bgra: &mut [u8],
+        ) -> CaptureResult<u32> {
+            let dev_ptr = device.as_raw() as usize;
+            let need_new = match staging {
+                Some((p, w, h, _)) => *p != dev_ptr || *w != width || *h != height,
+                None => true,
+            };
+            if need_new {
+                let desc = D3D11_TEXTURE2D_DESC {
+                    Width: width,
+                    Height: height,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Usage: D3D11_USAGE_STAGING,
+                    BindFlags: 0,
+                    CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                    MiscFlags: 0,
+                };
+                let mut tex = None;
+                unsafe {
+                    device
+                        .CreateTexture2D(&desc, None, Some(&mut tex))
+                        .map_err(|e| CaptureError::Backend(format!("CreateTexture2D(staging) 失败: {e}")))?;
+                }
+                let tex = tex.ok_or_else(|| CaptureError::Backend("staging 纹理为空".into()))?;
+                *staging = Some((dev_ptr, width, height, tex));
+            }
+            let st_tex = &staging.as_ref().unwrap().3;
+            let dst_stride = width * 4;
+            let needed = (dst_stride as usize).saturating_mul(height as usize);
+            if dst_bgra.len() < needed {
+                return Err(CaptureError::ResolutionChanged);
+            }
+            unsafe {
+                context.CopyResource(st_tex, texture);
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                context
+                    .Map(st_tex, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                    .map_err(|e| CaptureError::Backend(format!("Map(staging) 失败: {e}")))?;
+                let src_pitch = mapped.RowPitch as usize;
+                let row_bytes = dst_stride as usize;
+                let src_base = mapped.pData as *const u8;
+                for y in 0..height as usize {
+                    let src_row = std::slice::from_raw_parts(src_base.add(y * src_pitch), row_bytes);
+                    let dst_off = y * row_bytes;
+                    dst_bgra[dst_off..dst_off + row_bytes].copy_from_slice(src_row);
+                }
+                context.Unmap(st_tex, 0);
+            }
+            Ok(dst_stride)
+        }
+
+        pub fn capture_into_shm(
+            &mut self,
+            dst_bgra: &mut [u8],
+            force: bool,
+            timeout_ms: u32,
+        ) -> CaptureResult<Option<HelperCapturedFrameMeta>> {
+            let cap_res = if force {
+                self.capture.capture_forced()
+            } else {
+                self.capture.capture_timeout(timeout_ms.min(50), false)
+            };
+
+            let frame_opt = match cap_res {
+                Ok(v) => v,
+                Err(CaptureError::AccessLost)
+                | Err(CaptureError::ResolutionChanged)
+                | Err(CaptureError::DeviceReset) => {
+                    self.staging = None;
+                    self.capture.initialize()?;
+                    self.capture.capture_forced()?
+                }
+                Err(e) => return Err(e),
+            };
+
+            let Some(frame) = frame_opt else {
+                return Ok(None);
+            };
+            let stride = match &frame.surface {
+                FrameSurface::GpuD3D11 {
+                    texture,
+                    device,
+                    context,
+                } => Self::ensure_staging_copy(
+                    &mut self.staging,
+                    device,
+                    context,
+                    texture,
+                    frame.width,
+                    frame.height,
+                    dst_bgra,
+                )?,
+                FrameSurface::CpuBgra { data, stride } => {
+                    let needed = (*stride as usize).saturating_mul(frame.height as usize);
+                    if dst_bgra.len() < needed || data.len() < needed {
+                        return Err(CaptureError::ResolutionChanged);
+                    }
+                    dst_bgra[..needed].copy_from_slice(&data[..needed]);
+                    *stride
+                }
+            };
+            let desktop_name = self.current_desktop_name();
+            let desktop_is_default = desktop_name.eq_ignore_ascii_case("Default");
+            Ok(Some(HelperCapturedFrameMeta {
+                width: frame.width,
+                height: frame.height,
+                stride,
+                timestamp_us: frame.timestamp_us,
+                display_numeric_id: frame.display_numeric_id,
+                dirty_area_ratio: frame.dirty_area_ratio,
+                desktop_name,
+                desktop_is_default,
+            }))
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]
-pub use imp::{enumerate_displays, DxgiCapture};
+pub use imp::{enumerate_displays, DxgiCapture, HelperCapturedFrameMeta, SystemHelperCaptureEngine};
 
 #[cfg(all(test, target_os = "windows"))]
 mod tests {

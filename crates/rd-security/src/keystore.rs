@@ -81,6 +81,11 @@ fn generate_and_persist(path: &Path) -> Result<SecretKey> {
     let encrypted = dpapi::protect_bytes(&*raw)?;
     std::fs::write(path, encrypted)
         .map_err(|e| RdError::Security(format!("持久化 DPAPI 身份密钥失败: {e}")))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
     info!(endpoint_id = %key.public(), "created DPAPI-protected persistent iroh device identity");
     Ok(key)
 }

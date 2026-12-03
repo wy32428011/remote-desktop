@@ -3,7 +3,19 @@ use std::path::{Path, PathBuf};
 pub fn default_device_name() -> String {
     std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
-        .unwrap_or_else(|_| "Windows-PC".to_string())
+        .unwrap_or_else(|_| {
+            if cfg!(target_os = "macos") {
+                "macOS-Device".to_string()
+            } else if cfg!(target_os = "linux") {
+                "Linux-Device".to_string()
+            } else if cfg!(target_os = "android") {
+                "Android-Device".to_string()
+            } else if cfg!(target_os = "ios") {
+                "iOS-Device".to_string()
+            } else {
+                "Windows-PC".to_string()
+            }
+        })
 }
 
 pub fn default_data_dir() -> PathBuf {
@@ -36,7 +48,13 @@ pub fn default_receive_dir(data_dir: &Path) -> PathBuf {
 
 /// Restricts directory/file access permissions where supported.
 pub fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir)
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
 }
 
 /// Returns `true` when the current process token is elevated (Administrator on Windows).
@@ -406,9 +424,32 @@ pub fn open_https_url(url: &str) -> anyhow::Result<()> {
         }
         Ok(())
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
     {
-        Err(anyhow::anyhow!("当前平台不支持通过 ShellExecuteW 打开链接"))
+        let status = std::process::Command::new("open")
+            .arg(url)
+            .status()
+            .map_err(|e| anyhow::anyhow!("无法调用 macOS open 打开链接: {e}"))?;
+        if !status.success() {
+            return Err(anyhow::anyhow!("打开外部浏览器失败 (exit={status})"));
+        }
+        Ok(())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let status = std::process::Command::new("xdg-open")
+            .arg(url)
+            .status()
+            .map_err(|e| anyhow::anyhow!("无法调用 xdg-open 打开链接: {e}"))?;
+        if !status.success() {
+            return Err(anyhow::anyhow!("打开外部浏览器失败 (exit={status})"));
+        }
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        let _ = url;
+        Err(anyhow::anyhow!("移动端请在系统浏览器中访问发布页面"))
     }
 }
 

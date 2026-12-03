@@ -436,6 +436,16 @@ export interface ConnectOptions {
   headless_viewport: boolean;
 }
 
+export interface SystemServiceStatus {
+  installed: boolean;
+  running: boolean;
+  helper_connected: boolean;
+  running_as_system: boolean;
+  binary_matches_current: boolean;
+  service_name: string;
+  message: string;
+}
+
 export interface BootstrapState {
   identity?: DeviceIdentity | null;
   displays: DisplayInfo[];
@@ -445,6 +455,7 @@ export interface BootstrapState {
   config: AppConfig;
   has_host_password: boolean;
   is_elevated: boolean;
+  system_service: SystemServiceStatus;
   quality_profiles: QualityProfileRow[];
   relay_configs: RelayConfigRow[];
 }

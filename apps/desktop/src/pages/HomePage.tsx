@@ -35,6 +35,8 @@ export const HomePage: React.FC = () => {
   const hasHostPassword = useAppStore((s) => s.hasHostPassword);
   const session = useAppStore((s) => s.session);
   const isElevated = useAppStore((s) => s.isElevated);
+  const systemService = useAppStore((s) => s.systemService);
+  const refreshSystemServiceStatus = useAppStore((s) => s.refreshSystemServiceStatus);
   const bootstrapped = useAppStore((s) => s.bootstrapped);
   const activeInvite = useAppStore((s) => s.activeInvite);
   const setActiveInvite = useAppStore((s) => s.setActiveInvite);
@@ -59,6 +61,7 @@ export const HomePage: React.FC = () => {
   );
   const [connecting, setConnecting] = useState(false);
   const [relaunching, setRelaunching] = useState(false);
+  const [installingService, setInstallingService] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [showQr, setShowQr] = useState(true);
 
@@ -78,6 +81,30 @@ export const HomePage: React.FC = () => {
       setRelaunching(false);
     }
   };
+
+  const handleInstallSystemService = async () => {
+    setInstallingService(true);
+    try {
+      const st = await api.installSystemService();
+      await refreshSystemServiceStatus();
+      if (st.helper_connected) {
+        pushToast(
+          "success",
+          "系统权限服务已启动（SYSTEM）：现已支持 Windows 锁屏画面采集、登录密码输入、UAC 弹窗及 Ctrl+Alt+Del"
+        );
+      } else {
+        pushToast("info", st.message || "已提交系统服务安装/启动请求，请稍后刷新状态");
+      }
+    } catch (e) {
+      pushToast("warn", String(e));
+    } finally {
+      setInstallingService(false);
+    }
+  };
+
+  const serviceReady = Boolean(
+    systemService?.helper_connected && systemService?.binary_matches_current
+  );
 
   const copyText = async (key: string, val: string) => {
     await navigator.clipboard.writeText(val);
@@ -230,27 +257,52 @@ export const HomePage: React.FC = () => {
           </div>
 
           {bootstrapped &&
-            (isElevated ? (
-              <div className="rounded-xl bg-emerald-950/25 border border-emerald-500/30 px-3.5 py-2.5 flex items-center gap-2 text-xs text-emerald-200">
-                <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" />
-                <span>当前为管理员权限运行，作为被控端时可正常控制高权限窗口与系统设置。</span>
+            (serviceReady ? (
+              <div className="rounded-xl bg-emerald-950/25 border border-emerald-500/30 px-3.5 py-2.5 flex items-start gap-2 text-xs text-emerald-200 leading-relaxed">
+                <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+                <span>
+                  <strong>系统权限服务运行中（SYSTEM）</strong>：作为被控端时支持 Windows 锁屏/登录密码界面画面采集与输入、UAC 弹窗、Ctrl+Alt+Del 及管理员窗口控制。
+                </span>
               </div>
             ) : (
               <div className="rounded-xl bg-amber-950/25 border border-amber-500/35 px-3.5 py-2.5 space-y-2 text-xs">
                 <div className="flex items-start gap-2 text-amber-200 leading-relaxed">
                   <ShieldAlert className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
                   <span>
-                    当前为<strong>标准权限</strong>：受 Windows UIPI 保护，被控时无法点击或输入到管理员权限窗口（如任务管理器、管理员终端或提权运行的 IDE）。
+                    {isElevated ? (
+                      <>
+                        当前仅为<strong>普通管理员权限</strong>：在 Windows <strong>锁屏 / 输入登录密码</strong>或 UAC 安全桌面下仍会黑屏且无法输入键鼠。启用系统权限服务后即可正常显示并输入密码。
+                      </>
+                    ) : (
+                      <>
+                        当前为<strong>标准权限</strong>：受 Windows 安全桌面与 UIPI 保护，无法显示/输入锁屏登录密码界面、UAC 弹窗及管理员窗口。
+                      </>
+                    )}
                   </span>
                 </div>
-                <button
-                  disabled={relaunching}
-                  onClick={handleRelaunchAsAdmin}
-                  className="px-3 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/45 text-amber-100 font-medium text-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-                >
-                  <ShieldCheck className="w-3.5 h-3.5 text-amber-300" />
-                  {relaunching ? "正在请求 UAC 提权重启..." : "以管理员身份重启（作为被控端推荐）"}
-                </button>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    disabled={installingService}
+                    onClick={handleInstallSystemService}
+                    className="px-3 py-1.5 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold text-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  >
+                    <ShieldCheck className="w-3.5 h-3.5" />
+                    {installingService
+                      ? "正在安装并启动系统服务..."
+                      : systemService?.installed
+                        ? "同步并启动系统权限服务"
+                        : "一键启用系统权限服务（支持锁屏/登录密码）"}
+                  </button>
+                  {!isElevated && (
+                    <button
+                      disabled={relaunching}
+                      onClick={handleRelaunchAsAdmin}
+                      className="px-3 py-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/40 text-amber-100 font-medium text-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                    >
+                      {relaunching ? "正在请求 UAC..." : "仅以管理员身份重启"}
+                    </button>
+                  )}
+                </div>
               </div>
             ))}
 

@@ -1,5 +1,7 @@
 use rd_core::DisplayInfo;
 
+#[cfg(not(target_os = "windows"))]
+use crate::CaptureError;
 use crate::{CaptureResult, CapturedFrame, ScreenCapture};
 
 /// Windows Graphics Capture (WGC) secondary engine wrapper (spec section 6.2).

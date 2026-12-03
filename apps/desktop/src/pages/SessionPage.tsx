@@ -1,5 +1,7 @@
 import React, { useEffect, useState } from "react";
 import {
+  Keyboard,
+  Lock,
   Maximize2,
   Monitor,
   MonitorUp,
@@ -29,6 +31,8 @@ export const SessionPage: React.FC = () => {
   const session = useAppStore((s) => s.session);
   const telemetry = useAppStore((s) => s.telemetry);
   const isElevated = useAppStore((s) => s.isElevated);
+  const systemService = useAppStore((s) => s.systemService);
+  const refreshSystemServiceStatus = useAppStore((s) => s.refreshSystemServiceStatus);
   const bootstrapped = useAppStore((s) => s.bootstrapped);
   const pushToast = useAppStore((s) => s.pushToast);
 
@@ -44,6 +48,7 @@ export const SessionPage: React.FC = () => {
   const [targetFps, setTargetFps] = useState<number>(session?.target_fps || 60);
   const [adaptive, setAdaptive] = useState<boolean>(session?.adaptive_bitrate ?? true);
   const [relaunching, setRelaunching] = useState(false);
+  const [installingService, setInstallingService] = useState(false);
 
   // Keep local viewport & video controls synchronized with authoritative backend SessionSnapshot
   // so transient Connecting state never latches the native viewport into view-only mode.
@@ -89,6 +94,36 @@ export const SessionPage: React.FC = () => {
       setRelaunching(false);
     }
   };
+
+  const handleInstallSystemService = async () => {
+    setInstallingService(true);
+    try {
+      const st = await api.installSystemService();
+      await refreshSystemServiceStatus();
+      if (st.helper_connected) {
+        pushToast("success", "系统权限服务已启用（SYSTEM）：现已支持锁屏画面与登录密码输入");
+      } else {
+        pushToast("info", st.message || "已提交系统权限服务启动请求");
+      }
+    } catch (e) {
+      pushToast("warn", String(e));
+    } finally {
+      setInstallingService(false);
+    }
+  };
+
+  const handleSendShortcut = async (shortcut: number, label: string) => {
+    try {
+      await api.sendSystemShortcut(shortcut);
+      pushToast("info", `已向远端发送：${label}`);
+    } catch (e) {
+      pushToast("error", String(e));
+    }
+  };
+
+  const serviceReady = Boolean(
+    systemService?.helper_connected && systemService?.binary_matches_current
+  );
 
   const isActive =
     session?.state === "active" ||
@@ -464,27 +499,88 @@ export const SessionPage: React.FC = () => {
                 );
               })}
             </div>
+
+            <div className="pt-2 border-t border-slate-800/80 space-y-2">
+              <div className="flex items-center justify-between text-xs">
+                <span className="text-slate-300 font-medium flex items-center gap-1.5">
+                  <Keyboard className="w-3.5 h-3.5 text-cyan-400" />
+                  远端系统组合键（含锁屏/登录页解锁）
+                </span>
+                <span className="text-[11px] text-slate-500">视窗内也可按 Ctrl+Alt+End 发送 CAD</span>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  disabled={viewOnly || hostForcesViewOnly}
+                  onClick={() => handleSendShortcut(4, "Ctrl+Alt+Del (SAS)")}
+                  className="px-3 py-1.5 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/40 text-cyan-200 text-xs font-medium flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                >
+                  <ShieldCheck className="w-3.5 h-3.5" />
+                  发送 Ctrl+Alt+Del
+                </button>
+                <button
+                  disabled={viewOnly || hostForcesViewOnly}
+                  onClick={() => handleSendShortcut(3, "锁定远端屏幕 (Win+L)")}
+                  className="px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                >
+                  <Lock className="w-3.5 h-3.5 text-amber-400" />
+                  锁定远端
+                </button>
+                <button
+                  disabled={viewOnly || hostForcesViewOnly}
+                  onClick={() => handleSendShortcut(1, "打开任务管理器")}
+                  className="px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs cursor-pointer disabled:opacity-50"
+                >
+                  任务管理器
+                </button>
+                <button
+                  disabled={viewOnly || hostForcesViewOnly}
+                  onClick={() => handleSendShortcut(0, "显示桌面")}
+                  className="px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs cursor-pointer disabled:opacity-50"
+                >
+                  显示桌面
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       )}
 
-      {/* 被控端权限级别提示（防 Windows UIPI 拦截） */}
-      {isActive && session?.role === "host" && bootstrapped && !isElevated && (
+      {/* 被控端权限级别提示（防 Windows 安全桌面 / UIPI 拦截） */}
+      {isActive && session?.role === "host" && bootstrapped && !serviceReady && (
         <div className="rounded-2xl bg-amber-950/30 border border-amber-500/40 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
           <div className="flex items-start gap-2.5 text-amber-100">
             <ShieldAlert className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
             <span>
-              被控端当前以<strong>标准权限</strong>运行：若控制端无法点击/输入到管理员窗口（如任务管理器、管理员终端或提权 IDE），请以管理员身份重启本程序后重连。
+              {isElevated ? (
+                <>
+                  被控端当前仅为<strong>普通管理员权限</strong>：进入 Windows <strong>锁屏 / 输入登录密码</strong>或 UAC 弹窗时仍会黑屏且无法注入键鼠。点击右侧启用系统权限服务后立即生效，无需断开重连。
+                </>
+              ) : (
+                <>
+                  被控端当前以<strong>标准权限</strong>运行：无法控制管理员窗口、UAC 弹窗及锁屏登录密码界面。推荐一键启用系统权限服务。
+                </>
+              )}
             </span>
           </div>
-          <button
-            disabled={relaunching}
-            onClick={handleRelaunchAsAdmin}
-            className="px-3 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/45 text-amber-100 font-medium flex items-center gap-1.5 cursor-pointer disabled:opacity-50 shrink-0"
-          >
-            <ShieldCheck className="w-3.5 h-3.5 text-amber-300" />
-            {relaunching ? "正在请求 UAC..." : "以管理员身份重启"}
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              disabled={installingService}
+              onClick={handleInstallSystemService}
+              className="px-3 py-1.5 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+            >
+              <ShieldCheck className="w-3.5 h-3.5" />
+              {installingService ? "正在启动服务..." : "一键启用系统权限服务"}
+            </button>
+            {!isElevated && (
+              <button
+                disabled={relaunching}
+                onClick={handleRelaunchAsAdmin}
+                className="px-3 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/45 text-amber-100 font-medium flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+              >
+                {relaunching ? "正在请求 UAC..." : "以管理员身份重启"}
+              </button>
+            )}
+          </div>
         </div>
       )}
 

@@ -13,14 +13,10 @@ serde.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 
-[target.'cfg(target_os = "windows")'.build-dependencies]
+# Build dependencies always execute on the HOST machine (including when cross-compiling
+# for Android/iOS/macOS Intel/Linux ARM64), so `prost-build` MUST NOT be gated on target_os.
+[build-dependencies]
 prost-build.workspace = true
 protoc-bin-vendored-win32.workspace = true
-
-[target.'cfg(target_os = "linux")'.build-dependencies]
-prost-build.workspace = true
 protoc-bin-vendored-linux-x86_64.workspace = true
-
-[target.'cfg(target_os = "macos")'.build-dependencies]
-prost-build.workspace = true
 protoc-bin-vendored-macos-aarch_64.workspace = true

@@ -37,7 +37,21 @@ impl DeviceIdentity {
         {
             "linux"
         }
-        #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+        #[cfg(target_os = "android")]
+        {
+            "android"
+        }
+        #[cfg(target_os = "ios")]
+        {
+            "ios"
+        }
+        #[cfg(not(any(
+            target_os = "windows",
+            target_os = "macos",
+            target_os = "linux",
+            target_os = "android",
+            target_os = "ios"
+        )))]
         {
             "unknown"
         }

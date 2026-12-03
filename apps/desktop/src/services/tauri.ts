@@ -13,6 +13,7 @@ import type {
   SecurityAuditRow,
   SessionHistoryRow,
   SessionPermissions,
+  SystemServiceStatus,
   TransferUiItem,
   TrustedDeviceRow,
   TrustStatus,
@@ -22,6 +23,10 @@ import type {
 export const api = {
   getBootstrapState: () => invoke<BootstrapState>("get_bootstrap_state"),
   relaunchAsAdmin: () => invoke<void>("relaunch_as_admin"),
+  getSystemServiceStatus: () => invoke<SystemServiceStatus>("get_system_service_status"),
+  installSystemService: () => invoke<SystemServiceStatus>("install_system_service"),
+  uninstallSystemService: () => invoke<SystemServiceStatus>("uninstall_system_service"),
+  sendSystemShortcut: (shortcut: number) => invoke<void>("send_system_shortcut", { shortcut }),
   getLocalAddress: () => invoke<string>("get_local_address"),
   listLanPeers: () => invoke<LanPeer[]>("list_lan_peers"),
   createInvite: (ttlSeconds?: number) =>

@@ -368,7 +368,9 @@ impl HostCaptureEncodeHandle {
                             }
                         }
                         Err(CaptureError::ProtectedOrLocked) => {
-                            std::thread::sleep(Duration::from_millis(100));
+                            cap_fkf.store(true, Ordering::Release);
+                            had_any_frame = false;
+                            std::thread::sleep(Duration::from_millis(120));
                         }
                         Err(e) => {
                             warn!(error = %e, "capture_frame error");

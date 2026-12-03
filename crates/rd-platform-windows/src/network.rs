@@ -1,5 +1,7 @@
 use std::collections::HashSet;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::IpAddr;
+#[cfg(any(target_os = "windows", test))]
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostInterfaceInfo {
@@ -132,6 +134,7 @@ pub fn detect_env_proxy() -> bool {
     false
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn build_plan_from_interfaces(interfaces: Vec<HostInterfaceInfo>) -> DirectNetworkPlan {
     let mut plan = DirectNetworkPlan {
         env_proxy_detected: detect_env_proxy(),

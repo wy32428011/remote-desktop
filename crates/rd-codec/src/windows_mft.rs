@@ -379,6 +379,7 @@ struct MftBackend {
     need_input_count: usize,
     codec_api: Option<ICodecAPI>,
     d3d_manager: Option<IMFDXGIDeviceManager>,
+    d3d_device_ptr: usize,
     mft_provides_samples: bool,
     output_buf_size: u32,
     sample_index: u64,
@@ -391,6 +392,7 @@ pub struct MfVideoEncoder {
     backend: Option<MftBackend>,
     hlsl_converter: Option<HlslBt709Converter>,
     gpu_converter: Option<GpuColorConverter>,
+    cpu_bgra_upload: Option<(ID3D11Device, ID3D11Texture2D, u32, u32)>,
     cpu_staging: Option<CpuStagingFallback>,
     h264_cache: H264ParamSetCache,
     hevc_cache: HevcParamSetCache,
@@ -415,6 +417,7 @@ impl Drop for MfVideoEncoder {
         }
         drop(self.hlsl_converter.take());
         drop(self.gpu_converter.take());
+        drop(self.cpu_bgra_upload.take());
         drop(self.cpu_staging.take());
         if self.mf_started {
             unsafe { let _ = MFShutdown(); }
@@ -858,6 +861,7 @@ fn configure_mft_instance(
         need_input_count,
         codec_api,
         d3d_manager,
+        d3d_device_ptr: d3d_device.map(|d| d.as_raw() as usize).unwrap_or(0),
         mft_provides_samples,
         output_buf_size,
         sample_index: 0,
@@ -1024,6 +1028,7 @@ impl MfVideoEncoder {
             backend: Some(backend),
             hlsl_converter: None,
             gpu_converter: None,
+            cpu_bgra_upload: None,
             cpu_staging: None,
             h264_cache: H264ParamSetCache::default(),
             hevc_cache: HevcParamSetCache::default(),
@@ -1113,7 +1118,10 @@ impl MfVideoEncoder {
         if need_hlsl {
             match HlslBt709Converter::new(device, src_w, src_h, dst_w, dst_h, self.config.full_range) {
                 Ok(hlsl) => {
-                    if self.allow_d3d_zero_copy && self.allow_hw && self.backend().d3d_manager.is_none() {
+                    let dev_ptr = device.as_raw() as usize;
+                    let need_rebind = self.backend().d3d_manager.is_none()
+                        || self.backend().d3d_device_ptr != dev_ptr;
+                    if self.allow_d3d_zero_copy && self.allow_hw && need_rebind {
                         if let Ok(d3d_backend) = try_create_backend(self.config, Some(device), true) {
                             self.replace_backend(d3d_backend);
                             self.reset_param_caches();
@@ -1121,6 +1129,7 @@ impl MfVideoEncoder {
                     }
                     self.hlsl_converter = Some(hlsl);
                     self.gpu_converter = None;
+                    self.cpu_bgra_upload = None;
                     self.cpu_staging = None;
                     return Ok(());
                 }
@@ -1145,13 +1154,17 @@ impl MfVideoEncoder {
         };
         if need_vp {
             if let Ok(conv) = GpuColorConverter::new(device, context, src_w, src_h, dst_w, dst_h) {
-                if self.allow_d3d_zero_copy && self.allow_hw && self.backend().d3d_manager.is_none() {
+                let dev_ptr = device.as_raw() as usize;
+                let need_rebind = self.backend().d3d_manager.is_none()
+                    || self.backend().d3d_device_ptr != dev_ptr;
+                if self.allow_d3d_zero_copy && self.allow_hw && need_rebind {
                     if let Ok(d3d_backend) = try_create_backend(self.config, Some(device), true) {
                         self.replace_backend(d3d_backend);
                         self.reset_param_caches();
                     }
                 }
                 self.gpu_converter = Some(conv);
+                self.cpu_bgra_upload = None;
                 self.cpu_staging = None;
             }
         }
@@ -1496,17 +1509,99 @@ impl MfVideoEncoder {
                 }
             }
             FrameSurface::CpuBgra { data, stride } => {
-                let mut nv12 = Vec::new();
-                bgra_to_nv12_scaled(
-                    data,
-                    *stride as usize,
-                    src_w as usize,
-                    src_h as usize,
-                    dst_w as usize,
-                    dst_h as usize,
-                    &mut nv12,
-                );
-                Self::make_cpu_sample(&nv12, ts_100ns, dur_100ns)?
+                // When the hardware MFT is bound to a D3D11 device manager (e.g. after transitioning
+                // from normal desktop DXGI to Lock Screen / SYSTEM helper capture), upload BGRA into
+                // a reusable D3D11 texture and run GPU HLSL CSC so NVENC/QSV/AMF stays zero-copy
+                // without downgrading or failing on a CPU IMFMediaBuffer.
+                let active_d3d_dev = if self.backend().d3d_manager.is_some() {
+                    self.hlsl_converter
+                        .as_ref()
+                        .map(|h| h.device.clone())
+                        .or_else(|| self.gpu_converter.as_ref().map(|g| g.device.clone()))
+                } else {
+                    None
+                };
+
+                if let Some(device) = active_d3d_dev {
+                    let context = unsafe { device.GetImmediateContext()? };
+                    self.ensure_gpu_or_d3d_setup(&device, &context, src_w, src_h)?;
+                    let need_upload = match &self.cpu_bgra_upload {
+                        Some((d, _, w, h)) => {
+                            d.as_raw() != device.as_raw() || *w != src_w || *h != src_h
+                        }
+                        None => true,
+                    };
+                    if need_upload {
+                        let desc = D3D11_TEXTURE2D_DESC {
+                            Width: src_w,
+                            Height: src_h,
+                            MipLevels: 1,
+                            ArraySize: 1,
+                            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            Usage: D3D11_USAGE_DEFAULT,
+                            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                            ..Default::default()
+                        };
+                        let mut tex = None;
+                        unsafe { device.CreateTexture2D(&desc, None, Some(&mut tex))? };
+                        let tex = tex.ok_or_else(|| anyhow!("CreateTexture2D(cpu_upload) null"))?;
+                        self.cpu_bgra_upload = Some((device.clone(), tex, src_w, src_h));
+                    }
+                    let upload_tex = self.cpu_bgra_upload.as_ref().unwrap().1.clone();
+                    let min_bytes = (*stride as usize).saturating_mul(src_h as usize);
+                    if data.len() < min_bytes {
+                        return Err(anyhow!(
+                            "CpuBgra buffer too small: {} < {}",
+                            data.len(),
+                            min_bytes
+                        ));
+                    }
+                    unsafe {
+                        context.UpdateSubresource(
+                            &upload_tex,
+                            0,
+                            None,
+                            data.as_ptr() as *const core::ffi::c_void,
+                            *stride,
+                            0,
+                        );
+                    }
+                    let converted_nv12 = if let Some(hlsl) = self.hlsl_converter.as_mut() {
+                        Some(hlsl.convert_bgra_to_nv12(&context, &upload_tex)?)
+                    } else if let Some(conv) = self.gpu_converter.as_mut() {
+                        Some(conv.convert_bgra_to_nv12(&context, &upload_tex)?)
+                    } else {
+                        None
+                    };
+                    if let Some(nv12_tex) = converted_nv12 {
+                        Self::make_gpu_sample(&nv12_tex, ts_100ns, dur_100ns)?
+                    } else {
+                        let mut nv12 = Vec::new();
+                        bgra_to_nv12_scaled(
+                            data,
+                            *stride as usize,
+                            src_w as usize,
+                            src_h as usize,
+                            dst_w as usize,
+                            dst_h as usize,
+                            &mut nv12,
+                        );
+                        Self::make_cpu_sample(&nv12, ts_100ns, dur_100ns)?
+                    }
+                } else {
+                    let mut nv12 = Vec::new();
+                    bgra_to_nv12_scaled(
+                        data,
+                        *stride as usize,
+                        src_w as usize,
+                        src_h as usize,
+                        dst_w as usize,
+                        dst_h as usize,
+                        &mut nv12,
+                    );
+                    Self::make_cpu_sample(&nv12, ts_100ns, dur_100ns)?
+                }
             }
         };
 
@@ -1580,6 +1675,7 @@ impl VideoEncoder for MfVideoEncoder {
         self.config = config;
         self.hlsl_converter = None;
         self.gpu_converter = None;
+        self.cpu_bgra_upload = None;
         self.cpu_staging = None;
         self.reset_param_caches();
         self.consecutive_empty_outputs = 0;
@@ -1701,5 +1797,93 @@ mod tests {
         }
         assert!(got_refine, "still_refine frame should encode cleanly");
         assert!(got_post_refine, "normal frame after still_refine should restore rate control cleanly");
+    }
+
+    #[test]
+    fn gpu_dxgi_to_cpu_bgra_secure_desktop_and_back_preserves_encoding() {
+        let mut dxgi = create_capture_backend("dxgi", None).expect("dxgi backend");
+        let first_gpu = dxgi.capture_forced().expect("capture gpu").expect("first frame");
+        let w = (first_gpu.width & !1).min(1920);
+        let h = (first_gpu.height & !1).min(1080);
+
+        let cfg = EncoderConfig::new(VideoCodec::H264, w, h, 30, 6_000);
+        let mut enc = MfVideoEncoder::new(cfg).expect("H264 encoder init");
+
+        // Phase 1: Normal desktop GPU D3D11 frame
+        let mut phase1_ok = false;
+        for i in 0..8 {
+            if let Some(pkt) = enc
+                .encode_ex(
+                    &first_gpu,
+                    EncodeRequest {
+                        force_keyframe: i == 0,
+                        still_refine: false,
+                    },
+                )
+                .expect("phase 1 gpu encode")
+            {
+                assert!(!pkt.data.is_empty());
+                phase1_ok = true;
+                break;
+            }
+        }
+        assert!(phase1_ok, "Phase 1 GPU frame should encode");
+
+        // Phase 2: Simulate Lock Screen / Winlogon CpuBgra frame from SYSTEM helper
+        let stride = first_gpu.width * 4;
+        let mut bgra = vec![0u8; (stride * first_gpu.height) as usize];
+        for px in bgra.as_chunks_mut::<4>().0 {
+            *px = [0xC0, 0x80, 0x30, 0xFF];
+        }
+        let cpu_frame = CapturedFrame {
+            width: first_gpu.width,
+            height: first_gpu.height,
+            timestamp_us: first_gpu.timestamp_us + 33_000,
+            display_numeric_id: first_gpu.display_numeric_id,
+            dirty_area_ratio: 1.0,
+            surface: FrameSurface::CpuBgra { data: bgra, stride },
+        };
+        let mut phase2_ok = false;
+        for i in 0..8 {
+            if let Some(pkt) = enc
+                .encode_ex(
+                    &cpu_frame,
+                    EncodeRequest {
+                        force_keyframe: i == 0,
+                        still_refine: false,
+                    },
+                )
+                .expect("phase 2 cpu bgra lockscreen encode")
+            {
+                assert!(!pkt.data.is_empty());
+                phase2_ok = true;
+                break;
+            }
+        }
+        assert!(phase2_ok, "Phase 2 CpuBgra Lock Screen frame should encode without failing D3D MFT");
+
+        // Phase 3: Simulate unlocking back to normal desktop (new GPU D3D11 device!)
+        dxgi.stop();
+        let mut dxgi2 = create_capture_backend("dxgi", None).expect("dxgi backend recreated");
+        let second_gpu = dxgi2.capture_forced().expect("capture gpu 2").expect("second frame");
+        let mut phase3_ok = false;
+        for i in 0..8 {
+            if let Some(pkt) = enc
+                .encode_ex(
+                    &second_gpu,
+                    EncodeRequest {
+                        force_keyframe: i == 0,
+                        still_refine: false,
+                    },
+                )
+                .expect("phase 3 recreated gpu device encode")
+            {
+                assert!(!pkt.data.is_empty());
+                phase3_ok = true;
+                break;
+            }
+        }
+        assert!(phase3_ok, "Phase 3 recreated GPU D3D11 device after unlock should encode cleanly");
+        dxgi2.stop();
     }
 }

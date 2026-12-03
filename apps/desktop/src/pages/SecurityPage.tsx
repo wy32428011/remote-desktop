@@ -18,6 +18,8 @@ export const SecurityPage: React.FC = () => {
   const identity = useAppStore((s) => s.identity);
   const config = useAppStore((s) => s.config);
   const hasHostPassword = useAppStore((s) => s.hasHostPassword);
+  const systemService = useAppStore((s) => s.systemService);
+  const refreshSystemServiceStatus = useAppStore((s) => s.refreshSystemServiceStatus);
   const activeInvites = useAppStore((s) => s.activeInvites);
   const securityAudit = useAppStore((s) => s.securityAudit);
   const refreshSecurityLists = useAppStore((s) => s.refreshSecurityLists);
@@ -31,12 +33,49 @@ export const SecurityPage: React.FC = () => {
   const [showPassword, setShowPassword] = useState(false);
   const [busyPassword, setBusyPassword] = useState(false);
   const [busyUnattended, setBusyUnattended] = useState(false);
+  const [busyService, setBusyService] = useState(false);
   const [confirmResetKey, setConfirmResetKey] = useState(false);
   const [resettingKey, setResettingKey] = useState(false);
   const [auditFilter, setAuditFilter] = useState("");
 
   const unattendedEnabled = Boolean(config?.security.unattended_access && hasHostPassword);
   const requireTrustedDevice = Boolean(config?.security.unattended_require_trusted_device);
+  const serviceReady = Boolean(
+    systemService?.helper_connected && systemService?.binary_matches_current
+  );
+
+  const handleInstallSystemService = async () => {
+    setBusyService(true);
+    try {
+      const st = await api.installSystemService();
+      await refreshSystemServiceStatus();
+      if (st.helper_connected) {
+        pushToast(
+          "success",
+          "系统权限服务已就绪（SYSTEM）：支持锁屏画面采集、登录密码输入、UAC 及 Ctrl+Alt+Del"
+        );
+      } else {
+        pushToast("info", st.message || "已请求启动系统权限服务，请点击刷新状态确认");
+      }
+    } catch (err) {
+      pushToast("warn", String(err));
+    } finally {
+      setBusyService(false);
+    }
+  };
+
+  const handleUninstallSystemService = async () => {
+    setBusyService(true);
+    try {
+      await api.uninstallSystemService();
+      await refreshSystemServiceStatus();
+      pushToast("info", "已停止并卸载 RemoteDesktop 系统权限服务");
+    } catch (err) {
+      pushToast("error", String(err));
+    } finally {
+      setBusyService(false);
+    }
+  };
 
   const handleUpdateUnattended = async (nextEnabled: boolean, nextRequireTrusted: boolean) => {
     if (!config) return;
@@ -207,6 +246,70 @@ export const SecurityPage: React.FC = () => {
         <span className="px-2.5 py-1 rounded-md bg-slate-900/70 border border-slate-700 text-[11px] font-mono text-slate-200">
           TLS + EndpointId + Epoch Gate
         </span>
+      </div>
+
+      {/* Windows 系统权限服务（锁屏 / 登录密码 / UAC 安全桌面） */}
+      <div className="console-card rounded-xl p-5 space-y-3 border border-slate-800">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-sm font-semibold text-slate-100 flex items-center gap-2">
+              <ShieldCheck
+                className={`w-4 h-4 ${serviceReady ? "text-emerald-400" : "text-amber-400"}`}
+              />
+              <span>Windows 锁屏 / 安全桌面系统服务（LocalSystem）</span>
+              <span
+                className={`px-2 py-0.5 rounded border text-[11px] font-mono ${
+                  serviceReady
+                    ? "bg-emerald-500/15 border-emerald-500/35 text-emerald-300"
+                    : "bg-amber-500/15 border-amber-500/35 text-amber-200"
+                }`}
+              >
+                {serviceReady
+                  ? "运行中 (SYSTEM)"
+                  : systemService?.installed
+                    ? systemService.running
+                      ? "需同步重启"
+                      : "已停止"
+                    : "未安装"}
+              </span>
+            </h2>
+            <p className="text-xs text-slate-400 mt-1">
+              Windows 的锁屏登录密码界面与 UAC 弹窗运行在受保护的 <code className="text-slate-300">Winlogon</code> 安全桌面，普通管理员权限无法采集画面（导致黑屏）或调用 <code className="text-slate-300">SendInput</code>。
+              启用本服务后将以标准 Windows 服务（<code className="text-slate-300">RemoteDesktopSystemHelper</code>）在活动控制台会话提供安全桌面采集、键鼠输入与 <code className="text-slate-300">Ctrl+Alt+Del</code>，并严格校验调用进程身份。
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={busyService}
+              onClick={handleInstallSystemService}
+              className="px-3.5 py-2 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50"
+            >
+              {busyService
+                ? "处理中..."
+                : serviceReady
+                  ? "重新同步服务"
+                  : systemService?.installed
+                    ? "启动并同步服务"
+                    : "一键安装并启动服务"}
+            </button>
+            {systemService?.installed && (
+              <button
+                type="button"
+                disabled={busyService}
+                onClick={handleUninstallSystemService}
+                className="px-3 py-2 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/40 text-rose-200 text-xs font-medium transition-colors cursor-pointer disabled:opacity-50"
+              >
+                停止并卸载服务
+              </button>
+            )}
+          </div>
+        </div>
+        {systemService?.message && (
+          <div className="text-xs text-slate-300 rounded-lg bg-slate-950/70 border border-slate-800 px-3 py-2">
+            当前状态：{systemService.message}
+          </div>
+        )}
       </div>
 
       {/* 无人值守访问控制卡片 */}
