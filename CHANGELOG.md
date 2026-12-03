@@ -2,6 +2,13 @@
 
 本文件记录 RemoteDesktop 的版本发布历史与每次更新内容（由 GitHub Actions 自动维护）。
 
+## [v1.0.3] - 2026-12-03
+
+#### 🐛 问题修复
+- fix(input): grant DESKTOP_JOURNALPLAYBACK on input desktop and clarify elevated SendInput errors (v1.0.3) ([`1e25ec6`](https://github.com/wy32428011/remote-desktop/commit/1e25ec62d9291c3614384089c355320d5cd114d3)) — wangyun
+
+**完整变更对比**: https://github.com/wy32428011/remote-desktop/compare/v1.0.2...v1.0.3
+
 ## [v1.0.2] - 2026-12-03
 
 #### ✨ 新功能
