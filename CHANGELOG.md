@@ -2,6 +2,16 @@
 
 本文件记录 RemoteDesktop 的版本发布历史与每次更新内容（由 GitHub Actions 自动维护）。
 
+## [v1.0.5] - 2026-12-03
+
+#### ✨ 新功能
+- feat: add 5-platform release pipeline and Windows SYSTEM service capture/input support (v1.0.5) ([`b72fae2`](https://github.com/wy32428011/remote-desktop/commit/b72fae2721dcbbe2d641c3fb8e988eb0299859b8)) — wangyun
+
+#### 🔧 构建与工程
+- ci: split 4 independent platform build branches with incremental release updates ([`123cd1a`](https://github.com/wy32428011/remote-desktop/commit/123cd1a26f7406377d5c3ac94c5e6ffdf073144a)) — wangyun
+
+**完整变更对比**: https://github.com/wy32428011/remote-desktop/compare/v1.0.4...v1.0.5
+
 ## [v1.0.4] - 2026-12-03
 
 #### ✨ 新功能
