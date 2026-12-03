@@ -1,0 +1,235 @@
+name: Build & Release Apple (macOS + iOS)
+
+on:
+  push:
+    branches:
+      - build/apple
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "指定发布版本号（留空则读取分支 Cargo.toml 版本）"
+        required: false
+        default: ""
+        type: string
+      prev_tag:
+        description: "用于对比变更日志的上一个版本标签（可选）"
+        required: false
+        default: ""
+        type: string
+      apple_target:
+        description: "Apple 构建目标"
+        required: true
+        default: "all"
+        type: choice
+        options:
+          - all
+          - macos
+          - ios
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-apple-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-macos:
+    name: Build macOS (Universal DMG) & Update Release
+    runs-on: macos-latest
+    timeout-minutes: 60
+    if: >-
+      (
+        github.event_name != 'workflow_dispatch' ||
+        inputs.apple_target == 'all' ||
+        inputs.apple_target == 'macos'
+      ) && (
+        github.event_name == 'workflow_dispatch' || (
+          github.actor != 'github-actions[bot]' &&
+          !contains(github.event.head_commit.message, '[skip ci]') &&
+          !contains(github.event.head_commit.message, '[no-release]') &&
+          !startsWith(github.event.head_commit.message, 'chore(release):')
+        )
+      )
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: apps/desktop/pnpm-lock.yaml
+
+      - name: Setup Rust toolchain (Universal Apple Silicon + Intel)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-universal
+
+      - name: Resolve target release version
+        id: target
+        run: |
+          node .github/scripts/release.mjs target \
+            --version "${{ inputs.version || '' }}" \
+            --prev-tag "${{ inputs.prev_tag || '' }}"
+
+      - name: Sync workspace version when needed
+        if: steps.target.outputs.needs_bump == 'true'
+        run: node .github/scripts/release.mjs bump --version "${{ steps.target.outputs.version }}"
+
+      - name: Install frontend dependencies
+        run: pnpm --dir apps/desktop install --frozen-lockfile
+
+      - name: Build macOS Universal DMG
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: node scripts/package.mjs build --platform macos --arch universal --out release-artifacts
+
+      - name: Upload macOS artifacts & incrementally update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          node .github/scripts/release.mjs upsert-release \
+            --version "${{ steps.target.outputs.version }}" \
+            --prev-tag "${{ steps.target.outputs.prev_tag }}" \
+            --repo "${{ github.repository }}" \
+            --artifacts-dir "release-artifacts" \
+            --ref-sha "${{ github.sha }}"
+
+  build-ios:
+    name: Build iOS (IPA / XCArchive) & Update Release
+    runs-on: macos-latest
+    timeout-minutes: 60
+    if: >-
+      (
+        github.event_name != 'workflow_dispatch' ||
+        inputs.apple_target == 'all' ||
+        inputs.apple_target == 'ios'
+      ) && (
+        github.event_name == 'workflow_dispatch' || (
+          github.actor != 'github-actions[bot]' &&
+          !contains(github.event.head_commit.message, '[skip ci]') &&
+          !contains(github.event.head_commit.message, '[no-release]') &&
+          !startsWith(github.event.head_commit.message, 'chore(release):')
+        )
+      )
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: apps/desktop/pnpm-lock.yaml
+
+      - name: Setup Rust toolchain (iOS arm64)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ios-arm64
+
+      - name: Resolve target release version
+        id: target
+        run: |
+          node .github/scripts/release.mjs target \
+            --version "${{ inputs.version || '' }}" \
+            --prev-tag "${{ inputs.prev_tag || '' }}"
+
+      - name: Sync workspace version when needed
+        if: steps.target.outputs.needs_bump == 'true'
+        run: node .github/scripts/release.mjs bump --version "${{ steps.target.outputs.version }}"
+
+      - name: Install frontend dependencies
+        run: pnpm --dir apps/desktop install --frozen-lockfile
+
+      - name: Import iOS signing certificate (when secrets configured)
+        id: ios_signing
+        env:
+          CERT_B64: ${{ secrets.APPLE_IOS_CERTIFICATE_BASE64 }}
+          CERT_PASS: ${{ secrets.APPLE_IOS_CERTIFICATE_PASSWORD }}
+          PROFILE_B64: ${{ secrets.APPLE_IOS_PROVISION_PROFILE_BASE64 }}
+          TEAM_ID: ${{ secrets.APPLE_DEVELOPMENT_TEAM }}
+        run: |
+          set -euo pipefail
+          if [ -n "$CERT_B64" ] && [ -n "$PROFILE_B64" ] && [ -n "$TEAM_ID" ]; then
+            KEYCHAIN_PATH="$RUNNER_TEMP/ios-signing.keychain-db"
+            KEYCHAIN_PASS="$(openssl rand -hex 16)"
+            security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+            security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            echo "$CERT_B64" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+            security import "$RUNNER_TEMP/cert.p12" -P "$CERT_PASS" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+            security list-keychain -d user -s "$KEYCHAIN_PATH"
+            mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+            echo "$PROFILE_B64" | base64 --decode > "$HOME/Library/MobileDevice/Provisioning Profiles/ci.mobileprovision"
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::未配置 Apple iOS 签名 Secrets，将自动构建未签名 .xcarchive.zip 归档产物。"
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build iOS IPA or unsigned XCArchive
+        env:
+          APPLE_DEVELOPMENT_TEAM: ${{ secrets.APPLE_DEVELOPMENT_TEAM }}
+          IOS_EXPORT_METHOD: ${{ secrets.APPLE_IOS_EXPORT_METHOD || 'ad-hoc' }}
+        run: |
+          set -euo pipefail
+          if [ "${{ steps.ios_signing.outputs.signed }}" = "true" ]; then
+            node scripts/package.mjs build --platform ios --ios-export-method "$IOS_EXPORT_METHOD" --out release-artifacts
+          else
+            node scripts/package.mjs build --platform ios --ios-unsigned --out release-artifacts
+          fi
+
+      - name: Cleanup temporary iOS keychain
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/cert.p12" || true
+          security delete-keychain "$RUNNER_TEMP/ios-signing.keychain-db" 2>/dev/null || true
+
+      - name: Upload iOS artifacts & incrementally update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          node .github/scripts/release.mjs upsert-release \
+            --version "${{ steps.target.outputs.version }}" \
+            --prev-tag "${{ steps.target.outputs.prev_tag }}" \
+            --repo "${{ github.repository }}" \
+            --artifacts-dir "release-artifacts" \
+            --ref-sha "${{ github.sha }}"

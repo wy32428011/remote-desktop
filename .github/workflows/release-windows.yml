@@ -1,0 +1,118 @@
+name: Build & Release Windows
+
+on:
+  push:
+    branches:
+      - build/windows
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "指定发布版本号（留空则读取分支 Cargo.toml 版本）"
+        required: false
+        default: ""
+        type: string
+      prev_tag:
+        description: "用于对比变更日志的上一个版本标签（可选）"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-windows-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-windows:
+    name: Build Windows (NSIS + MSI) & Update Release
+    runs-on: windows-latest
+    timeout-minutes: 45
+    if: >-
+      github.event_name == 'workflow_dispatch' || (
+        github.actor != 'github-actions[bot]' &&
+        !contains(github.event.head_commit.message, '[skip ci]') &&
+        !contains(github.event.head_commit.message, '[no-release]') &&
+        !startsWith(github.event.head_commit.message, 'chore(release):')
+      )
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: apps/desktop/pnpm-lock.yaml
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-x64
+
+      - name: Cache Tauri Windows bundler tools
+        uses: actions/cache@v4
+        with:
+          path: ~/AppData/Local/tauri
+          key: tauri-tools-${{ runner.os }}-${{ hashFiles('apps/desktop/pnpm-lock.yaml') }}
+          restore-keys: |
+            tauri-tools-${{ runner.os }}-
+
+      - name: Resolve target release version
+        id: target
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          node .github/scripts/release.mjs target --version "${{ inputs.version || '' }}" --prev-tag "${{ inputs.prev_tag || '' }}"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Sync workspace version when needed
+        if: steps.target.outputs.needs_bump == 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          node .github/scripts/release.mjs bump --version "${{ steps.target.outputs.version }}"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Install frontend dependencies
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          pnpm --dir apps/desktop install --frozen-lockfile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build Windows packages
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          node scripts/package.mjs build --platform windows --out release-artifacts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload Windows artifacts & incrementally update GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          node .github/scripts/release.mjs upsert-release `
+            --version "${{ steps.target.outputs.version }}" `
+            --prev-tag "${{ steps.target.outputs.prev_tag }}" `
+            --repo "${{ github.repository }}" `
+            --artifacts-dir "release-artifacts" `
+            --ref-sha "${{ github.sha }}"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

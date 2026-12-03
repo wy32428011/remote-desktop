@@ -2,6 +2,7 @@
 import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 const SEMVER_RE = /^(\d+)\.(\d+)\.(\d+)$/;
@@ -13,6 +14,43 @@ function runGit(args, options = {}) {
     stdio: ["ignore", "pipe", "pipe"],
     ...options,
   }).trimEnd();
+}
+
+function runGh(args, options = {}) {
+  return execFileSync("gh", args, {
+    encoding: "utf-8",
+    stdio: ["ignore", "pipe", "pipe"],
+    ...options,
+  }).trimEnd();
+}
+
+function runGhJson(args) {
+  const out = runGh(args);
+  return out ? JSON.parse(out) : null;
+}
+
+function sleepMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function findPrevSemverTag(version) {
+  const tags = listSemverTags();
+  for (const item of tags) {
+    if (compareSemver(item.version, version) < 0) {
+      return item.tag;
+    }
+  }
+  return "";
+}
+
+function formatExecError(err) {
+  if (!err || typeof err !== "object") {
+    return String(err);
+  }
+  const stderr = typeof err.stderr === "string" ? err.stderr.trim() : "";
+  const stdout = typeof err.stdout === "string" ? err.stdout.trim() : "";
+  const msg = err.message || String(err);
+  return [msg, stderr, stdout].filter(Boolean).join("\n");
 }
 
 function parseSemver(ver) {
@@ -210,6 +248,23 @@ function setOutputs(map) {
   }
 }
 
+function isWorkspaceVersionSynced(version) {
+  try {
+    const cargoVer = readWorkspaceCargoVersion("Cargo.toml");
+    const pkgVer = readJsonVersion(path.join("apps", "desktop", "package.json"));
+    const tauriVer = readJsonVersion(path.join("apps", "desktop", "src-tauri", "tauri.conf.json"));
+    const lockVer = readCargoLockPackageVersion("rd-desktop", "Cargo.lock");
+    return (
+      cargoVer === version &&
+      pkgVer === version &&
+      tauriVer === version &&
+      lockVer === version
+    );
+  } catch {
+    return false;
+  }
+}
+
 function cmdPlan() {
   const eventName = (process.env.EVENT_NAME || "push").trim();
   const bumpType = (process.env.BUMP_TYPE || "patch").trim() || "patch";
@@ -270,6 +325,7 @@ function cmdPlan() {
     version: nextVersion,
     tag: nextTag,
     built_sha: builtSha,
+    needs_bump: isWorkspaceVersionSynced(nextVersion) ? "false" : "true",
   });
 }
 
@@ -530,6 +586,57 @@ function classifyArtifact(name) {
   return null;
 }
 
+function parseSha256Sums(raw) {
+  const map = new Map();
+  for (const line of String(raw || "").split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const m = /^([0-9a-fA-F]{64})\s+\*?(.+)$/.exec(trimmed);
+    if (!m) continue;
+    const sha256 = m[1].toLowerCase();
+    const name = m[2].trim();
+    if (name) {
+      map.set(name, sha256);
+    }
+  }
+  return map;
+}
+
+function buildInstallerItemFromMetadata({ name, size, sha256 }) {
+  const meta = classifyArtifact(name);
+  if (!meta) return null;
+  const normalizedSha = String(sha256 || "").trim().toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(normalizedSha)) {
+    return null;
+  }
+  const numSize = Number(size);
+  if (!Number.isFinite(numSize) || numSize < 0) {
+    return null;
+  }
+  const sizeMiB = (numSize / (1024 * 1024)).toFixed(2);
+  return {
+    name,
+    platform: meta.platform,
+    arch: meta.arch,
+    platformKey: meta.platformKey,
+    typeLabel: meta.typeLabel,
+    installerKind: meta.installerKind,
+    isUnsigned: name.toLowerCase().includes("unsigned"),
+    size: numSize,
+    sizeMiB,
+    sha256: normalizedSha,
+  };
+}
+
+function sortInstallers(items) {
+  return [...items].sort((a, b) => {
+    const pa = PLATFORM_ORDER.indexOf(a.platform);
+    const pb = PLATFORM_ORDER.indexOf(b.platform);
+    if (pa !== pb) return pa - pb;
+    return a.name.localeCompare(b.name);
+  });
+}
+
 function collectInstallers(artifactsDir) {
   if (!artifactsDir || !fs.existsSync(artifactsDir)) {
     return [];
@@ -541,46 +648,33 @@ function collectInstallers(artifactsDir) {
     .sort();
 
   const items = [];
-  const checksumLines = [];
-
   for (const name of entries) {
-    const meta = classifyArtifact(name);
-    if (!meta) continue;
     const fullPath = path.join(artifactsDir, name);
     const buf = fs.readFileSync(fullPath);
     const sha256 = crypto.createHash("sha256").update(buf).digest("hex");
-    const sizeMiB = (buf.length / (1024 * 1024)).toFixed(2);
-    items.push({
+    const item = buildInstallerItemFromMetadata({
       name,
-      platform: meta.platform,
-      arch: meta.arch,
-      platformKey: meta.platformKey,
-      typeLabel: meta.typeLabel,
-      installerKind: meta.installerKind,
-      isUnsigned: name.toLowerCase().includes("unsigned"),
       size: buf.length,
-      sizeMiB,
       sha256,
     });
-    checksumLines.push(`${sha256}  ${name}`);
+    if (item) {
+      items.push(item);
+    }
   }
 
-  items.sort((a, b) => {
-    const pa = PLATFORM_ORDER.indexOf(a.platform);
-    const pb = PLATFORM_ORDER.indexOf(b.platform);
-    if (pa !== pb) return pa - pb;
-    return a.name.localeCompare(b.name);
-  });
+  return sortInstallers(items);
+}
 
-  if (checksumLines.length > 0) {
+function writeChecksumsFile(outDir, installers) {
+  const sorted = sortInstallers(installers);
+  const lines = sorted.map((item) => `${item.sha256}  ${item.name}`);
+  if (lines.length > 0) {
     fs.writeFileSync(
-      path.join(artifactsDir, "SHA256SUMS.txt"),
-      `${checksumLines.join("\n")}\n`,
+      path.join(outDir, "SHA256SUMS.txt"),
+      `${lines.join("\n")}\n`,
       "utf-8"
     );
   }
-
-  return items;
 }
 
 function writeUpdateManifest(
@@ -708,42 +802,37 @@ function updateChangelog(changelogPath, version, today, commitMarkdown, compareL
   fs.writeFileSync(changelogPath, nextContent, "utf-8");
 }
 
-function cmdNotes(args) {
-  const opts = parseCliArgs(args);
-  const version = (opts.version || "").trim();
-  parseSemver(version);
-
-  const prevTag = (opts["prev-tag"] || "").trim();
-  const repo = (opts.repo || "").trim();
-  const artifactsDir = (opts["artifacts-dir"] || "").trim();
-  const outPath = (opts.out || "release-notes.md").trim();
-  const changelogPath = (opts.changelog || "CHANGELOG.md").trim();
-  const skipChangelog = opts["skip-changelog"] === "true";
-
-  const tag = `v${version}`;
-  const pubDate = new Date().toISOString();
-  const today = pubDate.slice(0, 10);
-  const commits = getCommits(prevTag);
-  const commitMarkdown = renderCommitSections(commits, repo);
-  const installers = collectInstallers(artifactsDir);
-
-  if (installers.length === 0) {
+function renderReleaseArtifacts({
+  version,
+  tag,
+  prevTag,
+  repo,
+  pubDate,
+  commitMarkdown,
+  installers,
+  outDir,
+  notesOutPath,
+}) {
+  const sorted = sortInstallers(installers);
+  if (sorted.length === 0) {
     throw new Error(
-      `No supported release packages (.exe/.msi/.dmg/.AppImage/.deb/.rpm/.apk/.aab/.ipa/.xcarchive.zip) found in ${artifactsDir}`
+      `No supported release packages (.exe/.msi/.dmg/.AppImage/.deb/.rpm/.apk/.aab/.ipa/.xcarchive.zip) found for ${tag}`
     );
   }
 
-  writeUpdateManifest(artifactsDir, {
+  const today = pubDate.slice(0, 10);
+  writeChecksumsFile(outDir, sorted);
+  writeUpdateManifest(outDir, {
     version,
     tag,
     repo,
     pubDate,
     commitMarkdown,
-    installers,
+    installers: sorted,
   });
 
   const detectedPlatforms = PLATFORM_ORDER.filter((p) =>
-    installers.some((item) => item.platform === p)
+    sorted.some((item) => item.platform === p)
   ).map((p) => PLATFORM_DISPLAY[p]);
 
   const compareLine = prevTag && repo
@@ -767,7 +856,7 @@ function cmdNotes(args) {
     "| :--- | :--- | :--- | :--- | :--- |",
   ];
 
-  for (const item of installers) {
+  for (const item of sorted) {
     notesParts.push(
       `| ${PLATFORM_DISPLAY[item.platform]} | \`${item.name}\` | ${item.typeLabel} | \`${item.sizeMiB} MiB\` | \`${item.sha256}\` |`
     );
@@ -781,7 +870,86 @@ function cmdNotes(args) {
     ""
   );
 
-  fs.writeFileSync(outPath, notesParts.join("\n"), "utf-8");
+  fs.writeFileSync(notesOutPath, notesParts.join("\n"), "utf-8");
+  return { compareLine, today, detectedPlatforms, sorted };
+}
+
+function cmdTarget(args) {
+  const opts = parseCliArgs(args);
+  const rawVersion = (opts.version || "").trim();
+  const version = rawVersion || readWorkspaceCargoVersion("Cargo.toml");
+  parseSemver(version);
+
+  const tag = `v${version}`;
+  const rawPrevTag = (opts["prev-tag"] || "").trim();
+  const prevTag = rawPrevTag || findPrevSemverTag(version);
+
+  setOutputs({
+    version,
+    tag,
+    prev_tag: prevTag,
+    needs_bump: isWorkspaceVersionSynced(version) ? "false" : "true",
+  });
+}
+
+function cmdChangelog(args) {
+  const opts = parseCliArgs(args);
+  const version = (opts.version || "").trim();
+  parseSemver(version);
+
+  const prevTag = (opts["prev-tag"] || "").trim() || findPrevSemverTag(version);
+  const repo = (opts.repo || "").trim();
+  const changelogPath = (opts.changelog || "CHANGELOG.md").trim();
+  const tag = `v${version}`;
+  const today = new Date().toISOString().slice(0, 10);
+  const commits = getCommits(prevTag);
+  const commitMarkdown = renderCommitSections(commits, repo);
+  const compareLine = prevTag && repo
+    ? `**完整变更对比**: https://github.com/${repo}/compare/${prevTag}...${tag}`
+    : repo
+      ? `**源码标签**: [\`${tag}\`](https://github.com/${repo}/tree/${tag})`
+      : `**源码标签**: \`${tag}\``;
+
+  updateChangelog(changelogPath, version, today, commitMarkdown, compareLine);
+  console.log(`Updated ${changelogPath} for ${tag}`);
+}
+
+function cmdNotes(args) {
+  const opts = parseCliArgs(args);
+  const version = (opts.version || "").trim();
+  parseSemver(version);
+
+  const prevTag = (opts["prev-tag"] || "").trim() || findPrevSemverTag(version);
+  const repo = (opts.repo || "").trim();
+  const artifactsDir = (opts["artifacts-dir"] || "").trim();
+  const outPath = (opts.out || "release-notes.md").trim();
+  const changelogPath = (opts.changelog || "CHANGELOG.md").trim();
+  const skipChangelog = opts["skip-changelog"] === "true";
+
+  const tag = `v${version}`;
+  const pubDate = new Date().toISOString();
+  const commits = getCommits(prevTag);
+  const commitMarkdown = renderCommitSections(commits, repo);
+  const installers = collectInstallers(artifactsDir);
+
+  if (installers.length === 0) {
+    throw new Error(
+      `No supported release packages (.exe/.msi/.dmg/.AppImage/.deb/.rpm/.apk/.aab/.ipa/.xcarchive.zip) found in ${artifactsDir}`
+    );
+  }
+
+  const { compareLine, today } = renderReleaseArtifacts({
+    version,
+    tag,
+    prevTag,
+    repo,
+    pubDate,
+    commitMarkdown,
+    installers,
+    outDir: artifactsDir,
+    notesOutPath: outPath,
+  });
+
   if (!skipChangelog) {
     updateChangelog(changelogPath, version, today, commitMarkdown, compareLine);
     console.log(`Generated ${outPath} and updated ${changelogPath} for ${tag}`);
@@ -790,7 +958,277 @@ function cmdNotes(args) {
   }
 }
 
-function main() {
+function remoteTagExists(tag) {
+  const out = runGit(["ls-remote", "--tags", "origin", `refs/tags/${tag}`]);
+  return out.trim().length > 0;
+}
+
+function ensureRemoteTagExists(tag, targetSha) {
+  if (remoteTagExists(tag)) {
+    return;
+  }
+  if (!tagExists(tag)) {
+    const args = targetSha
+      ? ["tag", "-a", tag, targetSha, "-m", `Release ${tag}`]
+      : ["tag", "-a", tag, "-m", `Release ${tag}`];
+    runGit(args);
+  }
+  try {
+    runGit(["push", "origin", tag]);
+  } catch (err) {
+    if (!remoteTagExists(tag)) {
+      throw new Error(`Failed to push tag ${tag}: ${formatExecError(err)}`);
+    }
+  }
+}
+
+function fetchReleaseByTag(repo, tag) {
+  try {
+    return runGhJson(["api", `repos/${repo}/releases/tags/${encodeURIComponent(tag)}`]);
+  } catch (err) {
+    const text = formatExecError(err);
+    if (text.includes("404") || text.includes("Not Found")) {
+      return null;
+    }
+    throw err;
+  }
+}
+
+async function resolveRemoteSha256Sums(release) {
+  const sumsAsset = (release?.assets || []).find(
+    (a) => a && a.name === "SHA256SUMS.txt" && a.browser_download_url
+  );
+  if (!sumsAsset) {
+    return new Map();
+  }
+  try {
+    const headers = { "User-Agent": "RemoteDesktop-Release-Script" };
+    if (process.env.GH_TOKEN) {
+      headers.Authorization = `Bearer ${process.env.GH_TOKEN}`;
+    }
+    const resp = await fetch(sumsAsset.browser_download_url, { headers });
+    if (!resp.ok) {
+      return new Map();
+    }
+    const text = await resp.text();
+    return parseSha256Sums(text);
+  } catch {
+    return new Map();
+  }
+}
+
+async function collectMergedRemoteInstallers(release, localByName) {
+  const merged = new Map();
+  let remoteSumsCache = null;
+
+  for (const asset of release?.assets || []) {
+    if (!asset || !asset.name) continue;
+    if (asset.state && asset.state !== "uploaded") continue;
+    if (!classifyArtifact(asset.name)) continue;
+
+    let sha256 = "";
+    const localItem = localByName.get(asset.name);
+    if (localItem && Number(asset.size) === localItem.size) {
+      sha256 = localItem.sha256;
+    } else if (typeof asset.digest === "string" && /^sha256:[0-9a-fA-F]{64}$/i.test(asset.digest.trim())) {
+      sha256 = asset.digest.trim().slice("sha256:".length).toLowerCase();
+    } else {
+      if (remoteSumsCache === null) {
+        remoteSumsCache = await resolveRemoteSha256Sums(release);
+      }
+      sha256 = remoteSumsCache.get(asset.name) || "";
+    }
+
+    const item = buildInstallerItemFromMetadata({
+      name: asset.name,
+      size: asset.size,
+      sha256,
+    });
+    if (item) {
+      merged.set(item.name, item);
+    }
+  }
+
+  for (const [name, item] of localByName.entries()) {
+    if (!merged.has(name)) {
+      merged.set(name, item);
+    }
+  }
+
+  return sortInstallers([...merged.values()]);
+}
+
+function buildInstallersFingerprint(installers) {
+  return sortInstallers(installers)
+    .map((item) => `${item.name}:${item.size}:${item.sha256}`)
+    .join("|");
+}
+
+async function cmdUpsertRelease(args) {
+  const opts = parseCliArgs(args);
+  const version = (opts.version || "").trim() || readWorkspaceCargoVersion("Cargo.toml");
+  parseSemver(version);
+
+  const repo = (opts.repo || process.env.GITHUB_REPOSITORY || "").trim() || "wy32428011/remote-desktop";
+  const artifactsDir = (opts["artifacts-dir"] || "release-artifacts").trim();
+  const prevTag = (opts["prev-tag"] || "").trim() || findPrevSemverTag(version);
+  const refSha = (opts["ref-sha"] || "").trim();
+  const tag = `v${version}`;
+
+  if (!process.env.GH_TOKEN && !process.env.GITHUB_TOKEN) {
+    throw new Error("GH_TOKEN or GITHUB_TOKEN is required for upsert-release.");
+  }
+
+  const localInstallers = collectInstallers(artifactsDir);
+  if (localInstallers.length === 0) {
+    throw new Error(
+      `No supported release packages (.exe/.msi/.dmg/.AppImage/.deb/.rpm/.apk/.aab/.ipa/.xcarchive.zip) found in ${artifactsDir}`
+    );
+  }
+
+  const localByName = new Map(localInstallers.map((item) => [item.name, item]));
+  const localPackagePaths = localInstallers.map((item) => path.join(artifactsDir, item.name));
+
+  ensureRemoteTagExists(tag, refSha);
+
+  const commits = getCommits(prevTag);
+  const commitMarkdown = renderCommitSections(commits, repo);
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), `rd-release-${version}-`));
+
+  try {
+    let release = fetchReleaseByTag(repo, tag);
+    if (!release) {
+      const initialPubDate = new Date().toISOString();
+      const initialNotesPath = path.join(tmpDir, "release-notes.md");
+      renderReleaseArtifacts({
+        version,
+        tag,
+        prevTag,
+        repo,
+        pubDate: initialPubDate,
+        commitMarkdown,
+        installers: localInstallers,
+        outDir: tmpDir,
+        notesOutPath: initialNotesPath,
+      });
+
+      try {
+        runGh([
+          "release",
+          "create",
+          tag,
+          ...localPackagePaths,
+          path.join(tmpDir, "SHA256SUMS.txt"),
+          path.join(tmpDir, "latest.json"),
+          "--repo",
+          repo,
+          "--latest",
+          "--title",
+          `RemoteDesktop ${tag}`,
+          "--notes-file",
+          initialNotesPath,
+        ]);
+        console.log(`Created release ${tag} with initial platform assets.`);
+      } catch (err) {
+        console.warn(`Concurrent release create conflict or retry needed: ${formatExecError(err)}`);
+        release = fetchReleaseByTag(repo, tag);
+        if (!release) {
+          throw err;
+        }
+        runGh([
+          "release",
+          "upload",
+          tag,
+          ...localPackagePaths,
+          "--repo",
+          repo,
+          "--clobber",
+        ]);
+      }
+    } else {
+      runGh([
+        "release",
+        "upload",
+        tag,
+        ...localPackagePaths,
+        "--repo",
+        repo,
+        "--clobber",
+      ]);
+      console.log(`Uploaded ${localPackagePaths.length} platform asset(s) to existing release ${tag}.`);
+    }
+
+    const maxAttempts = 5;
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      const currentRelease = fetchReleaseByTag(repo, tag);
+      if (!currentRelease) {
+        throw new Error(`Release ${tag} disappeared during metadata merge.`);
+      }
+
+      const mergedInstallers = await collectMergedRemoteInstallers(currentRelease, localByName);
+      const fingerprint = buildInstallersFingerprint(mergedInstallers);
+      const pubDate = currentRelease.published_at || currentRelease.created_at || new Date().toISOString();
+      const mergedNotesPath = path.join(tmpDir, "release-notes.md");
+
+      const { detectedPlatforms } = renderReleaseArtifacts({
+        version,
+        tag,
+        prevTag,
+        repo,
+        pubDate,
+        commitMarkdown,
+        installers: mergedInstallers,
+        outDir: tmpDir,
+        notesOutPath: mergedNotesPath,
+      });
+
+      runGh([
+        "release",
+        "upload",
+        tag,
+        path.join(tmpDir, "SHA256SUMS.txt"),
+        path.join(tmpDir, "latest.json"),
+        "--repo",
+        repo,
+        "--clobber",
+      ]);
+      runGh([
+        "release",
+        "edit",
+        tag,
+        "--repo",
+        repo,
+        "--title",
+        `RemoteDesktop ${tag}`,
+        "--notes-file",
+        mergedNotesPath,
+        "--latest",
+      ]);
+
+      await sleepMs(1500 + Math.floor(Math.random() * 1000));
+
+      const verifyRelease = fetchReleaseByTag(repo, tag);
+      const verifyInstallers = await collectMergedRemoteInstallers(verifyRelease, new Map());
+      const verifyFingerprint = buildInstallersFingerprint(verifyInstallers);
+
+      if (verifyFingerprint === fingerprint || attempt === maxAttempts) {
+        console.log(
+          `Synchronized release ${tag} (${verifyInstallers.length} packages across [${detectedPlatforms.join(", ")}]) on attempt ${attempt}.`
+        );
+        break;
+      }
+
+      console.log(
+        `Detected concurrent release update on ${tag} (attempt ${attempt}/${maxAttempts}), re-merging...`
+      );
+      await sleepMs(1500 + Math.floor(Math.random() * 1000));
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+async function main() {
   const [subcommand, ...rest] = process.argv.slice(2);
   switch (subcommand) {
     case "plan":
@@ -799,18 +1237,27 @@ function main() {
     case "bump":
       cmdBump(rest);
       break;
+    case "target":
+      cmdTarget(rest);
+      break;
+    case "changelog":
+      cmdChangelog(rest);
+      break;
     case "notes":
       cmdNotes(rest);
       break;
+    case "upsert-release":
+      await cmdUpsertRelease(rest);
+      break;
     default:
-      console.error("Usage: node .github/scripts/release.mjs <plan|bump|notes> [options]");
+      console.error(
+        "Usage: node .github/scripts/release.mjs <plan|bump|target|changelog|notes|upsert-release> [options]"
+      );
       process.exit(1);
   }
 }
 
-try {
-  main();
-} catch (err) {
+main().catch((err) => {
   console.error(err instanceof Error ? err.message : String(err));
   process.exit(1);
-}
+});
