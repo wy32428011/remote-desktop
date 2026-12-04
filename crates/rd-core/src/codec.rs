@@ -1,5 +1,40 @@
 use serde::{Deserialize, Serialize};
 
+pub const MIN_VIDEO_BITRATE_KBPS: u32 = 80;
+pub const MAX_VIDEO_BITRATE_KBPS: u32 = 100_000;
+pub const MIN_VIDEO_FPS: u32 = 5;
+pub const MAX_VIDEO_FPS: u32 = 240;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DegradationPolicy {
+    #[default]
+    Balanced,
+    ControlFirst,
+    LowBandwidth,
+    Clarity,
+}
+
+impl DegradationPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Balanced => "balanced",
+            Self::ControlFirst => "control_first",
+            Self::LowBandwidth => "low_bandwidth",
+            Self::Clarity => "clarity",
+        }
+    }
+
+    pub fn from_str_opt(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "control_first" | "control" | "survival" => Self::ControlFirst,
+            "low_bandwidth" | "low_bw" | "narrow" => Self::LowBandwidth,
+            "clarity" | "crisp" | "sharp" => Self::Clarity,
+            _ => Self::Balanced,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum VideoCodec {
@@ -93,6 +128,8 @@ pub enum ResolutionPreset {
     Hd900,
     Hd720,
     Sd540,
+    Sd480,
+    Sd360,
 }
 
 impl ResolutionPreset {
@@ -105,6 +142,8 @@ impl ResolutionPreset {
             Self::Hd900 => "900p",
             Self::Hd720 => "720p",
             Self::Sd540 => "540p",
+            Self::Sd480 => "480p",
+            Self::Sd360 => "360p",
         }
     }
 
@@ -116,6 +155,8 @@ impl ResolutionPreset {
             "900p" | "1600x900" => Self::Hd900,
             "720p" | "hd" | "1280x720" => Self::Hd720,
             "540p" | "960x540" => Self::Sd540,
+            "480p" | "854x480" => Self::Sd480,
+            "360p" | "640x360" => Self::Sd360,
             _ => Self::Native,
         }
     }
@@ -130,6 +171,8 @@ impl ResolutionPreset {
             Self::Hd900 => (1600, 900),
             Self::Hd720 => (1280, 720),
             Self::Sd540 => (960, 540),
+            Self::Sd480 => (854, 480),
+            Self::Sd360 => (640, 360),
         }
     }
 }
@@ -137,6 +180,7 @@ impl ResolutionPreset {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum VideoQualityLevel {
+    ControlFirst,
     Low,
     Standard,
     #[default]
@@ -148,6 +192,7 @@ pub enum VideoQualityLevel {
 impl VideoQualityLevel {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::ControlFirst => "control_first",
             Self::Low => "low",
             Self::Standard => "standard",
             Self::High => "high",
@@ -158,6 +203,7 @@ impl VideoQualityLevel {
 
     pub fn from_str_opt(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
+            "control_first" | "low_bandwidth" | "survival" => Self::ControlFirst,
             "low" | "saving" | "ultra_low" => Self::Low,
             "standard" | "balanced" | "smooth" => Self::Standard,
             "ultra" | "super" => Self::Ultra,
@@ -169,6 +215,7 @@ impl VideoQualityLevel {
     /// Baseline `(initial_kbps, target_max_kbps)` for 1920x1080 @ 60fps.
     pub fn base_1080p60_kbps(self) -> (u32, u32) {
         match self {
+            Self::ControlFirst => (1_000, 1_600),
             Self::Low => (1_500, 2_500),
             Self::Standard => (4_500, 6_000),
             Self::High => (8_000, 12_000),
@@ -178,19 +225,22 @@ impl VideoQualityLevel {
     }
 
     /// Computes resolution- and frame-rate-scaled `(initial_kbps, target_max_kbps)` so
-    /// independent Resolution / Quality / FPS choices yield crisp text without wasting bandwidth.
+    /// independent Resolution / Quality / FPS choices yield crisp text without wasting bandwidth,
+    /// while supporting ultra-low-bandwidth survival floors down to 80 kbps / 5 fps.
     pub fn bitrate_for(self, width: u32, height: u32, fps: u32) -> (u32, u32) {
         let w = if width == 0 { 1920 } else { width.clamp(320, 3840) };
         let h = if height == 0 { 1080 } else { height.clamp(240, 2160) };
-        let f = fps.clamp(15, 240);
+        let f = fps.clamp(MIN_VIDEO_FPS, MAX_VIDEO_FPS);
         let (base_init, base_max) = self.base_1080p60_kbps();
 
-        let area_ratio = ((w as f64 * h as f64) / (1920.0 * 1080.0)).clamp(0.18, 4.5);
-        let fps_ratio = (f as f64 / 60.0).clamp(0.25, 2.5);
+        let area_ratio = ((w as f64 * h as f64) / (1920.0 * 1080.0)).clamp(0.08, 4.5);
+        let fps_ratio = (f as f64 / 60.0).clamp(0.08, 2.5);
         let scale = area_ratio.powf(0.75) * fps_ratio.powf(0.55);
 
-        let init = ((base_init as f64 * scale).round() as u32).clamp(400, 80_000);
-        let max = ((base_max as f64 * scale).round() as u32).clamp(init.max(600), 100_000);
+        let init = ((base_init as f64 * scale).round() as u32)
+            .clamp(MIN_VIDEO_BITRATE_KBPS, 80_000);
+        let max = ((base_max as f64 * scale).round() as u32)
+            .clamp(init.max(120), MAX_VIDEO_BITRATE_KBPS);
         (init, max)
     }
 }
@@ -198,6 +248,8 @@ impl VideoQualityLevel {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum QualityPresetId {
+    ControlFirst,      // 360p8  (80-220 kbps, control priority)
+    LowBandwidth,      // 480p12 (200-450 kbps, narrow link)
     UltraLowBandwidth, // 540p15
     Smooth,            // 720p30
     Balanced,          // 1080p30
@@ -211,6 +263,8 @@ pub enum QualityPresetId {
 impl QualityPresetId {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::ControlFirst => "control_first",
+            Self::LowBandwidth => "low_bandwidth",
             Self::UltraLowBandwidth => "ultra_low",
             Self::Smooth => "smooth",
             Self::Balanced => "balanced",
@@ -222,10 +276,36 @@ impl QualityPresetId {
         }
     }
 
+    pub fn from_str_opt(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "control_first" | "survival" => Some(Self::ControlFirst),
+            "low_bandwidth" | "low_bw" => Some(Self::LowBandwidth),
+            "ultra_low" | "540p15" => Some(Self::UltraLowBandwidth),
+            "smooth" | "720p30" => Some(Self::Smooth),
+            "balanced" | "1080p30" => Some(Self::Balanced),
+            "hd60" | "1080p60" => Some(Self::Hd60),
+            "2k60" | "1440p60" => Some(Self::Uhd2k60),
+            "2k144" | "1440p144" => Some(Self::HighRefresh144),
+            "4k60" | "2160p60" => Some(Self::Uhd4k60),
+            "4k120" | "2160p120" => Some(Self::Uhd4k120),
+            _ => None,
+        }
+    }
+
+    pub fn degradation_policy(self) -> DegradationPolicy {
+        match self {
+            Self::ControlFirst => DegradationPolicy::ControlFirst,
+            Self::LowBandwidth | Self::UltraLowBandwidth => DegradationPolicy::LowBandwidth,
+            _ => DegradationPolicy::Balanced,
+        }
+    }
+
     pub fn target_spec(self) -> (u32, u32, u32, u32, u32) {
         // (width, height, fps, initial_kbps, max_kbps)
         match self {
-            Self::UltraLowBandwidth => (960, 540, 15, 600, 1000),
+            Self::ControlFirst => (640, 360, 8, 120, 220),
+            Self::LowBandwidth => (854, 480, 12, 250, 450),
+            Self::UltraLowBandwidth => (960, 540, 15, 450, 900),
             Self::Smooth => (1280, 720, 30, 1500, 3000),
             Self::Balanced => (1920, 1080, 30, 4000, 6000),
             Self::Hd60 => (1920, 1080, 60, 6000, 15000),
@@ -363,6 +443,36 @@ mod tests {
         assert!(br_720_30_std < br_1080_60_high);
         assert!(br_1080_60_high < br_1440_60_high);
         assert!(br_1440_60_high < br_1440_60_crisp);
+    }
+
+    #[test]
+    fn ultra_low_bandwidth_presets_and_floors_work_down_to_80kbps_5fps() {
+        assert_eq!(ResolutionPreset::from_str_opt("360p").dimensions(), (640, 360));
+        assert_eq!(ResolutionPreset::from_str_opt("480p").dimensions(), (854, 480));
+        assert_eq!(
+            VideoQualityLevel::from_str_opt("control_first"),
+            VideoQualityLevel::ControlFirst
+        );
+        assert_eq!(
+            DegradationPolicy::from_str_opt("control_first"),
+            DegradationPolicy::ControlFirst
+        );
+
+        let (init_cf, max_cf) = VideoQualityLevel::ControlFirst.bitrate_for(640, 360, 5);
+        assert_eq!(init_cf, MIN_VIDEO_BITRATE_KBPS);
+        assert!(max_cf <= 200);
+
+        let (w, h, fps, init_k, max_k) = QualityPresetId::ControlFirst.target_spec();
+        assert_eq!((w, h, fps), (640, 360, 8));
+        assert!(init_k >= MIN_VIDEO_BITRATE_KBPS && max_k <= 300);
+
+        let (lw, lh, lfps, linit, lmax) = QualityPresetId::LowBandwidth.target_spec();
+        assert_eq!((lw, lh, lfps), (854, 480, 12));
+        assert!(linit <= 300 && lmax <= 500);
+        assert_eq!(
+            QualityPresetId::from_str_opt("low_bandwidth"),
+            Some(QualityPresetId::LowBandwidth)
+        );
     }
 }
 

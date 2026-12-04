@@ -277,6 +277,63 @@ impl VideoReassembler {
         self.total_buffered_bytes = 0;
     }
 
+    /// Dynamically updates fragment reassembly timeout (clamped to `[50ms, 2000ms]`)
+    /// so narrow links or high-RTT Relay paths do not prematurely expire multi-fragment frames.
+    pub fn set_max_wait(&mut self, max_wait: Duration) {
+        self.cfg.max_wait = max_wait.clamp(Duration::from_millis(50), Duration::from_millis(2000));
+    }
+
+    pub fn max_wait(&self) -> Duration {
+        self.cfg.max_wait
+    }
+
+    /// Computes a link-aware fragment reassembly wait budget from path RTT and target bitrate.
+    pub fn recommended_max_wait(
+        rtt_ms: f32,
+        target_bitrate_kbps: u32,
+        approx_frame_bytes: usize,
+    ) -> Duration {
+        let rtt = if rtt_ms.is_finite() && rtt_ms > 0.0 {
+            rtt_ms as f64
+        } else {
+            20.0
+        };
+        let kbps = target_bitrate_kbps.max(80) as f64;
+        let serial_ms = (approx_frame_bytes as f64 * 8.0) / kbps;
+        let ms = (rtt * 2.5 + serial_ms + 40.0).clamp(120.0, 650.0);
+        Duration::from_millis(ms.round() as u64)
+    }
+
+    /// Evicts oldest pending frames (preferring non-keyframes first) until `needed_bytes` fits
+    /// within `max_total_bytes` or no evictable frames remain.
+    fn evict_for_space(&mut self, needed_bytes: usize, protect_key: Option<FrameKey>) -> bool {
+        while self.total_buffered_bytes + needed_bytes > self.cfg.max_total_bytes {
+            let candidate = self
+                .pending
+                .iter()
+                .filter(|(k, _)| Some(**k) != protect_key && !self.pending[*k].header.is_keyframe())
+                .min_by_key(|(_, v)| v.created_at)
+                .map(|(k, _)| *k)
+                .or_else(|| {
+                    self.pending
+                        .iter()
+                        .filter(|(k, _)| Some(**k) != protect_key)
+                        .min_by_key(|(_, v)| v.created_at)
+                        .map(|(k, _)| *k)
+                });
+            let Some(evict_key) = candidate else {
+                break;
+            };
+            if let Some(evicted) = self.pending.remove(&evict_key) {
+                self.total_buffered_bytes = self
+                    .total_buffered_bytes
+                    .saturating_sub(evicted.received_bytes);
+                self.dropped_incomplete_frames += 1;
+            }
+        }
+        self.total_buffered_bytes + needed_bytes <= self.cfg.max_total_bytes
+    }
+
     /// Expires stale incomplete frames. Returns the number of frames dropped due to timeout.
     pub fn purge_expired(&mut self) -> u64 {
         let now = Instant::now();
@@ -368,15 +425,22 @@ impl VideoReassembler {
             frame_id: hdr.frame_id,
         };
 
-        // Enforce active frames limit (evict oldest if needed)
+        // Enforce active frames limit (evict oldest non-keyframe first if needed)
         if !self.pending.contains_key(&key) {
             if self.pending.len() >= self.cfg.max_active_frames {
-                if let Some((oldest_key, _)) = self
+                let oldest_key = self
                     .pending
                     .iter()
+                    .filter(|(_, v)| !v.header.is_keyframe())
                     .min_by_key(|(_, v)| v.created_at)
-                    .map(|(k, v)| (*k, v.created_at))
-                {
+                    .map(|(k, _)| *k)
+                    .or_else(|| {
+                        self.pending
+                            .iter()
+                            .min_by_key(|(_, v)| v.created_at)
+                            .map(|(k, _)| *k)
+                    });
+                if let Some(oldest_key) = oldest_key {
                     if let Some(evicted) = self.pending.remove(&oldest_key) {
                         self.total_buffered_bytes = self
                             .total_buffered_bytes
@@ -386,7 +450,7 @@ impl VideoReassembler {
                 }
             }
 
-            if self.total_buffered_bytes + payload.len() > self.cfg.max_total_bytes {
+            if !self.evict_for_space(payload.len(), None) {
                 self.rejected_malformed_packets += 1;
                 return Err(RdError::Protocol("视频重组总内存达到上限".into()));
             }
@@ -402,13 +466,20 @@ impl VideoReassembler {
             );
         }
 
-        let entry = self.pending.get_mut(&key).unwrap();
+        let (same_meta, already_has_chunk, would_exceed_frame_size) = {
+            let entry = self.pending.get(&key).unwrap();
+            (
+                entry.header.fragment_count == hdr.fragment_count
+                    && entry.header.frame_size == hdr.frame_size
+                    && entry.header.flags == hdr.flags
+                    && entry.header.capture_timestamp == hdr.capture_timestamp,
+                entry.chunks.contains_key(&hdr.fragment_index),
+                entry.received_bytes + payload.len() > hdr.frame_size as usize,
+            )
+        };
+
         // Verify metadata consistency across fragments of the same frame
-        if entry.header.fragment_count != hdr.fragment_count
-            || entry.header.frame_size != hdr.frame_size
-            || entry.header.flags != hdr.flags
-            || entry.header.capture_timestamp != hdr.capture_timestamp
-        {
+        if !same_meta {
             self.rejected_malformed_packets += 1;
             let removed = self.pending.remove(&key).unwrap();
             self.total_buffered_bytes = self
@@ -418,13 +489,11 @@ impl VideoReassembler {
             return Err(RdError::Protocol("同一帧分片元数据不一致".into()));
         }
 
-        if entry.chunks.contains_key(&hdr.fragment_index) {
+        if already_has_chunk {
             return Ok(None);
         }
 
-        if self.total_buffered_bytes + payload.len() > self.cfg.max_total_bytes
-            || entry.received_bytes + payload.len() > hdr.frame_size as usize
-        {
+        if would_exceed_frame_size {
             self.rejected_malformed_packets += 1;
             let removed = self.pending.remove(&key).unwrap();
             self.total_buffered_bytes = self
@@ -433,6 +502,18 @@ impl VideoReassembler {
             self.dropped_incomplete_frames += 1;
             return Err(RdError::Protocol("视频分片累计大小越界".into()));
         }
+
+        if !self.evict_for_space(payload.len(), Some(key)) {
+            self.rejected_malformed_packets += 1;
+            let removed = self.pending.remove(&key).unwrap();
+            self.total_buffered_bytes = self
+                .total_buffered_bytes
+                .saturating_sub(removed.received_bytes);
+            self.dropped_incomplete_frames += 1;
+            return Err(RdError::Protocol("视频重组总内存达到上限".into()));
+        }
+
+        let entry = self.pending.get_mut(&key).unwrap();
 
         entry
             .chunks
@@ -534,5 +615,58 @@ mod tests {
             .to_vec();
         raw[2] = 0x80; // high bit in flags
         assert!(reassembler.push_packet(&raw).is_err());
+    }
+
+    #[test]
+    fn dynamic_max_wait_and_eviction_prefers_non_keyframes_when_buffer_full() {
+        let mut reassembler = VideoReassembler::new(ReassemblerConfig {
+            max_total_bytes: 1600,
+            max_active_frames: 4,
+            max_frame_bytes: 4096,
+            max_fragments: 64,
+            max_wait: Duration::from_millis(120),
+        });
+        reassembler.set_active_epoch_and_config(1, 1);
+
+        reassembler.set_max_wait(Duration::from_millis(450));
+        assert_eq!(reassembler.max_wait(), Duration::from_millis(450));
+        reassembler.set_max_wait(Duration::from_millis(10));
+        assert_eq!(reassembler.max_wait(), Duration::from_millis(50));
+
+        let low_bw_wait = VideoReassembler::recommended_max_wait(180.0, 200, 8_000);
+        assert!(low_bw_wait >= Duration::from_millis(500));
+
+        // Insert partial P-frame #1 (2 fragments of 500B each, send only frag 0 -> 500B buffered)
+        let p1 = VideoFragmenter::fragment_for_datagram(1, 1, 1, 100, 0, &[1u8; 1000], 536).unwrap();
+        assert_eq!(p1.len(), 2);
+        assert!(reassembler.push_packet(&p1[0]).unwrap().is_none());
+
+        // Insert partial IDR #2 (2 fragments of 500B each, send frag 0 -> 1000B buffered total)
+        let idr2 = VideoFragmenter::fragment_for_datagram(
+            1,
+            1,
+            2,
+            200,
+            VIDEO_FLAG_KEYFRAME,
+            &[2u8; 1000],
+            536,
+        )
+        .unwrap();
+        assert_eq!(idr2.len(), 2);
+        assert!(reassembler.push_packet(&idr2[0]).unwrap().is_none());
+
+        // Insert partial P-frame #3 (500B) -> 1500B <= 1600B
+        let p3 = VideoFragmenter::fragment_for_datagram(1, 1, 3, 300, 0, &[3u8; 1000], 536).unwrap();
+        assert!(reassembler.push_packet(&p3[0]).unwrap().is_none());
+
+        // Now complete IDR #2 with frag 1 (needs +500B -> 2000B > 1600B):
+        // must evict oldest non-keyframe P1 instead of failing!
+        let done = reassembler
+            .push_packet(&idr2[1])
+            .expect("eviction should allow IDR completion")
+            .expect("IDR frame should reassemble");
+        assert_eq!(done.frame_id, 2);
+        assert_eq!(done.data.len(), 1000);
+        assert!(reassembler.dropped_incomplete_frames >= 1);
     }
 }

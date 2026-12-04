@@ -48,6 +48,13 @@ export const Sidebar: React.FC = () => {
     session?.state === "degraded" ||
     session?.state === "reconnecting";
 
+  const isDegradedOrReconnecting = Boolean(
+    session?.state === "degraded" ||
+      session?.state === "reconnecting" ||
+      session?.degraded ||
+      telemetry?.degraded
+  );
+
   const shortId = identity?.endpoint_id
     ? `${identity.endpoint_id.slice(0, 8)}...${identity.endpoint_id.slice(-6)}`
     : "启动中...";
@@ -108,7 +115,13 @@ export const Sidebar: React.FC = () => {
                   <span className="font-medium">{item.label}</span>
                 </span>
                 {showPulse && (
-                  <span className="w-2 h-2 rounded-full bg-emerald-400 shadow-[0_0_8px_#34d399]" />
+                  <span
+                    className={`w-2 h-2 rounded-full ${
+                      isDegradedOrReconnecting
+                        ? "bg-amber-400 shadow-[0_0_8px_#fbbf24]"
+                        : "bg-emerald-400 shadow-[0_0_8px_#34d399]"
+                    }`}
+                  />
                 )}
                 {!showPulse && showUpdateDot && (
                   <span className="w-2 h-2 rounded-full bg-cyan-400 shadow-[0_0_8px_#22d3ee]" />
@@ -160,9 +173,17 @@ export const Sidebar: React.FC = () => {
           </div>
           <div className="pt-0.5 flex items-center justify-between gap-2">
             <span
-              className={`inline-flex items-center px-2 py-0.5 rounded text-[10px] font-medium border ${pathBadgeColor}`}
+              className={`inline-flex items-center px-2 py-0.5 rounded text-[10px] font-medium border truncate ${
+                isDegradedOrReconnecting
+                  ? "bg-amber-500/15 text-amber-200 border-amber-500/40"
+                  : pathBadgeColor
+              }`}
             >
-              {telemetry?.connected ? telemetry.path_label : "空闲待命"}
+              {telemetry?.connected
+                ? isDegradedOrReconnecting
+                  ? `${telemetry.path_label} · 弱网保护`
+                  : telemetry.path_label
+                : "空闲待命"}
             </span>
             {telemetry?.connected && telemetry.rtt_ms != null && (
               <span className="font-mono text-[11px] text-cyan-300">

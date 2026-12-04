@@ -4,9 +4,14 @@ pub mod tx;
 
 pub use pipeline_host::{
     HostCaptureEncodeHandle, HostVideoPipelineConfig, HostVideoStats, OutgoingEncodedVideoFrame,
+    MAX_PIPELINE_BITRATE_KBPS, MAX_PIPELINE_FPS, MIN_PIPELINE_BITRATE_KBPS, MIN_PIPELINE_FPS,
 };
 pub use rx::{DecodedReadyFrame, VideoRxConfig, VideoRxOutcome, VideoRxPipeline, VideoRxStats};
-pub use tx::{send_encoded_frame_hybrid, ConfigAckGate, VideoTxStats};
+pub use tx::{
+    compute_datagram_max_age, compute_idr_stream_deadline, compute_pframe_stream_deadline,
+    send_encoded_frame_hybrid, send_encoded_frame_hybrid_tracked, ConfigAckGate, VideoTxOptions,
+    VideoTxOutcome, VideoTxStats, DEFAULT_MAX_DATAGRAM_FRAGS_PER_PFRAME,
+};
 
 #[cfg(test)]
 mod tests {
@@ -317,5 +322,102 @@ mod tests {
             .tick()
             .expect("must actively request IDR if none arrived after VideoConfig");
         assert_eq!(req.config_id, 1);
+    }
+
+    #[test]
+    fn tx_deadlines_scale_for_low_bandwidth_and_high_rtt() {
+        // Low RTT + high bitrate -> floor 250ms
+        assert_eq!(
+            compute_pframe_stream_deadline(20.0, 4_000, 4_000),
+            Duration::from_millis(250)
+        );
+        // 200ms RTT + 150kbps + 4KB P-frame: 400ms + 213ms = 613ms
+        let d = compute_pframe_stream_deadline(200.0, 150, 4_000);
+        assert!(d >= Duration::from_millis(600) && d <= Duration::from_millis(630));
+        // IDR at 100kbps, 40KB -> 3*200 + 3200*1.5 + 1500 = 6900ms
+        let idr_d = compute_idr_stream_deadline(200.0, 100, 40_000);
+        assert!(idr_d >= Duration::from_millis(6_500));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn host_pipeline_fps_and_bitrate_changes_avoid_reconfigure_and_preserve_low_bitrate() {
+        let handle = HostCaptureEncodeHandle::start(HostVideoPipelineConfig {
+            capture_backend: "synthetic".into(),
+            width: 640,
+            height: 360,
+            fps: 30,
+            bitrate_kbps: 2_000,
+            ..Default::default()
+        })
+        .expect("start synthetic host pipeline");
+
+        let gate = Arc::new(ConfigAckGate::new());
+        gate.mark_config_sent(1);
+        handle.set_config_ack_gate(Arc::clone(&gate));
+
+        // Drain initial config and initial IDR
+        let mut saw_idr = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while !saw_idr && tokio::time::Instant::now() < deadline {
+            if let Ok((cfg_opt, frame_opt)) =
+                tokio::time::timeout(Duration::from_millis(200), handle.next_output()).await
+            {
+                if let Some(c) = cfg_opt {
+                    gate.mark_config_sent(c.config_id);
+                }
+                if let Some(f) = frame_opt {
+                    if f.is_keyframe {
+                        saw_idr = true;
+                    }
+                }
+            }
+        }
+        assert!(saw_idr, "must emit initial IDR");
+
+        // While ConfigAckGate is NOT acked yet, encoder must pause P-frames so frame_id stays contiguous!
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let first_cfg_id = handle.active_config_id();
+
+        // Acknowledge config 1 -> next P-frame must arrive with NO gap
+        gate.on_ack(first_cfg_id, true);
+        let mut pframes = Vec::new();
+        let deadline_p = tokio::time::Instant::now() + Duration::from_secs(2);
+        while pframes.len() < 2 && tokio::time::Instant::now() < deadline_p {
+            if let Ok((_, Some(f))) =
+                tokio::time::timeout(Duration::from_millis(200), handle.next_output()).await
+            {
+                if !f.is_keyframe {
+                    pframes.push(f.frame_id);
+                }
+            }
+        }
+        assert!(
+            pframes.len() >= 2 && pframes[1] == pframes[0] + 1,
+            "P-frames after VideoConfigAck must be contiguous: {pframes:?}"
+        );
+
+        // Lower bitrate to 120kbps and FPS to 5 via set_quality (SAME resolution 640x360):
+        // Must NOT bump active_config_id or tear down MFT!
+        handle.set_bitrate_kbps(120);
+        handle.set_quality(640, 360, 5, 120);
+        handle.set_network_feedback(180.0, 120, 4, true);
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(
+            handle.active_config_id(),
+            first_cfg_id,
+            "pure FPS/bitrate change must NOT trigger MFT reconfigure or bump config_id"
+        );
+        let st = handle.stats();
+        assert_eq!(st.target_fps, 5);
+        assert_eq!(st.bitrate_kbps, 120);
+        assert_eq!(handle.tx_options().max_datagram_frags_per_pframe, 4);
+
+        // Flush stale frames and verify queue age & ref-chain break signaling work cleanly
+        handle.flush_stale_frames();
+        assert!(handle.send_queue_age_ms() >= 0.0);
+        handle.notify_tx_ref_chain_broken();
+        assert!(handle.is_dropping_pframes_until_idr());
+
+        handle.stop();
     }
 }

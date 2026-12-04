@@ -68,8 +68,18 @@ export const api = {
   emergencyStop: (reason?: string) => invoke<void>("emergency_stop", { reason }),
   switchDisplay: (displayId: string, numericId: number) =>
     invoke<void>("switch_display", { displayId, numericId }),
-  setQualityPreset: (presetId: string, adaptive: boolean) =>
-    invoke<void>("set_quality_preset", { presetId, adaptive }),
+  setQualityPreset: (presetId: string, adaptive = true, sessionId?: string | null) =>
+    invoke<void>("set_quality_preset", {
+      presetId,
+      preset: presetId,
+      adaptive,
+      sessionId: sessionId ?? null,
+    }),
+  setSessionAudioEnabled: (enabled: boolean, sessionId?: string | null) =>
+    invoke<void>("set_session_audio_enabled", {
+      enabled,
+      sessionId: sessionId ?? null,
+    }),
   setVideoParams: (params: {
     maxWidth: number;
     maxHeight: number;
@@ -78,6 +88,7 @@ export const api = {
     adaptive: boolean;
     resolutionMode?: string;
     qualityLevel?: string;
+    degradationPolicy?: string;
   }) =>
     invoke<void>("set_video_params", {
       maxWidth: params.maxWidth,
@@ -87,6 +98,7 @@ export const api = {
       adaptive: params.adaptive,
       resolutionMode: params.resolutionMode ?? null,
       qualityLevel: params.qualityLevel ?? null,
+      degradationPolicy: params.degradationPolicy ?? null,
     }),
   setViewportOptions: (fitMode: string, casSharpening: number, viewOnly: boolean) =>
     invoke<void>("set_viewport_options", { fitMode, casSharpening, viewOnly }),

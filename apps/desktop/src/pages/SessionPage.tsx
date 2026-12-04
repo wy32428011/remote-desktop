@@ -1,5 +1,7 @@
 import React, { useEffect, useState } from "react";
 import {
+  AlertTriangle,
+  Gauge,
   Keyboard,
   Lock,
   Maximize2,
@@ -11,18 +13,29 @@ import {
   Sliders,
   Volume2,
   VolumeX,
+  Zap,
 } from "lucide-react";
 import { PerformanceMonitor } from "../components/PerformanceMonitor";
 import { TelemetryCharts } from "../components/TelemetryCharts";
 import { api } from "../services/tauri";
 import { useAppStore } from "../stores/appStore";
-import type { SessionPermissions } from "../types";
+import type { DegradationPolicy, SessionPermissions } from "../types";
+import { formatBitrateKbps } from "../utils/format";
 import {
+  BITRATE_CAP_OPTIONS,
   computeRecommendedBitrateKbps,
+  DEGRADATION_POLICY_OPTIONS,
   FPS_OPTIONS,
+  getDegradationPolicyLabel,
   getResolutionDimensions,
+  normalizeDegradationPolicy,
+  normalizeQualityLevel,
+  normalizeResolutionMode,
   QUALITY_OPTIONS,
+  QUICK_PRESET_OPTIONS,
   RESOLUTION_OPTIONS,
+  resolveFileBudgetKbps,
+  type QuickPresetId,
   type ResolutionMode,
   type VideoQualityLevel,
 } from "../utils/videoOptions";
@@ -40,15 +53,21 @@ export const SessionPage: React.FC = () => {
   const [fitMode, setFitMode] = useState(session?.fit_mode ?? "fit");
   const [viewOnly, setViewOnly] = useState(session?.view_only ?? false);
   const [resMode, setResMode] = useState<ResolutionMode>(
-    (session?.resolution_mode as ResolutionMode) || "native"
+    normalizeResolutionMode(session?.resolution_mode)
   );
   const [qualLevel, setQualLevel] = useState<VideoQualityLevel>(
-    (session?.quality_level as VideoQualityLevel) || "high"
+    normalizeQualityLevel(session?.quality_level)
   );
   const [targetFps, setTargetFps] = useState<number>(session?.target_fps || 60);
+  const [bitrateCapKbps, setBitrateCapKbps] = useState<number>(0);
+  const [degradationPolicy, setDegradationPolicy] = useState<DegradationPolicy>(
+    normalizeDegradationPolicy(session?.degradation_policy)
+  );
   const [adaptive, setAdaptive] = useState<boolean>(session?.adaptive_bitrate ?? true);
   const [relaunching, setRelaunching] = useState(false);
   const [installingService, setInstallingService] = useState(false);
+  const [togglingAudio, setTogglingAudio] = useState(false);
+  const [applyingPreset, setApplyingPreset] = useState<string | null>(null);
 
   // Keep local viewport & video controls synchronized with authoritative backend SessionSnapshot
   // so transient Connecting state never latches the native viewport into view-only mode.
@@ -58,13 +77,16 @@ export const SessionPage: React.FC = () => {
     setFitMode(session.fit_mode || "fit");
     setViewOnly(session.view_only);
     if (session.resolution_mode) {
-      setResMode(session.resolution_mode as ResolutionMode);
+      setResMode(normalizeResolutionMode(session.resolution_mode));
     }
     if (session.quality_level) {
-      setQualLevel(session.quality_level as VideoQualityLevel);
+      setQualLevel(normalizeQualityLevel(session.quality_level));
     }
     if (session.target_fps && session.target_fps > 0) {
       setTargetFps(session.target_fps);
+    }
+    if (session.degradation_policy) {
+      setDegradationPolicy(normalizeDegradationPolicy(session.degradation_policy));
     }
     setAdaptive(session.adaptive_bitrate);
   }, [
@@ -74,6 +96,7 @@ export const SessionPage: React.FC = () => {
     session?.resolution_mode,
     session?.quality_level,
     session?.target_fps,
+    session?.degradation_policy,
     session?.adaptive_bitrate,
     session?.session_epoch,
   ]);
@@ -130,6 +153,44 @@ export const SessionPage: React.FC = () => {
     session?.state === "degraded" ||
     session?.state === "reconnecting";
 
+  const isDegraded = Boolean(
+    isActive && (session?.state === "degraded" || session?.degraded || telemetry?.degraded)
+  );
+  const isLowBwMode = Boolean(
+    isActive && (session?.low_bandwidth_mode || telemetry?.low_bandwidth_mode)
+  );
+  const audioPermitted = Boolean(session?.permissions.receive_audio);
+  const audioUserEnabled = session?.audio_user_enabled ?? true;
+  const audioCongestionPaused = Boolean(session?.audio_paused || telemetry?.audio_paused);
+  const audioBitrateKbps = session?.audio_bitrate_kbps ?? 0;
+  const fileBudgetKbps = resolveFileBudgetKbps(telemetry, session);
+
+  const effectiveWidth =
+    session?.effective_width && session.effective_width > 0
+      ? session.effective_width
+      : telemetry?.width || 0;
+  const effectiveHeight =
+    session?.effective_height && session.effective_height > 0
+      ? session.effective_height
+      : telemetry?.height || 0;
+  const effectiveFps =
+    session?.effective_fps && session.effective_fps > 0
+      ? session.effective_fps
+      : Math.round(telemetry?.render_fps || telemetry?.encode_fps || 0);
+  const effectiveBitrateKbps =
+    session?.effective_bitrate_kbps && session.effective_bitrate_kbps > 0
+      ? session.effective_bitrate_kbps
+      : telemetry?.bitrate_kbps || 0;
+
+  const showNetworkProtectionBanner = Boolean(
+    isActive &&
+      (isDegraded ||
+        isLowBwMode ||
+        audioCongestionPaused ||
+        fileBudgetKbps === 0 ||
+        (fileBudgetKbps != null && fileBudgetKbps > 0 && fileBudgetKbps < 500))
+  );
+
   const handleDisconnect = async () => {
     try {
       await api.disconnectSession();
@@ -148,6 +209,23 @@ export const SessionPage: React.FC = () => {
     }
   };
 
+  const handleToggleAudio = async () => {
+    if (!session) return;
+    const nextEnabled = !audioUserEnabled;
+    setTogglingAudio(true);
+    try {
+      await api.setSessionAudioEnabled(nextEnabled, session.session_id || null);
+      pushToast(
+        "info",
+        nextEnabled ? "已开启远程系统音频" : "已静音并暂停远端音频发送（节省带宽）"
+      );
+    } catch (e) {
+      pushToast("error", `切换远程音频失败: ${String(e)}`);
+    } finally {
+      setTogglingAudio(false);
+    }
+  };
+
   const applyViewportOpts = async (nextFit: string, nextCas: number, nextViewOnly: boolean) => {
     setFitMode(nextFit);
     setCasVal(nextCas);
@@ -163,24 +241,53 @@ export const SessionPage: React.FC = () => {
     (d) => d.numeric_id === session.active_display_numeric_id
   );
 
+  const handleApplyPreset = async (presetId: QuickPresetId) => {
+    const presetDef = QUICK_PRESET_OPTIONS.find((p) => p.id === presetId);
+    setApplyingPreset(presetId);
+    try {
+      await api.setQualityPreset(presetId, adaptive, session?.session_id || null);
+      if (presetDef) {
+        setResMode(presetDef.resolutionMode);
+        setQualLevel(presetDef.qualityLevel);
+        setTargetFps(presetDef.fps);
+        setDegradationPolicy(presetDef.degradationPolicy);
+        setBitrateCapKbps(0);
+        pushToast("success", `已切换至「${presetDef.label}」预设 (${presetDef.badge})`);
+      } else {
+        pushToast("success", `已应用画质预设：${presetId}`);
+      }
+    } catch (e) {
+      pushToast("error", `切换画质预设失败: ${String(e)}`);
+    } finally {
+      setApplyingPreset(null);
+    }
+  };
+
   const applyVideoParams = async (
     nextRes: ResolutionMode,
     nextQual: VideoQualityLevel,
     nextFps: number,
-    nextAdaptive: boolean
+    nextAdaptive: boolean,
+    nextCapKbps: number = bitrateCapKbps,
+    nextPolicy: DegradationPolicy = degradationPolicy
   ) => {
     setResMode(nextRes);
     setQualLevel(nextQual);
     setTargetFps(nextFps);
     setAdaptive(nextAdaptive);
+    setBitrateCapKbps(nextCapKbps);
+    setDegradationPolicy(nextPolicy);
     const dims = getResolutionDimensions(nextRes);
-    const brKbps = computeRecommendedBitrateKbps(
-      nextRes,
-      nextQual,
-      nextFps,
-      activeRemoteDisplay?.width,
-      activeRemoteDisplay?.height
-    );
+    const brKbps =
+      nextCapKbps > 0
+        ? nextCapKbps
+        : computeRecommendedBitrateKbps(
+            nextRes,
+            nextQual,
+            nextFps,
+            activeRemoteDisplay?.width,
+            activeRemoteDisplay?.height
+          );
     try {
       await api.setVideoParams({
         maxWidth: dims.width,
@@ -190,10 +297,11 @@ export const SessionPage: React.FC = () => {
         adaptive: nextAdaptive,
         resolutionMode: nextRes,
         qualityLevel: nextQual,
+        degradationPolicy: nextPolicy,
       });
       pushToast(
         "success",
-        `已应用画面参数：${nextRes === "native" ? "原屏" : nextRes} · ${nextFps}FPS · ${(brKbps / 1000).toFixed(1)}Mbps`
+        `已应用画面参数：${nextRes === "native" ? "原屏" : nextRes} · ${nextFps}FPS · ${formatBitrateKbps(brKbps, 1)} · ${getDegradationPolicyLabel(nextPolicy)}`
       );
     } catch (e) {
       pushToast("error", String(e));
@@ -214,6 +322,23 @@ export const SessionPage: React.FC = () => {
     }
   };
 
+  const fpsSelectOptions = FPS_OPTIONS.includes(targetFps)
+    ? FPS_OPTIONS
+    : [...FPS_OPTIONS, targetFps].sort((a, b) => a - b);
+
+  const activeTargetBitratePreview =
+    bitrateCapKbps > 0
+      ? bitrateCapKbps
+      : session?.target_bitrate_kbps && session.target_bitrate_kbps > 0
+        ? session.target_bitrate_kbps
+        : computeRecommendedBitrateKbps(
+            resMode,
+            qualLevel,
+            targetFps,
+            activeRemoteDisplay?.width,
+            activeRemoteDisplay?.height
+          );
+
   return (
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -225,15 +350,56 @@ export const SessionPage: React.FC = () => {
         </div>
 
         {isActive && (
-          <div className="flex items-center gap-2.5">
+          <div className="flex flex-wrap items-center gap-2.5">
             {session?.role === "controller" && (
-              <button
-                onClick={() => api.focusNativeViewport().catch((e) => pushToast("error", String(e)))}
-                className="px-3.5 py-2 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold text-xs flex items-center gap-1.5 cursor-pointer"
-              >
-                <MonitorUp className="w-4 h-4" />
-                前置原生视窗
-              </button>
+              <>
+                <button
+                  onClick={() =>
+                    api.focusNativeViewport().catch((e) => pushToast("error", String(e)))
+                  }
+                  className="px-3.5 py-2 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold text-xs flex items-center gap-1.5 cursor-pointer"
+                >
+                  <MonitorUp className="w-4 h-4" />
+                  前置原生视窗
+                </button>
+                <button
+                  disabled={!audioPermitted || togglingAudio}
+                  onClick={handleToggleAudio}
+                  title={
+                    !audioPermitted
+                      ? "当前会话未授权音频"
+                      : audioCongestionPaused
+                        ? "当前因网络拥塞被 ABR 自动暂停，点击可手动关闭远程音频"
+                        : audioUserEnabled
+                          ? "点击关闭远端音频流以节省带宽"
+                          : "点击恢复远端音频流"
+                  }
+                  className={`px-3 py-2 rounded-lg border text-xs font-medium flex items-center gap-1.5 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
+                    !audioPermitted || !audioUserEnabled
+                      ? "bg-slate-800 hover:bg-slate-700 border-slate-700 text-slate-300"
+                      : audioCongestionPaused
+                        ? "bg-amber-500/15 hover:bg-amber-500/25 border-amber-500/45 text-amber-200"
+                        : "bg-emerald-500/15 hover:bg-emerald-500/25 border-emerald-500/40 text-emerald-200"
+                  }`}
+                >
+                  {audioUserEnabled && audioPermitted && !audioCongestionPaused ? (
+                    <Volume2 className="w-4 h-4 text-emerald-400" />
+                  ) : (
+                    <VolumeX
+                      className={`w-4 h-4 ${audioCongestionPaused ? "text-amber-400" : "text-slate-400"}`}
+                    />
+                  )}
+                  <span>
+                    {!audioPermitted
+                      ? "音频未授权"
+                      : !audioUserEnabled
+                        ? "音频已静音"
+                        : audioCongestionPaused
+                          ? "音频拥堵暂停"
+                          : "静音远程音频"}
+                  </span>
+                </button>
+              </>
             )}
             <button
               onClick={handleDisconnect}
@@ -257,10 +423,26 @@ export const SessionPage: React.FC = () => {
       <div className="console-card rounded-2xl p-4 grid grid-cols-2 sm:grid-cols-5 gap-3 text-xs">
         <div>
           <div className="text-slate-500 text-[11px]">FSM 会话状态</div>
-          <div className="font-mono text-sm font-semibold text-cyan-300 mt-0.5 uppercase flex items-center gap-1.5 flex-wrap">
+          <div
+            className={`font-mono text-sm font-semibold mt-0.5 uppercase flex items-center gap-1.5 flex-wrap ${
+              session?.state === "degraded" || session?.state === "reconnecting"
+                ? "text-amber-300"
+                : "text-cyan-300"
+            }`}
+          >
             <span>
               {session?.state ?? "idle"} ({session?.role ?? "none"})
             </span>
+            {isDegraded && (
+              <span className="px-1.5 py-0.5 rounded bg-rose-500/20 border border-rose-400/45 text-[10px] text-rose-200 normal-case">
+                弱网降级
+              </span>
+            )}
+            {isLowBwMode && !isDegraded && (
+              <span className="px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-400/45 text-[10px] text-amber-200 normal-case">
+                低带宽
+              </span>
+            )}
             {isActive && session?.permissions.unattended && (
               <span className="px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-400/45 text-[10px] text-amber-200 normal-case">
                 无人值守
@@ -281,14 +463,50 @@ export const SessionPage: React.FC = () => {
           </div>
         </div>
         <div>
-          <div className="text-slate-500 text-[11px]">音频通道状态</div>
+          <div className="text-slate-500 text-[11px] flex items-center justify-between gap-1">
+            <span>音频通道状态</span>
+            {isActive && session?.role === "controller" && audioPermitted && (
+              <button
+                type="button"
+                disabled={togglingAudio}
+                onClick={handleToggleAudio}
+                className="text-[10px] text-cyan-400 hover:underline cursor-pointer disabled:opacity-50"
+              >
+                {audioUserEnabled ? "关闭" : "开启"}
+              </button>
+            )}
+          </div>
           <div className="flex items-center gap-1.5 mt-0.5 text-slate-200 truncate">
-            {session?.audio_available ? (
+            {!isActive ? (
+              <VolumeX className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+            ) : !audioPermitted || !audioUserEnabled ? (
+              <VolumeX className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+            ) : audioCongestionPaused ? (
+              <VolumeX className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+            ) : session?.audio_available ? (
               <Volume2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
             ) : (
               <VolumeX className="w-3.5 h-3.5 text-slate-500 shrink-0" />
             )}
-            <span className="truncate">{session?.audio_status ?? "—"}</span>
+            <span
+              className={`truncate ${
+                audioCongestionPaused
+                  ? "text-amber-200"
+                  : !audioUserEnabled && isActive
+                    ? "text-slate-400"
+                    : "text-slate-200"
+              }`}
+            >
+              {!isActive
+                ? session?.audio_status ?? "—"
+                : !audioPermitted
+                  ? "未授权"
+                  : !audioUserEnabled
+                    ? "已手动静音"
+                    : audioCongestionPaused
+                      ? "拥堵自动暂停"
+                      : `${session?.audio_status ?? "已开启"}${audioBitrateKbps > 0 ? ` (${audioBitrateKbps}kbps)` : ""}`}
+            </span>
           </div>
         </div>
         <div>
@@ -299,11 +517,81 @@ export const SessionPage: React.FC = () => {
         </div>
       </div>
 
+      {/* 弱网 / 低带宽保护与 ABR 生效状态横幅 */}
+      {showNetworkProtectionBanner && (
+        <div
+          className={`rounded-2xl border px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs ${
+            isDegraded
+              ? "bg-rose-950/25 border-rose-500/40"
+              : "bg-amber-950/25 border-amber-500/40"
+          }`}
+        >
+          <div className="space-y-1.5 min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <AlertTriangle
+                className={`w-4 h-4 shrink-0 ${isDegraded ? "text-rose-400" : "text-amber-400"}`}
+              />
+              <span
+                className={`font-semibold ${isDegraded ? "text-rose-100" : "text-amber-100"}`}
+              >
+                {isDegraded
+                  ? "弱网降级保护运行中 (Degraded) — 优先保障键鼠操控低延迟"
+                  : "低带宽省流模式运行中 — ABR 动态压低带宽占用"}
+              </span>
+              <span className="px-2 py-0.5 rounded bg-slate-900/90 border border-slate-700 font-mono text-[10px] text-cyan-200">
+                策略: {getDegradationPolicyLabel(session?.degradation_policy)}
+              </span>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono">
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-950/80 border border-slate-800 text-slate-200">
+                <Gauge className="w-3 h-3 text-cyan-400" />
+                ABR 实际生效：
+                {effectiveWidth > 0 ? `${effectiveWidth}×${effectiveHeight}` : "自适应"} @{" "}
+                {effectiveFps} FPS · {formatBitrateKbps(effectiveBitrateKbps, 1)}
+              </span>
+
+              {audioCongestionPaused && (
+                <span className="px-2 py-0.5 rounded bg-amber-500/15 border border-amber-500/35 text-amber-200">
+                  音频让路：拥堵自动暂停
+                </span>
+              )}
+              {!audioCongestionPaused && audioUserEnabled && audioBitrateKbps > 0 && audioBitrateKbps <= 32 && (
+                <span className="px-2 py-0.5 rounded bg-amber-500/15 border border-amber-500/35 text-amber-200">
+                  音频降码：{audioBitrateKbps} kbps
+                </span>
+              )}
+              {fileBudgetKbps === 0 && (
+                <span className="px-2 py-0.5 rounded bg-rose-500/15 border border-rose-500/35 text-rose-200">
+                  文件让路：已暂停 (0 kbps)
+                </span>
+              )}
+              {fileBudgetKbps != null && fileBudgetKbps > 0 && fileBudgetKbps < 1000 && (
+                <span className="px-2 py-0.5 rounded bg-amber-500/15 border border-amber-500/35 text-amber-200">
+                  文件限速：{formatBitrateKbps(fileBudgetKbps, 1)}
+                </span>
+              )}
+            </div>
+          </div>
+
+          {session?.role === "controller" && session.quality_preset !== "control_first" && (
+            <button
+              disabled={applyingPreset !== null}
+              onClick={() => handleApplyPreset("control_first")}
+              className="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold text-xs flex items-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-50"
+            >
+              <Zap className="w-3.5 h-3.5" />
+              {applyingPreset === "control_first" ? "切换中..." : "一键切至操控优先"}
+            </button>
+          )}
+        </div>
+      )}
+
       {isActive && session?.role === "controller" && (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
           {/* 原生视窗与画质控制 */}
           <div className="console-card rounded-2xl p-4 space-y-4">
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2 text-sm font-semibold text-slate-100">
                 <Sliders className="w-4 h-4 text-cyan-400" />
                 原生 D3D11 视窗与画质参数
@@ -315,6 +603,49 @@ export const SessionPage: React.FC = () => {
                 <Maximize2 className="w-3.5 h-3.5" />
                 全屏切换
               </button>
+            </div>
+
+            {/* 一键场景预设（含操控优先/低带宽省流） */}
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between text-[11px]">
+                <span className="text-slate-400 flex items-center gap-1">
+                  <Zap className="w-3 h-3 text-amber-400" />
+                  一键场景预设
+                </span>
+                <span className="font-mono text-slate-500">
+                  目标 {formatBitrateKbps(activeTargetBitratePreview, 1)}
+                  {effectiveBitrateKbps > 0 &&
+                    ` · 实效 ${effectiveWidth > 0 ? `${effectiveWidth}×${effectiveHeight}@${effectiveFps}` : `${effectiveFps}fps`} · ${formatBitrateKbps(effectiveBitrateKbps, 1)}`}
+                </span>
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5">
+                {QUICK_PRESET_OPTIONS.map((presetOpt) => {
+                  const selected = session.quality_preset === presetOpt.id;
+                  return (
+                    <button
+                      key={presetOpt.id}
+                      type="button"
+                      disabled={applyingPreset !== null}
+                      onClick={() => handleApplyPreset(presetOpt.id)}
+                      title={presetOpt.summary}
+                      className={`text-left px-2.5 py-1.5 rounded-lg border transition-all cursor-pointer disabled:opacity-50 ${
+                        selected
+                          ? presetOpt.lowBandwidth
+                            ? "bg-amber-500/20 border-amber-400/60 text-amber-100"
+                            : "bg-cyan-500/20 border-cyan-400/60 text-cyan-100"
+                          : presetOpt.lowBandwidth
+                            ? "bg-amber-950/20 border-amber-500/30 text-amber-200/90 hover:bg-amber-500/15"
+                            : "bg-slate-900/80 border-slate-800 text-slate-300 hover:border-slate-700"
+                      }`}
+                    >
+                      <div className="text-[11px] font-semibold truncate">{presetOpt.label}</div>
+                      <div className="text-[10px] font-mono text-slate-400 truncate mt-0.5">
+                        {presetOpt.badge}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
             </div>
 
             <div className="space-y-3 text-xs">
@@ -372,9 +703,59 @@ export const SessionPage: React.FC = () => {
                     }
                     className="w-full rounded-lg bg-slate-950 border border-slate-800 px-2.5 py-1.5 text-xs text-slate-100"
                   >
-                    {FPS_OPTIONS.map((fps) => (
+                    {fpsSelectOptions.map((fps) => (
                       <option key={fps} value={fps}>
                         {fps} FPS
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div>
+                  <label className="block text-slate-400 mb-1">目标码率上限</label>
+                  <select
+                    value={bitrateCapKbps}
+                    onChange={(e) =>
+                      applyVideoParams(
+                        resMode,
+                        qualLevel,
+                        targetFps,
+                        adaptive,
+                        Number(e.target.value),
+                        degradationPolicy
+                      )
+                    }
+                    className="w-full rounded-lg bg-slate-950 border border-slate-800 px-2.5 py-1.5 text-xs font-mono text-slate-100"
+                  >
+                    {BITRATE_CAP_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-slate-400 mb-1">弱网降级策略</label>
+                  <select
+                    value={degradationPolicy}
+                    onChange={(e) =>
+                      applyVideoParams(
+                        resMode,
+                        qualLevel,
+                        targetFps,
+                        adaptive,
+                        bitrateCapKbps,
+                        e.target.value as DegradationPolicy
+                      )
+                    }
+                    className="w-full rounded-lg bg-slate-950 border border-slate-800 px-2.5 py-1.5 text-xs text-slate-100"
+                  >
+                    {DEGRADATION_POLICY_OPTIONS.map((opt) => (
+                      <option key={opt.id} value={opt.id}>
+                        {opt.label}
                       </option>
                     ))}
                   </select>
@@ -553,11 +934,14 @@ export const SessionPage: React.FC = () => {
             <span>
               {isElevated ? (
                 <>
-                  被控端当前仅为<strong>普通管理员权限</strong>：进入 Windows <strong>锁屏 / 输入登录密码</strong>或 UAC 弹窗时仍会黑屏且无法注入键鼠。点击右侧启用系统权限服务后立即生效，无需断开重连。
+                  被控端当前仅为<strong>普通管理员权限</strong>：进入 Windows{" "}
+                  <strong>锁屏 / 输入登录密码</strong>或 UAC
+                  弹窗时仍会黑屏且无法注入键鼠。点击右侧启用系统权限服务后立即生效，无需断开重连。
                 </>
               ) : (
                 <>
-                  被控端当前以<strong>标准权限</strong>运行：无法控制管理员窗口、UAC 弹窗及锁屏登录密码界面。推荐一键启用系统权限服务。
+                  被控端当前以<strong>标准权限</strong>运行：无法控制管理员窗口、UAC
+                  弹窗及锁屏登录密码界面。推荐一键启用系统权限服务。
                 </>
               )}
             </span>
@@ -627,7 +1011,7 @@ export const SessionPage: React.FC = () => {
       )}
 
       <TelemetryCharts telemetry={telemetry} />
-      <PerformanceMonitor telemetry={telemetry} role={session?.role} />
+      <PerformanceMonitor telemetry={telemetry} role={session?.role} session={session} />
     </div>
   );
 };

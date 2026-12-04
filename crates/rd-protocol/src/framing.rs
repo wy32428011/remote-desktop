@@ -497,4 +497,112 @@ mod tests {
         raw[3] = 1;
         assert!(StreamHeader::decode(&raw).is_err());
     }
+
+    #[tokio::test]
+    async fn audio_control_qos_status_and_extended_reports_roundtrip() {
+        let audio = ControlFrame::from_proto(
+            MessageType::AudioControl,
+            10,
+            2,
+            &pb::AudioControl {
+                enabled: true,
+                muted: false,
+                reason: "low_bw".into(),
+                target_bitrate_kbps: 16,
+                channels: 1,
+                dtx: true,
+                congestion_paused: true,
+            },
+        )
+        .unwrap();
+        let bytes = audio.encode_to_bytes().unwrap();
+        let mut r = std::io::Cursor::new(bytes.to_vec());
+        let dec = read_control_frame(&mut r, |_, mt, _, ep| {
+            assert_eq!(mt, MessageType::AudioControl);
+            assert_eq!(ep, 2);
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let ac: pb::AudioControl = dec.decode_proto().unwrap();
+        assert_eq!(ac.target_bitrate_kbps, 16);
+        assert_eq!(ac.channels, 1);
+        assert!(ac.dtx);
+        assert!(ac.congestion_paused);
+
+        let qos = ControlFrame::from_proto(
+            MessageType::QosStatus,
+            11,
+            2,
+            &pb::QosStatus {
+                effective_width: 640,
+                effective_height: 360,
+                effective_fps: 5,
+                effective_bitrate_kbps: 120,
+                degraded: true,
+                low_bandwidth_mode: true,
+                remote_file_budget_kbps: 0,
+                audio_paused: true,
+                audio_bitrate_kbps: 0,
+                clipboard_throttled: true,
+                reason: "congestion".into(),
+            },
+        )
+        .unwrap();
+        let qbytes = qos.encode_to_bytes().unwrap();
+        let mut qr = std::io::Cursor::new(qbytes.to_vec());
+        let qdec = read_control_frame(&mut qr, |_, mt, _, _| {
+            assert_eq!(mt, MessageType::QosStatus);
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let qs: pb::QosStatus = qdec.decode_proto().unwrap();
+        assert!(qs.low_bandwidth_mode);
+        assert_eq!(qs.remote_file_budget_kbps, 0);
+        assert!(qs.audio_paused);
+
+        let sq = pb::SetQuality {
+            preset_id: "control_first".into(),
+            max_width: 640,
+            max_height: 360,
+            target_fps: 5,
+            max_bitrate_kbps: 160,
+            adaptive: true,
+            degradation_policy: "control_first".into(),
+            min_bitrate_kbps: 80,
+            min_fps: 5,
+        };
+        let sqf = ControlFrame::from_proto(MessageType::SetQuality, 12, 2, &sq).unwrap();
+        let sq_dec: pb::SetQuality = sqf.decode_proto().unwrap();
+        assert_eq!(sq_dec.degradation_policy, "control_first");
+        assert_eq!(sq_dec.min_bitrate_kbps, 80);
+        assert_eq!(sq_dec.min_fps, 5);
+
+        let rr = pb::ReceiverReport {
+            report_timestamp_us: 99,
+            config_id: 1,
+            last_complete_frame_id: 42,
+            rx_fps: 8.0,
+            render_fps: 8.0,
+            frame_loss_rate: 0.05,
+            packet_loss_rate: 0.04,
+            goodput_kbps: 180.0,
+            decode_time_ms: 2.0,
+            decode_queue_depth: 1,
+            estimated_e2e_ms: 95.0,
+            window_frame_loss_rate: 0.12,
+            window_packet_loss_rate: 0.09,
+            window_frames_received: 7,
+            window_frames_dropped: 1,
+            jitter_ms: 28.5,
+            waiting_for_idr: true,
+            stalled_ms: 420,
+        };
+        let rrf = ControlFrame::from_proto(MessageType::ReceiverReport, 13, 2, &rr).unwrap();
+        let rr_dec: pb::ReceiverReport = rrf.decode_proto().unwrap();
+        assert!(rr_dec.waiting_for_idr);
+        assert_eq!(rr_dec.stalled_ms, 420);
+        assert_eq!(rr_dec.window_frames_dropped, 1);
+    }
 }

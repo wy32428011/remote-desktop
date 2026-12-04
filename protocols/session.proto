@@ -105,6 +105,29 @@ message ReceiverReport {
   double decode_time_ms = 9;
   uint32 decode_queue_depth = 10;
   double estimated_e2e_ms = 11;
+  // Windowed (since previous report) deltas & stall indicators for responsive ABR
+  double window_frame_loss_rate = 12;
+  double window_packet_loss_rate = 13;
+  uint32 window_frames_received = 14;
+  uint32 window_frames_dropped = 15;
+  double jitter_ms = 16;
+  bool waiting_for_idr = 17;
+  uint32 stalled_ms = 18;
+}
+
+// Host -> Controller QoS state & low-bandwidth backpressure budget notification
+message QosStatus {
+  uint32 effective_width = 1;
+  uint32 effective_height = 2;
+  uint32 effective_fps = 3;
+  uint32 effective_bitrate_kbps = 4;
+  bool degraded = 5;
+  bool low_bandwidth_mode = 6;
+  uint32 remote_file_budget_kbps = 7; // 0 = pause Controller -> Host file uploads
+  bool audio_paused = 8;
+  uint32 audio_bitrate_kbps = 9;
+  bool clipboard_throttled = 10;
+  string reason = 11;
 }
 
 message ErrorMessage {

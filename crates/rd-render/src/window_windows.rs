@@ -52,11 +52,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::decoder_windows::MfHardwareDecoder;
 use crate::renderer_d3d11::{
-    create_d3d11_video_device, D3D11ZeroCopyRenderer, VideoViewportRect,
+    compute_video_rect_with_logical, create_d3d11_video_device, D3D11ZeroCopyRenderer,
+    VideoViewportRect,
 };
 use crate::{
     NativeDisplayFit, NativeFrameQueue, NativeViewportConfig, NativeViewportHandle,
-    NativeViewportStats, SharedViewportState, ViewportInputEvent,
+    NativeViewportStats, RelMouseCoalescer, SharedViewportState, ViewportInputEvent,
 };
 
 const HID_USAGE_PAGE_GENERIC: u16 = 0x01;
@@ -92,6 +93,7 @@ struct WindowUserState {
     base_title: String,
     hwnd: HWND,
     last_abs_move_at: Mutex<Instant>,
+    rel_coalescer: Mutex<RelMouseCoalescer>,
     captured_buttons: AtomicU32,
 }
 
@@ -218,6 +220,9 @@ impl WindowUserState {
     }
 
     fn set_relative_lock(&self, locked: bool) {
+        if !locked {
+            self.flush_rel_mouse(true);
+        }
         self.relative_mode.store(locked, Ordering::Relaxed);
         unsafe {
             if locked {
@@ -392,6 +397,7 @@ impl WindowUserState {
     }
 
     fn handle_mouse_button(&self, button: u32, pressed: bool, lparam: LPARAM) {
+        self.flush_rel_mouse(true);
         let (x_norm, y_norm) = self.client_lparam_to_norm(lparam);
         let bit = 1u32 << button.min(31);
         if pressed {
@@ -434,12 +440,31 @@ impl WindowUserState {
         if self.shared.view_only.load(Ordering::Relaxed) {
             return;
         }
+        self.flush_rel_mouse(true);
         let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
         if delta == 0 {
             return;
         }
         let (dx, dy) = if horizontal { (delta, 0) } else { (0, delta) };
         (self.on_input)(ViewportInputEvent::MouseWheel { dx, dy });
+    }
+
+    fn flush_rel_mouse(&self, force: bool) {
+        if self.shared.view_only.load(Ordering::Relaxed) {
+            return;
+        }
+        let now = Instant::now();
+        let emitted = {
+            let mut coalescer = self.rel_coalescer.lock();
+            if force {
+                coalescer.flush_force(now)
+            } else {
+                coalescer.flush_if_due(now)
+            }
+        };
+        if let Some((dx, dy)) = emitted {
+            (self.on_input)(ViewportInputEvent::MouseMoveRel { dx, dy });
+        }
     }
 
     fn handle_raw_input(&self, lparam: LPARAM) {
@@ -476,10 +501,13 @@ impl WindowUserState {
         if raw.header.dwType == RIM_TYPEMOUSE.0 {
             let mouse = unsafe { raw.data.mouse };
             if mouse.lLastX != 0 || mouse.lLastY != 0 {
-                (self.on_input)(ViewportInputEvent::MouseMoveRel {
-                    dx: mouse.lLastX,
-                    dy: mouse.lLastY,
-                });
+                let emitted =
+                    self.rel_coalescer
+                        .lock()
+                        .push(mouse.lLastX, mouse.lLastY, Instant::now());
+                if let Some((dx, dy)) = emitted {
+                    (self.on_input)(ViewportInputEvent::MouseMoveRel { dx, dy });
+                }
             }
         }
     }
@@ -685,6 +713,7 @@ pub(crate) fn spawn_native_viewport(
         queue: Mutex::new(NativeFrameQueue::new()),
         fit_mode: RwLock::new(cfg.fit_mode),
         cas_strength: RwLock::new(cfg.cas_sharpening.clamp(0.0, 1.0)),
+        logical_size: RwLock::new((cfg.initial_width.max(64), cfg.initial_height.max(64))),
         display_numeric_id: AtomicU32::new(cfg.display_numeric_id),
         topology_epoch: AtomicU32::new(cfg.topology_epoch),
         view_only: AtomicBool::new(cfg.view_only),
@@ -933,6 +962,7 @@ fn run_viewport_thread(
         base_title: cfg.title.clone(),
         hwnd,
         last_abs_move_at: Mutex::new(Instant::now() - Duration::from_secs(1)),
+        rel_coalescer: Mutex::new(RelMouseCoalescer::new(Duration::from_millis(8))),
         captured_buttons: AtomicU32::new(0),
     });
     let user_ptr = Box::into_raw(user_state);
@@ -961,16 +991,18 @@ fn run_viewport_thread(
     let mut last_nv12: Option<(windows::Win32::Graphics::Direct3D11::ID3D11Texture2D, u32, u32, bool)> = None;
     let mut last_fit = *shared.fit_mode.read();
     let mut last_cas = *shared.cas_strength.read();
+    let mut last_logical = *shared.logical_size.read();
     let mut last_badge = shared.path_badge.read().clone();
     let mut last_view_only = shared.view_only.load(Ordering::Relaxed);
     let mut fps_times: VecDeque<Instant> = VecDeque::with_capacity(160);
     let mut decoded_total = 0u64;
+    let mut decoded_for_config = 0u64;
     let mut last_title_fps: Option<u32> = None;
     let mut last_title_decoded: u64 = u64::MAX;
     let mut last_title_update = Instant::now() - Duration::from_secs(1);
     let mut last_prime_kf_at = Instant::now() - Duration::from_secs(2);
     let mut prime_kf_attempts: u32 = 0;
-    let mut consecutive_decode_errors: u32 = 0;
+    let mut consecutive_idr_decode_errors: u32 = 0;
     let mut force_sw_decoder = false;
 
     loop {
@@ -986,6 +1018,7 @@ fn run_viewport_thread(
         if user.closed.load(Ordering::Relaxed) || shared.stop_requested.load(Ordering::Relaxed) {
             break;
         }
+        user.flush_rel_mouse(false);
 
         if shared.toggle_fullscreen_req.swap(false, Ordering::Relaxed) {
             user.toggle_fullscreen();
@@ -999,6 +1032,7 @@ fn run_viewport_thread(
 
         let cur_fit = *shared.fit_mode.read();
         let cur_cas = *shared.cas_strength.read();
+        let cur_logical = *shared.logical_size.read();
         let mut need_redraw = user.needs_paint.swap(false, Ordering::Relaxed);
         if let Some((rw, rh)) = user.pending_resize.lock().take() {
             if let Err(err) = renderer.resize(rw, rh) {
@@ -1008,18 +1042,38 @@ fn run_viewport_thread(
                     let st = shared.stats.read();
                     let vw = if st.width > 0 { st.width } else { rw };
                     let vh = if st.height > 0 { st.height } else { rh };
-                    *user.video_rect.write() =
-                        crate::renderer_d3d11::compute_video_rect(rw, rh, vw, vh, cur_fit);
+                    *user.video_rect.write() = compute_video_rect_with_logical(
+                        rw,
+                        rh,
+                        vw,
+                        vh,
+                        cur_logical.0,
+                        cur_logical.1,
+                        cur_fit,
+                    );
                 }
                 need_redraw = true;
             }
         }
 
-        if cur_fit != last_fit || (cur_cas - last_cas).abs() > 0.001 {
+        if cur_fit != last_fit
+            || (cur_cas - last_cas).abs() > 0.001
+            || cur_logical != last_logical
+        {
             last_fit = cur_fit;
             last_cas = cur_cas;
+            last_logical = cur_logical;
             need_redraw = true;
         }
+
+        // Decode all currently queued frames in a burst, then render & present ONLY the latest frame
+        // so bursty network arrivals never pay per-frame Present/Waitable latency.
+        let mut latest_decoded: Option<(
+            crate::decoder_windows::DecodedGpuFrame,
+            VideoCodec,
+            bool,
+            f32,
+        )> = None;
 
         while let Some(pkt) = shared.queue.lock().pop() {
             let fw = pkt.width.max(64);
@@ -1047,7 +1101,9 @@ fn run_viewport_thread(
                         st.height = pkt.height;
                         st.zero_copy_gpu = d.is_d3d11va();
                         last_config_id = Some(pkt.config_id);
-                        consecutive_decode_errors = 0;
+                        decoded_for_config = 0;
+                        prime_kf_attempts = 0;
+                        consecutive_idr_decode_errors = 0;
                         Some(d)
                     }
                     Err(err) => {
@@ -1060,6 +1116,8 @@ fn run_viewport_thread(
                     dec.flush();
                 }
                 last_config_id = Some(pkt.config_id);
+                decoded_for_config = 0;
+                prime_kf_attempts = 0;
             }
 
             if let Some(dec) = decoder.as_mut() {
@@ -1069,51 +1127,16 @@ fn run_viewport_thread(
 
                 match dec_res {
                     Ok(Some(df)) => {
-                        consecutive_decode_errors = 0;
+                        consecutive_idr_decode_errors = 0;
                         prime_kf_attempts = 0;
-                        let t_ren = Instant::now();
-                        let render_res = renderer.render_and_present(
-                            &df.nv12_texture,
-                            df.width,
-                            df.height,
-                            cur_fit,
-                            cur_cas,
-                            full_range,
-                        );
-                        let render_ms = t_ren.elapsed().as_secs_f32() * 1000.0;
-
-                        if let Err(err) = render_res {
-                            warn!(error = %err, "D3D11 render_and_present failed");
-                        } else {
-                            *user.video_rect.write() = renderer.last_video_rect();
-                            last_nv12 = Some((df.nv12_texture, df.width, df.height, full_range));
-                            need_redraw = false;
-
-                            let now = Instant::now();
-                            fps_times.push_back(now);
-                            while fps_times
-                                .front()
-                                .is_some_and(|t| now.duration_since(*t) > Duration::from_secs(1))
-                            {
-                                fps_times.pop_front();
-                            }
-                            decoded_total += 1;
-
-                            let mut st = shared.stats.write();
-                            st.decoded_frames = decoded_total;
-                            st.render_fps = fps_times.len() as f32;
-                            st.decode_ms = decode_ms;
-                            st.render_ms = render_ms;
-                            st.zero_copy_gpu = df.zero_copy_gpu;
-                            st.codec = codec_label(codec);
-                            st.width = df.width;
-                            st.height = df.height;
-                        }
+                        decoded_for_config += 1;
+                        decoded_total += 1;
+                        latest_decoded = Some((df, codec, full_range, decode_ms));
                     }
                     Ok(None) => {
-                        // Some decoders buffer 1-2 initial frames before outputting the first decoded frame.
-                        // Rate-limit priming keyframe requests so slow links don't suffer IDR storms.
-                        if decoded_total == 0
+                        // Some decoders buffer 1-2 initial frames after start or config_id flush.
+                        // Track per-config decoded frames so resolution changes at low FPS never stall.
+                        if decoded_for_config == 0
                             && prime_kf_attempts < 4
                             && last_prime_kf_at.elapsed() >= Duration::from_millis(1200)
                         {
@@ -1123,15 +1146,26 @@ fn run_viewport_thread(
                         }
                     }
                     Err(err) => {
-                        consecutive_decode_errors = consecutive_decode_errors.saturating_add(1);
+                        // Clear queued P-frames & arm waiting_for_idr immediately so stale P-frames
+                        // are never fed into the freshly-flushed decoder before the recovery IDR arrives.
+                        shared.queue.lock().clear_for_new_config();
+                        if pkt.is_keyframe {
+                            consecutive_idr_decode_errors =
+                                consecutive_idr_decode_errors.saturating_add(1);
+                        }
                         warn!(
                             error = %err,
-                            consecutive_decode_errors,
+                            is_keyframe = pkt.is_keyframe,
+                            consecutive_idr_decode_errors,
                             is_d3d11va = dec.is_d3d11va(),
-                            "MF decoder error; flushing and requesting IDR"
+                            "MF decoder error; cleared queue, flushed decoder, and requesting IDR"
                         );
-                        if consecutive_decode_errors >= 3 && dec.is_d3d11va() && !force_sw_decoder {
-                            warn!("D3D11VA hardware decoder repeatedly failed; falling back to software MF decoder");
+                        if pkt.is_keyframe
+                            && consecutive_idr_decode_errors >= 3
+                            && dec.is_d3d11va()
+                            && !force_sw_decoder
+                        {
+                            warn!("D3D11VA hardware decoder repeatedly failed on IDR frames; falling back to software MF decoder");
                             force_sw_decoder = true;
                             decoder = None;
                         } else {
@@ -1141,15 +1175,81 @@ fn run_viewport_thread(
                             last_prime_kf_at = Instant::now();
                             (on_request_keyframe)();
                         }
+                        break;
                     }
                 }
             }
         }
 
+        if let Some((df, codec, full_range, decode_ms)) = latest_decoded {
+            let (logical_w, logical_h) = {
+                let mut lsz = shared.logical_size.write();
+                let (lw, lh) = *lsz;
+                let video_aspect = (df.width.max(1) as f32) / (df.height.max(1) as f32);
+                let logical_aspect = (lw.max(1) as f32) / (lh.max(1) as f32);
+                let aspect_diff = ((video_aspect / logical_aspect) - 1.0).abs();
+                if aspect_diff > 0.08 || (df.width > lw || df.height > lh) {
+                    *lsz = (df.width, df.height);
+                }
+                *lsz
+            };
+            last_logical = (logical_w, logical_h);
+
+            let t_ren = Instant::now();
+            let render_res = renderer.render_and_present_with_logical(
+                &df.nv12_texture,
+                df.width,
+                df.height,
+                logical_w,
+                logical_h,
+                cur_fit,
+                cur_cas,
+                full_range,
+            );
+            let render_ms = t_ren.elapsed().as_secs_f32() * 1000.0;
+
+            if let Err(err) = render_res {
+                warn!(error = %err, "D3D11 render_and_present failed");
+            } else {
+                *user.video_rect.write() = renderer.last_video_rect();
+                last_nv12 = Some((df.nv12_texture, df.width, df.height, full_range));
+                need_redraw = false;
+
+                let now = Instant::now();
+                fps_times.push_back(now);
+                while fps_times
+                    .front()
+                    .is_some_and(|t| now.duration_since(*t) > Duration::from_secs(1))
+                {
+                    fps_times.pop_front();
+                }
+
+                let mut st = shared.stats.write();
+                st.decoded_frames = decoded_total;
+                st.render_fps = fps_times.len() as f32;
+                st.decode_ms = decode_ms;
+                st.render_ms = render_ms;
+                st.zero_copy_gpu = df.zero_copy_gpu;
+                st.codec = codec_label(codec);
+                st.width = df.width;
+                st.height = df.height;
+            }
+        }
+
         if need_redraw {
             if let Some((tex, vw, vh, full_range)) = &last_nv12 {
+                let (logical_w, logical_h) = *shared.logical_size.read();
                 if renderer
-                    .render_and_present(tex, *vw, *vh, cur_fit, cur_cas, *full_range)
+                    .render_and_present_with_logical(
+                        tex,
+                        *vw,
+                        *vh,
+                        logical_w,
+                        logical_h,
+                        cur_fit,
+                        cur_cas,
+                        *full_range,
+                    )
                     .is_ok()
                 {
                     *user.video_rect.write() = renderer.last_video_rect();

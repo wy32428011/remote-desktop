@@ -59,6 +59,7 @@ pub enum MessageType {
     VideoConfigAck = 1202,
     RequestKeyframe = 1203,
     SetQuality = 1204,
+    AudioControl = 1205,
     InputEvent = 1301,
     InputReset = 1302,
     Ping = 1401,
@@ -69,6 +70,7 @@ pub enum MessageType {
     DisplayList = 1701,
     DisplaySwitch = 1702,
     ReceiverReport = 1801,
+    QosStatus = 1802,
     Error = 1901,
 }
 
@@ -88,6 +90,7 @@ impl TryFrom<u16> for MessageType {
             1202 => Ok(Self::VideoConfigAck),
             1203 => Ok(Self::RequestKeyframe),
             1204 => Ok(Self::SetQuality),
+            1205 => Ok(Self::AudioControl),
             1301 => Ok(Self::InputEvent),
             1302 => Ok(Self::InputReset),
             1401 => Ok(Self::Ping),
@@ -98,6 +101,7 @@ impl TryFrom<u16> for MessageType {
             1701 => Ok(Self::DisplayList),
             1702 => Ok(Self::DisplaySwitch),
             1801 => Ok(Self::ReceiverReport),
+            1802 => Ok(Self::QosStatus),
             1901 => Ok(Self::Error),
             _ => Err(rd_core::RdError::Protocol(format!("未知控制消息类型: {v}"))),
         }

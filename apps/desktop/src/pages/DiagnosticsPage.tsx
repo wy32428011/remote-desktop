@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import { api } from "../services/tauri";
 import { useAppStore } from "../stores/appStore";
+import { formatBitrateKbps } from "../utils/format";
 
 export const DiagnosticsPage: React.FC = () => {
   const diagnostics = useAppStore((s) => s.diagnostics);
@@ -446,6 +447,37 @@ export const DiagnosticsPage: React.FC = () => {
                 <div className="text-[11px] text-slate-500">采集/渲染丢帧</div>
                 <div className="font-mono text-slate-200 mt-1">
                   {tel.frames_dropped} ({(tel.frame_loss_rate * 100).toFixed(2)}%)
+                </div>
+              </div>
+              <div className="rounded-lg bg-slate-950/75 border border-slate-800 p-2.5">
+                <div className="text-[11px] text-slate-500">实时码率 / 估算带宽</div>
+                <div className="font-mono text-cyan-300 mt-1">
+                  {formatBitrateKbps(tel.bitrate_kbps, 1)}
+                  {tel.bandwidth_estimate_kbps != null && tel.bandwidth_estimate_kbps > 0
+                    ? ` / ${formatBitrateKbps(tel.bandwidth_estimate_kbps, 1)}`
+                    : ""}
+                </div>
+              </div>
+              <div className="rounded-lg bg-slate-950/75 border border-slate-800 p-2.5">
+                <div className="text-[11px] text-slate-500">控制 RTT / QUIC CWND</div>
+                <div className="font-mono text-slate-200 mt-1">
+                  {tel.app_rtt_ms != null ? `${tel.app_rtt_ms.toFixed(0)}ms` : "-"} /{" "}
+                  {tel.cwnd_bytes != null && tel.cwnd_bytes > 0
+                    ? `${Math.round(tel.cwnd_bytes / 1024)} KiB`
+                    : "-"}
+                </div>
+              </div>
+              <div className="rounded-lg bg-slate-950/75 border border-slate-800 p-2.5">
+                <div className="text-[11px] text-slate-500">弱网保护 / 文件预算</div>
+                <div
+                  className={`font-mono mt-1 ${
+                    tel.degraded ? "text-rose-300" : tel.low_bandwidth_mode ? "text-amber-300" : "text-emerald-300"
+                  }`}
+                >
+                  {tel.degraded ? "降级保护" : tel.low_bandwidth_mode ? "低带宽" : "正常"}
+                  {tel.file_transfer_budget_kbps != null
+                    ? ` · ${formatBitrateKbps(tel.file_transfer_budget_kbps, 1)}`
+                    : ""}
                 </div>
               </div>
             </div>

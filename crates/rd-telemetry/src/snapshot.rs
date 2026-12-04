@@ -50,6 +50,22 @@ pub struct TelemetrySnapshot {
     pub rtt_ms: Option<f32>,
     pub rtt_baseline_ms: Option<f32>,
     pub rtt_p95_ms: Option<f32>,
+    /// Application-level control-stream Ping/Pong RTT (kept separate from QUIC transport RTT
+    /// so HoL blocking never pollutes `rtt_baseline_ms`).
+    #[serde(default)]
+    pub app_rtt_ms: Option<f32>,
+    #[serde(default)]
+    pub cwnd_bytes: u64,
+    #[serde(default)]
+    pub bandwidth_estimate_kbps: Option<u32>,
+    #[serde(default)]
+    pub degraded: bool,
+    #[serde(default)]
+    pub low_bandwidth_mode: bool,
+    #[serde(default)]
+    pub audio_paused: bool,
+    #[serde(default)]
+    pub file_transfer_budget_kbps: Option<u32>,
     pub capture_fps: f32,
     pub encode_fps: f32,
     #[serde(default)]
@@ -94,6 +110,13 @@ impl Default for TelemetrySnapshot {
             rtt_ms: None,
             rtt_baseline_ms: None,
             rtt_p95_ms: None,
+            app_rtt_ms: None,
+            cwnd_bytes: 0,
+            bandwidth_estimate_kbps: None,
+            degraded: false,
+            low_bandwidth_mode: false,
+            audio_paused: false,
+            file_transfer_budget_kbps: None,
             capture_fps: 0.0,
             encode_fps: 0.0,
             rx_fps: 0.0,

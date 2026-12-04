@@ -1,15 +1,20 @@
-//! Adaptive bitrate, resolution, FPS, and file-transfer pacing controller (spec Chapter 7).
+//! Adaptive bitrate, resolution, FPS, audio yield, and file-transfer pacing controller (spec Chapter 7).
 
-use rd_core::VideoConfigSettings;
+use rd_core::{
+    DegradationPolicy, VideoConfigSettings, MAX_VIDEO_BITRATE_KBPS, MAX_VIDEO_FPS,
+    MIN_VIDEO_BITRATE_KBPS, MIN_VIDEO_FPS,
+};
 use rd_telemetry::PathKind;
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct QosObservation {
     pub rtt_ms: f32,
     pub rtt_baseline_ms: f32,
+    /// Windowed selected-path TX packet loss rate (0.0..=1.0).
     pub packet_loss_rate: f32,
+    /// Windowed video frame loss rate (0.0..=1.0).
     pub frame_loss_rate: f32,
     pub goodput_kbps: f32,
     pub send_queue_age_ms: f32,
@@ -18,6 +23,16 @@ pub struct QosObservation {
     pub path_kind: PathKind,
     pub encode_ms: f32,
     pub decode_ms: f32,
+    /// Optional transport congestion controller / cwnd-based sustainable bandwidth estimate (kbps).
+    pub bandwidth_estimate_kbps: Option<f32>,
+    /// Number of QUIC congestion events observed since the previous window.
+    pub congestion_events_delta: u64,
+    /// Whether the receiver is currently stalled waiting for a recovery IDR keyframe.
+    pub waiting_for_idr: bool,
+    /// How long the receiver has gone without rendering a new frame while expecting video (ms).
+    pub stalled_ms: u32,
+    /// Receiver-observed inter-arrival jitter (ms).
+    pub jitter_ms: f32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,11 +41,43 @@ pub struct AbrDecision {
     pub target_height: u32,
     pub target_fps: u32,
     pub target_bitrate_kbps: u32,
-    /// Dynamic bandwidth budget reserved for file transfer (`0` = paused during congestion).
+    /// Dynamic bandwidth budget reserved for file transfer (`0` = paused during congestion or narrow links).
     pub file_transfer_budget_kbps: u32,
     pub request_keyframe: bool,
     pub flush_stale_frames: bool,
+    /// True when the link is degraded (congested, stepped down below target, or on constrained Relay).
+    #[serde(default)]
+    pub degraded: bool,
+    /// True when operating in ultra-low-bandwidth protection (`<= 500 kbps` or `ControlFirst` low rate).
+    #[serde(default)]
+    pub low_bandwidth_mode: bool,
+    /// True when static still-frame high-bitrate refinement MUST be disabled to prevent congestion spikes.
+    #[serde(default)]
+    pub disable_still_refine: bool,
+    /// Recommended Opus audio bitrate in kbps (`0` when `audio_paused == true`).
+    #[serde(default = "default_audio_bitrate_kbps")]
+    pub audio_bitrate_kbps: u32,
+    /// True when ABR auto-pauses audio to preserve control & minimal video usability (`< 200 kbps` / severe floor congestion).
+    #[serde(default)]
+    pub audio_paused: bool,
+    /// True when Opus should switch to mono + VoIP/DTX (`< 450 kbps`).
+    #[serde(default)]
+    pub audio_mono: bool,
+    /// True when clipboard background transfers should be throttled/chunked conservatively.
+    #[serde(default)]
+    pub clipboard_throttled: bool,
+    /// Maximum UDP/QUIC datagram fragments allowed per P-frame before switching to bounded short stream.
+    #[serde(default = "default_max_datagram_frags")]
+    pub max_datagram_frags_per_pframe: u16,
     pub reason: String,
+}
+
+fn default_audio_bitrate_kbps() -> u32 {
+    64
+}
+
+fn default_max_datagram_frags() -> u16 {
+    24
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,7 +89,31 @@ struct QualityTier {
     max_bitrate_kbps: u32,
 }
 
+/// Ordered quality tiers spanning ultra-low survival links (80 kbps @ 360p5) up to 4K60 (50 Mbps).
 const TIERS: &[QualityTier] = &[
+    // Ultra-low bandwidth survival tiers (control-first usability under 100-450 kbps)
+    QualityTier {
+        width: 640,
+        height: 360,
+        fps: 5,
+        min_bitrate_kbps: 80,
+        max_bitrate_kbps: 160,
+    },
+    QualityTier {
+        width: 640,
+        height: 360,
+        fps: 10,
+        min_bitrate_kbps: 150,
+        max_bitrate_kbps: 300,
+    },
+    QualityTier {
+        width: 854,
+        height: 480,
+        fps: 12,
+        min_bitrate_kbps: 250,
+        max_bitrate_kbps: 450,
+    },
+    // Standard -> 4K tiers
     QualityTier {
         width: 960,
         height: 540,
@@ -87,15 +158,23 @@ const TIERS: &[QualityTier] = &[
     },
 ];
 
+const TIER_720P30_IDX: usize = 4;
+
+/// Dynamic percentage scale ladder allowing even 4K (`3840x2160`) to downscale cleanly all the way to `640x360`.
+const OVERRIDE_SCALE_LADDER: &[u32] = &[100, 75, 50, 34, 25, 16];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct UserVideoOverride {
     target_width: u32,
     target_height: u32,
     target_fps: u32,
     target_bitrate_kbps: u32,
-    /// Current dynamic scale divisor in percent (100 = full user resolution, 75 or 50 under congestion).
-    scale_pct: u32,
+    /// Index into `OVERRIDE_SCALE_LADDER` (`0` = 100%, up to `5` = 16% / `640x360` floor).
+    scale_idx: usize,
     current_fps: u32,
+    policy: DegradationPolicy,
+    min_bitrate_kbps: u32,
+    min_fps: u32,
 }
 
 pub struct AbrController {
@@ -106,6 +185,11 @@ pub struct AbrController {
     current_tier: usize,
     current_bitrate_kbps: u32,
     current_path: PathKind,
+    policy: DegradationPolicy,
+    min_bitrate_kbps: u32,
+    min_fps: u32,
+    in_congestion: bool,
+    last_loss_rate: f32,
     user_override: Option<UserVideoOverride>,
     stable_since: Option<Instant>,
     last_tier_change: Instant,
@@ -122,7 +206,8 @@ impl AbrController {
     ) -> Self {
         let cap_w = cfg.width.min(negotiated_max_width).max(320);
         let cap_h = cfg.height.min(negotiated_max_height).max(240);
-        let cap_fps = cfg.fps.min(negotiated_max_fps).max(15);
+        let cap_fps = cfg.fps.min(negotiated_max_fps).max(MIN_VIDEO_FPS);
+        let policy = cfg.degradation_policy;
 
         let (init_w, init_h, init_fps, init_kbps) = if initial_path == PathKind::Relay {
             (
@@ -132,7 +217,7 @@ impl AbrController {
                 cfg.relay_profile.initial_bitrate_kbps,
             )
         } else {
-            // Spec section 7.3: Direct probing starts at 1080p30 / 4 Mbps and ramps up when stable
+            // Spec section 7.3: Direct probing starts at <=1080p initial profile and ramps up when stable
             (
                 1920u32.min(cap_w),
                 1080u32.min(cap_h),
@@ -149,8 +234,13 @@ impl AbrController {
             cap_height: cap_h,
             cap_fps,
             current_tier: tier_idx,
-            current_bitrate_kbps: init_kbps.max(400),
+            current_bitrate_kbps: init_kbps.clamp(MIN_VIDEO_BITRATE_KBPS, MAX_VIDEO_BITRATE_KBPS),
             current_path: initial_path,
+            policy,
+            min_bitrate_kbps: MIN_VIDEO_BITRATE_KBPS,
+            min_fps: MIN_VIDEO_FPS,
+            in_congestion: false,
+            last_loss_rate: 0.0,
             user_override: None,
             stable_since: Some(now),
             last_tier_change: now,
@@ -160,9 +250,8 @@ impl AbrController {
 
     /// Applies independent user-selected resolution, frame rate, bitrate (quality), and ABR toggle.
     ///
-    /// Unlike the legacy coupled tier table, this honors arbitrary combinations such as
-    /// `2560x1440 @ 30fps / 22 Mbps` (crisp office text) or `1920x1080 @ 120fps / 18 Mbps`.
-    /// When `adaptive == false`, ABR will never overwrite the user's resolution, FPS, or bitrate.
+    /// When `adaptive == false`, ABR will never overwrite the user's resolution, FPS, or bitrate,
+    /// while still yielding background file transfer and audio under severe congestion.
     pub fn apply_user_override(
         &mut self,
         target_width: u32,
@@ -171,33 +260,73 @@ impl AbrController {
         target_bitrate_kbps: u32,
         adaptive: bool,
     ) -> AbrDecision {
+        self.apply_user_override_with_policy(
+            target_width,
+            target_height,
+            target_fps,
+            target_bitrate_kbps,
+            adaptive,
+            self.policy,
+            None,
+            None,
+        )
+    }
+
+    /// Applies independent user video settings along with explicit degradation policy and optional floors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_user_override_with_policy(
+        &mut self,
+        target_width: u32,
+        target_height: u32,
+        target_fps: u32,
+        target_bitrate_kbps: u32,
+        adaptive: bool,
+        policy: DegradationPolicy,
+        min_bitrate_kbps: Option<u32>,
+        min_fps: Option<u32>,
+    ) -> AbrDecision {
         let now = Instant::now();
         let w = (target_width.clamp(320, 3840) & !1).max(64);
         let h = (target_height.clamp(240, 2160) & !1).max(64);
-        let fps = target_fps.clamp(15, 240);
-        let br = target_bitrate_kbps.clamp(400, 100_000);
+        let fps = target_fps.clamp(MIN_VIDEO_FPS, MAX_VIDEO_FPS);
+        let br = target_bitrate_kbps.clamp(MIN_VIDEO_BITRATE_KBPS, MAX_VIDEO_BITRATE_KBPS);
+        let eff_min_br = min_bitrate_kbps
+            .unwrap_or(MIN_VIDEO_BITRATE_KBPS)
+            .clamp(MIN_VIDEO_BITRATE_KBPS, br);
+        let eff_min_fps = min_fps
+            .unwrap_or(MIN_VIDEO_FPS)
+            .clamp(MIN_VIDEO_FPS, fps);
 
         self.cap_width = w;
         self.cap_height = h;
         self.cap_fps = fps;
         self.cfg.max_bitrate_kbps = br;
         self.cfg.adaptive_bitrate = adaptive;
+        self.cfg.degradation_policy = policy;
+        self.policy = policy;
+        self.min_bitrate_kbps = eff_min_br;
+        self.min_fps = eff_min_fps;
 
+        // Honor configured Relay max_bitrate_kbps without artificially raising it to 2500 kbps!
         let effective_br = if adaptive && self.current_path == PathKind::Relay {
-            br.min(self.cfg.relay_profile.max_bitrate_kbps.max(2500))
+            br.min(self.cfg.relay_profile.max_bitrate_kbps.max(eff_min_br))
         } else {
             br
         };
 
         self.current_bitrate_kbps = effective_br;
         self.current_tier = Self::find_tier_index(w, h, fps, w, h, fps);
+        self.in_congestion = false;
         self.user_override = Some(UserVideoOverride {
             target_width: w,
             target_height: h,
             target_fps: fps,
             target_bitrate_kbps: br,
-            scale_pct: 100,
+            scale_idx: 0,
             current_fps: fps,
+            policy,
+            min_bitrate_kbps: eff_min_br,
+            min_fps: eff_min_fps,
         });
         self.stable_since = Some(now);
         self.last_tier_change = now;
@@ -213,20 +342,108 @@ impl AbrController {
     }
 
     fn scaled_override_dims(ov: UserVideoOverride) -> (u32, u32) {
-        if ov.scale_pct >= 100 {
+        let pct = OVERRIDE_SCALE_LADDER
+            .get(ov.scale_idx)
+            .copied()
+            .unwrap_or(16);
+        if pct >= 100 {
             return (ov.target_width, ov.target_height);
         }
-        let w = (((ov.target_width as u64 * ov.scale_pct as u64) / 100) as u32 & !1).max(640).min(ov.target_width);
-        let h = (((ov.target_height as u64 * ov.scale_pct as u64) / 100) as u32 & !1).max(360).min(ov.target_height);
+        let min_w = ov.target_width.min(640);
+        let min_h = ov.target_height.min(360);
+        let w = ((((ov.target_width as u64 * pct as u64) / 100) as u32) & !1)
+            .max(min_w)
+            .min(ov.target_width);
+        let h = ((((ov.target_height as u64 * pct as u64) / 100) as u32) & !1)
+            .max(min_h)
+            .min(ov.target_height);
         (w, h)
+    }
+
+    fn can_scale_down_override(ov: UserVideoOverride) -> bool {
+        let cur = Self::scaled_override_dims(ov);
+        let mut probe = ov;
+        for next_idx in (ov.scale_idx + 1)..OVERRIDE_SCALE_LADDER.len() {
+            probe.scale_idx = next_idx;
+            if Self::scaled_override_dims(probe) != cur {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn step_down_override_scale(ov: &mut UserVideoOverride) -> bool {
+        let cur = Self::scaled_override_dims(*ov);
+        for next_idx in (ov.scale_idx + 1)..OVERRIDE_SCALE_LADDER.len() {
+            let mut probe = *ov;
+            probe.scale_idx = next_idx;
+            if Self::scaled_override_dims(probe) != cur {
+                ov.scale_idx = next_idx;
+                return true;
+            }
+        }
+        false
+    }
+
+    fn step_up_override_scale(ov: UserVideoOverride) -> Option<usize> {
+        if ov.scale_idx == 0 {
+            return None;
+        }
+        let cur = Self::scaled_override_dims(ov);
+        for prev_idx in (0..ov.scale_idx).rev() {
+            let mut probe = ov;
+            probe.scale_idx = prev_idx;
+            if Self::scaled_override_dims(probe) != cur {
+                return Some(prev_idx);
+            }
+        }
+        None
+    }
+
+    fn step_down_fps(current_fps: u32, min_fps: u32) -> Option<u32> {
+        let floor = min_fps.max(MIN_VIDEO_FPS);
+        if current_fps <= floor {
+            return None;
+        }
+        let next = if current_fps > 60 {
+            (current_fps / 2).max(60)
+        } else if current_fps > 30 {
+            30
+        } else if current_fps > 15 {
+            15
+        } else if current_fps > 10 {
+            10
+        } else {
+            floor
+        }
+        .max(floor);
+        (next < current_fps).then_some(next)
+    }
+
+    fn step_up_fps(current_fps: u32, target_fps: u32) -> Option<u32> {
+        if current_fps >= target_fps {
+            return None;
+        }
+        let next = if current_fps < 10 {
+            10
+        } else if current_fps < 15 {
+            15
+        } else if current_fps < 30 {
+            30
+        } else {
+            (current_fps * 2).min(target_fps)
+        }
+        .min(target_fps);
+        (next > current_fps).then_some(next)
     }
 
     fn min_bitrate_for_dims(w: u32, h: u32, fps: u32) -> u32 {
         let pixels = (w as f64) * (h as f64);
-        let area = (pixels / (1920.0 * 1080.0)).max(0.25);
-        let fps_f = (fps as f64 / 30.0).clamp(0.5, 3.0);
-        // Roughly 2.2 Mbps floor for 1080p30 before downscaling resolution so text stays readable
-        ((2200.0 * area.powf(0.75) * fps_f.powf(0.45)).round() as u32).clamp(500, 12_000)
+        let area = (pixels / (1920.0 * 1080.0)).max(0.08);
+        let fps_f = (fps as f64 / 30.0).clamp(0.16, 3.0);
+        // Smooth perceptual curve: ~2000 kbps for 1080p30 down to ~110-140 kbps for 360p5.
+        ((2000.0 * area.powf(0.80) * fps_f.powf(0.50)).round() as u32)
+            .clamp(MIN_VIDEO_BITRATE_KBPS, 12_000)
     }
 
     fn find_tier_index(w: u32, h: u32, fps: u32, cap_w: u32, cap_h: u32, cap_fps: u32) -> usize {
@@ -261,12 +478,67 @@ impl AbrController {
                 .relay_profile
                 .max_bitrate_kbps
                 .min(self.cfg.max_bitrate_kbps)
+                .max(self.min_bitrate_kbps)
         } else {
-            self.cfg.max_bitrate_kbps
+            self.cfg.max_bitrate_kbps.max(self.min_bitrate_kbps)
         }
     }
 
-    pub fn current_decision(&self, reason: impl Into<String>) -> AbrDecision {
+    fn compute_file_budget(&self, congested: bool) -> u32 {
+        if congested || self.current_bitrate_kbps < 500 {
+            0
+        } else if self.current_bitrate_kbps < 1500 {
+            self.current_bitrate_kbps / 6
+        } else {
+            self.current_bitrate_kbps / 3
+        }
+    }
+
+    fn compute_audio_policy(&self, congested: bool, severe: bool) -> (bool, u32, bool) {
+        let br = self.current_bitrate_kbps;
+        let pause_threshold = match self.policy {
+            DegradationPolicy::ControlFirst => 300,
+            DegradationPolicy::LowBandwidth => 240,
+            _ => 200,
+        };
+        if br < pause_threshold || (severe && br <= 350) || (congested && br <= 220) {
+            // Pause audio completely to protect keyboard/mouse input and minimal video.
+            (true, 0, true)
+        } else if br < 450 || (congested && br < 650) {
+            (false, 16, true)
+        } else if br < 900 || self.current_path == PathKind::Relay {
+            (false, 24, true)
+        } else {
+            (false, 64, false)
+        }
+    }
+
+    fn compute_max_datagram_frags(&self, congested: bool) -> u16 {
+        if self.current_bitrate_kbps < 450 || self.last_loss_rate > 0.02 || congested {
+            3
+        } else if self.current_bitrate_kbps < 1200 || self.current_path == PathKind::Relay {
+            6
+        } else {
+            24
+        }
+    }
+
+    fn is_stepped_down(&self) -> bool {
+        if let Some(ov) = self.user_override {
+            ov.scale_idx > 0
+                || ov.current_fps < ov.target_fps
+                || self.current_bitrate_kbps < (ov.target_bitrate_kbps * 85) / 100
+        } else {
+            self.current_tier < self.max_allowed_tier() && self.current_bitrate_kbps <= 1200
+        }
+    }
+
+    fn build_decision(
+        &self,
+        reason: impl Into<String>,
+        congested: bool,
+        severe: bool,
+    ) -> AbrDecision {
         let (w, h, fps) = if let Some(ov) = self.user_override {
             let (sw, sh) = Self::scaled_override_dims(ov);
             (sw, sh, ov.current_fps)
@@ -278,50 +550,186 @@ impl AbrController {
                 tier.fps.min(self.cap_fps),
             )
         };
+        let low_bw = self.current_bitrate_kbps <= 500
+            || (matches!(
+                self.policy,
+                DegradationPolicy::ControlFirst | DegradationPolicy::LowBandwidth
+            ) && self.current_bitrate_kbps <= 900);
+        let degraded = congested || low_bw || self.is_stepped_down();
+        let disable_still_refine = self.current_bitrate_kbps < 2500
+            || degraded
+            || low_bw
+            || self.current_path == PathKind::Relay;
+        let (audio_paused, audio_bitrate_kbps, audio_mono) =
+            self.compute_audio_policy(congested, severe);
+        let file_transfer_budget_kbps = self.compute_file_budget(congested);
+        let clipboard_throttled = congested || self.current_bitrate_kbps < 600;
+        let max_datagram_frags_per_pframe = self.compute_max_datagram_frags(congested);
+
         AbrDecision {
             target_width: w,
             target_height: h,
             target_fps: fps,
             target_bitrate_kbps: self.current_bitrate_kbps,
-            file_transfer_budget_kbps: self.current_bitrate_kbps / 4,
+            file_transfer_budget_kbps,
             request_keyframe: false,
             flush_stale_frames: false,
+            degraded,
+            low_bandwidth_mode: low_bw,
+            disable_still_refine,
+            audio_bitrate_kbps,
+            audio_paused,
+            audio_mono,
+            clipboard_throttled,
+            max_datagram_frags_per_pframe,
             reason: reason.into(),
         }
     }
 
+    pub fn current_decision(&self, reason: impl Into<String>) -> AbrDecision {
+        self.build_decision(reason, self.in_congestion, false)
+    }
+
+    fn step_down_override_for_bitrate(
+        &mut self,
+        now: Instant,
+        allow_multi_step: bool,
+    ) -> bool {
+        let Some(ov) = &mut self.user_override else {
+            return false;
+        };
+        if !self.cfg.adaptive_resolution && !self.cfg.adaptive_fps {
+            return false;
+        }
+        if !allow_multi_step && now.duration_since(self.last_tier_change) < Duration::from_secs(2) {
+            return false;
+        }
+
+        let max_steps = if allow_multi_step { 8 } else { 1 };
+        let mut changed = false;
+        for _ in 0..max_steps {
+            let (cur_w, cur_h) = Self::scaled_override_dims(*ov);
+            let floor_br = Self::min_bitrate_for_dims(cur_w, cur_h, ov.current_fps);
+            if self.current_bitrate_kbps >= floor_br {
+                break;
+            }
+            let stepped = match ov.policy {
+                DegradationPolicy::Clarity => {
+                    // Clarity prefers preserving resolution until FPS drops to 10fps, then downscales.
+                    if self.cfg.adaptive_fps && ov.current_fps > ov.min_fps.max(10) {
+                        if let Some(nf) = Self::step_down_fps(ov.current_fps, ov.min_fps.max(10)) {
+                            ov.current_fps = nf;
+                            true
+                        } else {
+                            false
+                        }
+                    } else if self.cfg.adaptive_resolution && Self::can_scale_down_override(*ov) {
+                        Self::step_down_override_scale(ov)
+                    } else if self.cfg.adaptive_fps {
+                        if let Some(nf) = Self::step_down_fps(ov.current_fps, ov.min_fps) {
+                            ov.current_fps = nf;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                }
+                DegradationPolicy::ControlFirst | DegradationPolicy::LowBandwidth => {
+                    // ControlFirst/LowBandwidth aggressively sheds resolution & FPS so input/latency stays crisp.
+                    if self.cfg.adaptive_resolution && Self::can_scale_down_override(*ov) {
+                        Self::step_down_override_scale(ov)
+                    } else if self.cfg.adaptive_fps {
+                        if let Some(nf) = Self::step_down_fps(ov.current_fps, ov.min_fps) {
+                            ov.current_fps = nf;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                }
+                DegradationPolicy::Balanced => {
+                    if self.cfg.adaptive_fps && ov.current_fps > 30 {
+                        if let Some(nf) = Self::step_down_fps(ov.current_fps, 30.max(ov.min_fps)) {
+                            ov.current_fps = nf;
+                            true
+                        } else {
+                            false
+                        }
+                    } else if self.cfg.adaptive_resolution && Self::can_scale_down_override(*ov) {
+                        Self::step_down_override_scale(ov)
+                    } else if self.cfg.adaptive_fps {
+                        if let Some(nf) = Self::step_down_fps(ov.current_fps, ov.min_fps) {
+                            ov.current_fps = nf;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                }
+            };
+            if stepped {
+                changed = true;
+                self.last_tier_change = now;
+            } else {
+                break;
+            }
+        }
+        changed
+    }
+
     /// Evaluates path change immediately (spec section 7.4).
     pub fn on_path_changed(&mut self, new_path: PathKind) -> Option<AbrDecision> {
+        self.on_path_changed_at(new_path, Instant::now())
+    }
+
+    pub fn on_path_changed_at(&mut self, new_path: PathKind, now: Instant) -> Option<AbrDecision> {
         if new_path == self.current_path {
             return None;
         }
         let was_direct = self.current_path.is_direct();
         self.current_path = new_path;
-        self.stable_since = Some(Instant::now());
+        self.stable_since = Some(now);
 
         if was_direct && new_path == PathKind::Relay {
-            // If user explicitly locked ABR off, only pause file transfer and flush stale frames.
+            // If user explicitly locked ABR off, keep locked video params but pause file transfer & flush stale frames.
             if !self.cfg.adaptive_bitrate {
-                let mut dec = self.current_decision("路径切换为 Relay（已锁定画质参数）：暂停文件传输并清理积压帧");
+                let mut dec = self.build_decision(
+                    "路径切换为 Relay（已锁定画质参数）：暂停文件传输并清理积压帧",
+                    true,
+                    false,
+                );
                 dec.file_transfer_budget_kbps = 0;
                 dec.flush_stale_frames = true;
                 return Some(dec);
             }
-            // Spec 7.4: Direct -> Relay: immediately cap rate, flush stale frames, step down if needed
+            // Spec 7.4: Direct -> Relay: immediately cap rate (no artificial 1500kbps floor), flush stale frames
             let relay_cap = self.max_bitrate_for_path(PathKind::Relay);
+            let relay_init = self
+                .cfg
+                .relay_profile
+                .initial_bitrate_kbps
+                .max(self.min_bitrate_kbps);
             self.current_bitrate_kbps = self
                 .current_bitrate_kbps
-                .min(self.cfg.relay_profile.initial_bitrate_kbps.max(1500))
-                .min(relay_cap);
+                .min(relay_init)
+                .min(relay_cap)
+                .max(self.min_bitrate_kbps);
+
             let tier_changed = if let Some(ov) = &mut self.user_override {
-                let prev = (ov.scale_pct, ov.current_fps);
-                if ov.target_width > 1280 {
-                    ov.scale_pct = 75;
+                let prev = (ov.scale_idx, ov.current_fps);
+                if ov.target_width > 1280 && ov.scale_idx == 0 {
+                    Self::step_down_override_scale(ov);
                 }
-                ov.current_fps = ov.current_fps.min(30);
-                let changed = (ov.scale_pct, ov.current_fps) != prev;
+                ov.current_fps = ov.current_fps.min(30.max(ov.min_fps));
+                let changed = (ov.scale_idx, ov.current_fps) != prev;
                 if changed {
-                    self.last_tier_change = Instant::now();
+                    self.last_tier_change = now;
                 }
                 changed
             } else {
@@ -333,14 +741,21 @@ impl AbrController {
                     self.cap_height,
                     self.cap_fps,
                 );
-                let changed = relay_tier < self.current_tier;
+                let mut target_tier = relay_tier.min(self.current_tier);
+                while target_tier > 0
+                    && self.current_bitrate_kbps < TIERS[target_tier].min_bitrate_kbps
+                {
+                    target_tier -= 1;
+                }
+                let changed = target_tier < self.current_tier;
                 if changed {
-                    self.current_tier = relay_tier;
-                    self.last_tier_change = Instant::now();
+                    self.current_tier = target_tier;
+                    self.last_tier_change = now;
                 }
                 changed
             };
-            let mut dec = self.current_decision("路径切换为 Relay：立即限速并清理积压帧");
+            let mut dec =
+                self.build_decision("路径切换为 Relay：立即限速并清理积压帧", true, false);
             dec.file_transfer_budget_kbps = 0;
             dec.flush_stale_frames = true;
             dec.request_keyframe = tier_changed;
@@ -349,8 +764,12 @@ impl AbrController {
 
         if !was_direct && new_path.is_direct() {
             // Spec 7.4: Relay -> Direct: do NOT jump to max bitrate immediately; ramp up gradually
-            let mut dec = self.current_decision("恢复 P2P 直连：重置稳定窗口后逐步提升码率");
-            dec.file_transfer_budget_kbps = self.current_bitrate_kbps / 4;
+            self.in_congestion = false;
+            let dec = self.build_decision(
+                "恢复 P2P 直连：重置稳定窗口后逐步提升码率",
+                false,
+                false,
+            );
             return Some(dec);
         }
 
@@ -359,7 +778,7 @@ impl AbrController {
 
     /// Evaluates network & codec observation (intended every ~500ms, or injected `now` for deterministic tests).
     pub fn evaluate_at(&mut self, obs: &QosObservation, now: Instant) -> Option<AbrDecision> {
-        if let Some(path_dec) = self.on_path_changed(obs.path_kind) {
+        if let Some(path_dec) = self.on_path_changed_at(obs.path_kind, now) {
             self.last_eval = now;
             return Some(path_dec);
         }
@@ -367,70 +786,120 @@ impl AbrController {
             return None;
         }
         self.last_eval = now;
-
-        if !self.cfg.adaptive_bitrate {
-            return None;
-        }
+        self.last_loss_rate = obs.packet_loss_rate.max(obs.frame_loss_rate);
 
         let rtt_growth = (obs.rtt_ms - obs.rtt_baseline_ms).max(0.0);
-        let congested = obs.send_queue_age_ms > 35.0
+        let severe_congestion = obs.send_queue_age_ms > 80.0
+            || obs.frame_loss_rate > 0.12
+            || obs.packet_loss_rate > 0.08
+            || rtt_growth > 80.0
+            || obs.stalled_ms >= 800
+            || obs.decode_queue_depth >= 4;
+        let congested = severe_congestion
+            || obs.send_queue_age_ms > 35.0
             || obs.frame_loss_rate > 0.03
             || obs.packet_loss_rate > 0.03
             || rtt_growth > 30.0
-            || obs.decode_queue_depth >= 3;
+            || obs.decode_queue_depth >= 3
+            || obs.congestion_events_delta >= 2
+            || obs.jitter_ms > 60.0;
 
         if congested {
             self.stable_since = None;
+            self.in_congestion = true;
+
+            // Even when `adaptive_bitrate == false`, NEVER overwrite user's locked video params,
+            // but ALWAYS yield background file transfer & audio and flush stale frames!
+            if !self.cfg.adaptive_bitrate {
+                let mut dec = self.build_decision(
+                    "检测到拥堵（已锁定画质参数）：保持视频参数并暂停文件传输/让路音频",
+                    true,
+                    severe_congestion,
+                );
+                dec.file_transfer_budget_kbps = 0;
+                dec.flush_stale_frames = true;
+                return Some(dec);
+            }
+
+            let eff_min_br = self
+                .user_override
+                .map(|ov| ov.min_bitrate_kbps)
+                .unwrap_or(self.min_bitrate_kbps)
+                .max(MIN_VIDEO_BITRATE_KBPS);
+
             let prev_bitrate = self.current_bitrate_kbps;
-            self.current_bitrate_kbps = ((self.current_bitrate_kbps as f32 * 0.75) as u32).max(400);
+            let mult_factor = if severe_congestion { 0.65 } else { 0.75 };
+            let mut next_bitrate = ((self.current_bitrate_kbps as f32 * mult_factor).round() as u32)
+                .max(eff_min_br);
+
+            // Fast upper-bound convergence using measured bandwidth estimate and delivered goodput.
+            if let Some(bw_est) = obs.bandwidth_estimate_kbps {
+                if bw_est.is_finite() && bw_est >= MIN_VIDEO_BITRATE_KBPS as f32 {
+                    let cap = ((bw_est * 0.82).round() as u32).max(eff_min_br);
+                    next_bitrate = next_bitrate.min(cap);
+                }
+            }
+            if obs.goodput_kbps.is_finite()
+                && obs.goodput_kbps >= 40.0
+                && (obs.frame_loss_rate > 0.03
+                    || obs.packet_loss_rate > 0.03
+                    || obs.send_queue_age_ms > 35.0
+                    || obs.stalled_ms >= 500)
+            {
+                let gp_cap = ((obs.goodput_kbps * 0.85).round() as u32).max(eff_min_br);
+                next_bitrate = next_bitrate.min(gp_cap);
+            }
+
+            self.current_bitrate_kbps = next_bitrate;
+            let massive_drop = prev_bitrate > 0 && next_bitrate * 2 < prev_bitrate;
 
             let mut tier_changed = false;
-            if let Some(ov) = &mut self.user_override {
-                let (cur_w, cur_h) = Self::scaled_override_dims(*ov);
-                let floor_br = Self::min_bitrate_for_dims(cur_w, cur_h, ov.current_fps);
-                if (self.cfg.adaptive_resolution || self.cfg.adaptive_fps)
-                    && self.current_bitrate_kbps < floor_br
-                    && now.duration_since(self.last_tier_change) >= Duration::from_secs(2)
-                {
-                    if self.cfg.adaptive_fps && ov.current_fps > 30 {
-                        ov.current_fps = (ov.current_fps / 2).max(30);
-                        self.last_tier_change = now;
-                        tier_changed = true;
-                    } else if self.cfg.adaptive_resolution && ov.scale_pct > 50 {
-                        ov.scale_pct = if ov.scale_pct > 75 { 75 } else { 50 };
-                        self.last_tier_change = now;
-                        tier_changed = true;
-                    } else if self.cfg.adaptive_fps && ov.current_fps > 15 {
-                        ov.current_fps = 15;
-                        self.last_tier_change = now;
-                        tier_changed = true;
-                    }
-                }
-            } else {
+            if self.user_override.is_some() {
+                tier_changed = self.step_down_override_for_bitrate(now, massive_drop);
+            } else if self.cfg.adaptive_resolution || self.cfg.adaptive_fps {
                 let tier = TIERS[self.current_tier];
-                if (self.cfg.adaptive_resolution || self.cfg.adaptive_fps)
-                    && self.current_bitrate_kbps < tier.min_bitrate_kbps
+                if self.current_bitrate_kbps < tier.min_bitrate_kbps
                     && self.current_tier > 0
-                    && now.duration_since(self.last_tier_change) >= Duration::from_secs(2)
+                    && (massive_drop
+                        || now.duration_since(self.last_tier_change) >= Duration::from_secs(2))
                 {
-                    self.current_tier -= 1;
+                    if massive_drop {
+                        while self.current_tier > 0
+                            && self.current_bitrate_kbps
+                                < TIERS[self.current_tier].min_bitrate_kbps
+                        {
+                            self.current_tier -= 1;
+                        }
+                    } else {
+                        self.current_tier -= 1;
+                    }
                     self.last_tier_change = now;
                     tier_changed = true;
                 }
             }
 
-            if self.current_bitrate_kbps != prev_bitrate || tier_changed {
-                let mut dec = self.current_decision("检测到网络拥堵或排队积压：快速降码率并限制文件传输");
-                dec.file_transfer_budget_kbps = 0; // Pause/throttle file transfer
-                dec.request_keyframe = tier_changed;
-                return Some(dec);
-            }
-            return None;
+            let at_floor = self.current_bitrate_kbps == prev_bitrate && !tier_changed;
+            let mut dec = self.build_decision(
+                if at_floor {
+                    "低带宽保底档位仍存在拥堵：持续暂停文件与非核心媒体并清理积压帧"
+                } else {
+                    "检测到网络拥堵或排队积压：快速降码率并限制文件传输"
+                },
+                true,
+                severe_congestion || at_floor,
+            );
+            dec.file_transfer_budget_kbps = 0;
+            dec.flush_stale_frames = severe_congestion || tier_changed || at_floor;
+            dec.request_keyframe = tier_changed;
+            return Some(dec);
         }
 
         // Healthy window check: 5s continuous stability with codec & queue headroom
-        let pipeline_healthy =
-            obs.encode_ms <= 12.0 && obs.decode_ms <= 12.0 && obs.send_queue_age_ms < 15.0;
+        let pipeline_healthy = obs.encode_ms <= 16.0
+            && obs.decode_ms <= 16.0
+            && obs.send_queue_age_ms < 15.0
+            && !obs.waiting_for_idr
+            && obs.stalled_ms == 0;
         if !pipeline_healthy {
             self.stable_since = None;
             return None;
@@ -443,30 +912,55 @@ impl AbrController {
 
         // Reset stability timer immediately after stepping up so we don't increase every 500ms tick
         self.stable_since = Some(now);
+        let was_congested = self.in_congestion;
+        self.in_congestion = false;
+
+        if !self.cfg.adaptive_bitrate {
+            if was_congested {
+                return Some(self.build_decision(
+                    "链路恢复连续 5s 稳定（已锁定画质参数）：恢复背景业务预算",
+                    false,
+                    false,
+                ));
+            }
+            return None;
+        }
+
         let path_max = self.max_bitrate_for_path(obs.path_kind);
-        let next_bitrate = ((self.current_bitrate_kbps as f32 * 1.10).round() as u32)
-            .min(path_max)
-            .max(self.current_bitrate_kbps + 100)
+        let min_step = if self.current_bitrate_kbps < 1000 {
+            25
+        } else {
+            100
+        };
+        let mut next_bitrate = ((self.current_bitrate_kbps as f32 * 1.10).round() as u32)
+            .max(self.current_bitrate_kbps.saturating_add(min_step))
             .min(path_max);
+
+        // Respect transport bandwidth estimate ceiling during ramp-up so we don't overshoot into oscillation.
+        if let Some(bw_est) = obs.bandwidth_estimate_kbps {
+            if bw_est.is_finite() && bw_est >= MIN_VIDEO_BITRATE_KBPS as f32 {
+                let safe_est = ((bw_est * 0.92).round() as u32).max(self.current_bitrate_kbps);
+                next_bitrate = next_bitrate.min(safe_est);
+            }
+        }
 
         let mut tier_changed = false;
         if let Some(ov) = &mut self.user_override {
             if (self.cfg.adaptive_resolution || self.cfg.adaptive_fps)
                 && now.duration_since(self.last_tier_change) >= Duration::from_secs(4)
             {
-                if ov.scale_pct < 100 {
-                    let next_pct = if ov.scale_pct < 75 { 75 } else { 100 };
+                if let Some(prev_scale_idx) = Self::step_up_override_scale(*ov) {
                     let mut probe = *ov;
-                    probe.scale_pct = next_pct;
+                    probe.scale_idx = prev_scale_idx;
                     let (pw, ph) = Self::scaled_override_dims(probe);
-                    let need_br = (Self::min_bitrate_for_dims(pw, ph, ov.current_fps) * 115) / 100;
+                    let need_br =
+                        (Self::min_bitrate_for_dims(pw, ph, ov.current_fps) * 115) / 100;
                     if next_bitrate >= need_br {
-                        ov.scale_pct = next_pct;
+                        ov.scale_idx = prev_scale_idx;
                         self.last_tier_change = now;
                         tier_changed = true;
                     }
-                } else if ov.current_fps < ov.target_fps {
-                    let next_fps = (ov.current_fps * 2).min(ov.target_fps);
+                } else if let Some(next_fps) = Self::step_up_fps(ov.current_fps, ov.target_fps) {
                     let (pw, ph) = Self::scaled_override_dims(*ov);
                     let need_br = (Self::min_bitrate_for_dims(pw, ph, next_fps) * 115) / 100;
                     if next_bitrate >= need_br {
@@ -492,10 +986,9 @@ impl AbrController {
             }
         }
 
-        if next_bitrate > self.current_bitrate_kbps || tier_changed {
+        if next_bitrate > self.current_bitrate_kbps || tier_changed || was_congested {
             self.current_bitrate_kbps = next_bitrate;
-            let mut dec = self.current_decision("链路连续 5s 稳定：温和提升码率档位");
-            dec.file_transfer_budget_kbps = (self.current_bitrate_kbps / 3).max(512);
+            let mut dec = self.build_decision("链路连续 5s 稳定：温和提升码率档位", false, false);
             dec.request_keyframe = tier_changed;
             return Some(dec);
         }
@@ -506,9 +999,6 @@ impl AbrController {
     /// Fast downshift when host-side keyframe (IDR) short-stream transmission fails or times out
     /// (for example peer `STOP_SENDING(2)` on a constrained/congested link before any ReceiverReport arrives).
     pub fn on_idr_send_failure(&mut self, now: Instant) -> Option<AbrDecision> {
-        if !self.cfg.adaptive_bitrate {
-            return None;
-        }
         // Avoid over-reacting to clustered retries within 1.2s, unless we are still above 2 Mbps
         if now.duration_since(self.last_eval) < Duration::from_millis(1200)
             && self.current_bitrate_kbps <= 2000
@@ -517,33 +1007,39 @@ impl AbrController {
         }
         self.last_eval = now;
         self.stable_since = None;
+        self.in_congestion = true;
 
-        let prev_bitrate = self.current_bitrate_kbps;
-        let prev_tier = self.current_tier;
-        // Cut bitrate aggressively by 40% (floor 400 kbps) so the next IDR shrinks quickly
-        self.current_bitrate_kbps = ((self.current_bitrate_kbps as f32 * 0.60) as u32).max(400);
+        if !self.cfg.adaptive_bitrate {
+            let mut dec = self.build_decision(
+                "关键帧发送超时（已锁定画质参数）：暂停文件传输与音频并清理积压帧",
+                true,
+                true,
+            );
+            dec.file_transfer_budget_kbps = 0;
+            dec.flush_stale_frames = true;
+            dec.request_keyframe = true;
+            return Some(dec);
+        }
 
-        let mut ov_changed = false;
-        if let Some(ov) = &mut self.user_override {
-            if self.cfg.adaptive_resolution && ov.scale_pct > 75 {
-                ov.scale_pct = 75;
-                ov_changed = true;
-                self.last_tier_change = now;
-            } else if self.cfg.adaptive_fps && ov.current_fps > 30 {
-                ov.current_fps = 30;
-                ov_changed = true;
-                self.last_tier_change = now;
-            } else if self.cfg.adaptive_resolution && ov.scale_pct > 50 {
-                ov.scale_pct = 50;
-                ov_changed = true;
+        let eff_min_br = self
+            .user_override
+            .map(|ov| ov.min_bitrate_kbps)
+            .unwrap_or(self.min_bitrate_kbps)
+            .max(MIN_VIDEO_BITRATE_KBPS);
+
+        // Cut bitrate aggressively by 40% down to floor (80 kbps) so the next IDR shrinks quickly
+        self.current_bitrate_kbps =
+            ((self.current_bitrate_kbps as f32 * 0.60).round() as u32).max(eff_min_br);
+
+        if self.user_override.is_some() {
+            let _ = self.step_down_override_for_bitrate(now, true);
+        } else if self.cfg.adaptive_resolution || self.cfg.adaptive_fps {
+            // Immediately drop down to at most 720p30 (TIER_720P30_IDX) or lower to match current bitrate
+            if self.current_tier > TIER_720P30_IDX {
+                self.current_tier = TIER_720P30_IDX;
                 self.last_tier_change = now;
             }
-        } else if self.cfg.adaptive_resolution || self.cfg.adaptive_fps {
-            // Immediately drop down to at most 720p30 (tier 1) or one tier lower when IDR cannot finish in time
-            if self.current_tier > 1 {
-                self.current_tier = 1;
-                self.last_tier_change = now;
-            } else if self.current_tier > 0
+            while self.current_tier > 0
                 && self.current_bitrate_kbps < TIERS[self.current_tier].min_bitrate_kbps
             {
                 self.current_tier -= 1;
@@ -551,14 +1047,15 @@ impl AbrController {
             }
         }
 
-        if self.current_bitrate_kbps != prev_bitrate || self.current_tier != prev_tier || ov_changed {
-            let mut dec = self.current_decision("关键帧发送超时或被对端中断：立即下探分辨率与码率以快速出图");
-            dec.file_transfer_budget_kbps = 0;
-            dec.flush_stale_frames = true;
-            dec.request_keyframe = true;
-            return Some(dec);
-        }
-        None
+        let mut dec = self.build_decision(
+            "关键帧发送超时或被对端中断：立即下探分辨率与码率以快速出图",
+            true,
+            true,
+        );
+        dec.file_transfer_budget_kbps = 0;
+        dec.flush_stale_frames = true;
+        dec.request_keyframe = true;
+        Some(dec)
     }
 
     pub fn evaluate(&mut self, obs: &QosObservation) -> Option<AbrDecision> {
@@ -583,6 +1080,7 @@ mod tests {
             path_kind: path,
             encode_ms: 3.5,
             decode_ms: 2.2,
+            ..Default::default()
         }
     }
 
@@ -610,6 +1108,7 @@ mod tests {
         let cut = abr.evaluate_at(&bad, t0 + Duration::from_millis(500)).unwrap();
         assert_eq!(cut.target_bitrate_kbps, 3000);
         assert_eq!(cut.file_transfer_budget_kbps, 0);
+        assert!(cut.degraded);
 
         // Must stay stable for 5s before ramping up by 10%
         let good = healthy_obs(PathKind::LanDirect);
@@ -628,6 +1127,7 @@ mod tests {
         assert!(relay_dec.flush_stale_frames);
         assert_eq!(relay_dec.target_width, 1280);
         assert!(relay_dec.target_bitrate_kbps <= 1500);
+        assert!(relay_dec.disable_still_refine);
     }
 
     #[test]
@@ -666,14 +1166,26 @@ mod tests {
         let mut bad = healthy_obs(PathKind::LanDirect);
         bad.frame_loss_rate = 0.12;
         let t0 = Instant::now();
-        assert!(
-            abr.evaluate_at(&bad, t0 + Duration::from_secs(2)).is_none(),
-            "when adaptive=false, ABR must never overwrite user's locked resolution/FPS/bitrate"
-        );
-        assert!(
-            abr.on_idr_send_failure(t0 + Duration::from_secs(4)).is_none(),
-            "when adaptive=false, IDR failure must not overwrite locked settings"
-        );
+        // When adaptive=false, ABR must NEVER overwrite user's locked resolution/FPS/bitrate,
+        // yet MUST pause file transfer and flush stale frames under congestion!
+        let locked_cong = abr
+            .evaluate_at(&bad, t0 + Duration::from_secs(2))
+            .expect("locked mode still pauses file transfer during congestion");
+        assert_eq!(locked_cong.target_width, 2560);
+        assert_eq!(locked_cong.target_height, 1440);
+        assert_eq!(locked_cong.target_fps, 30);
+        assert_eq!(locked_cong.target_bitrate_kbps, 22_000);
+        assert_eq!(locked_cong.file_transfer_budget_kbps, 0);
+        assert!(locked_cong.flush_stale_frames);
+
+        let locked_idr = abr
+            .on_idr_send_failure(t0 + Duration::from_secs(4))
+            .expect("locked mode yields file/audio on IDR failure without altering locked video");
+        assert_eq!(locked_idr.target_width, 2560);
+        assert_eq!(locked_idr.target_height, 1440);
+        assert_eq!(locked_idr.target_fps, 30);
+        assert_eq!(locked_idr.target_bitrate_kbps, 22_000);
+        assert_eq!(locked_idr.file_transfer_budget_kbps, 0);
 
         // Re-enable adaptive with independent 2K@30fps target
         let adaptive_dec = abr.apply_user_override(2560, 1440, 30, 18_000, true);
@@ -688,5 +1200,96 @@ mod tests {
         assert!(cut.target_bitrate_kbps < 18_000);
         assert_eq!(cut.target_width, 2560);
         assert_eq!(cut.target_fps, 30);
+    }
+
+    #[test]
+    fn ultra_low_bandwidth_converges_fast_to_360p5_pauses_audio_and_never_overshoots_file_budget() {
+        let cfg = VideoConfigSettings::default();
+        let mut abr = AbrController::new(cfg, 3840, 2160, 60, PathKind::Ipv4Direct);
+        let t0 = Instant::now();
+
+        // Start with 4K@60 adaptive user override
+        let _ = abr.apply_user_override(3840, 2160, 60, 20_000, true);
+
+        // Severe narrow link: 150 kbps goodput, 160 kbps transport estimate, 10% packet loss
+        let mut narrow = healthy_obs(PathKind::Ipv4Direct);
+        narrow.goodput_kbps = 150.0;
+        narrow.bandwidth_estimate_kbps = Some(160.0);
+        narrow.packet_loss_rate = 0.10;
+        narrow.rtt_ms = 140.0;
+        narrow.rtt_baseline_ms = 40.0;
+
+        // Single tick MUST immediately converge near <= 135 kbps & downscale 4K all the way down!
+        let dec1 = abr
+            .evaluate_at(&narrow, t0 + Duration::from_secs(1))
+            .expect("fast convergence decision");
+        assert!(
+            dec1.target_bitrate_kbps <= 140,
+            "expected fast convergence <=140kbps, got {}",
+            dec1.target_bitrate_kbps
+        );
+        assert!(dec1.target_width <= 640 && dec1.target_height <= 360);
+        assert!(dec1.target_fps <= 10);
+        assert!(dec1.audio_paused);
+        assert_eq!(dec1.audio_bitrate_kbps, 0);
+        assert_eq!(dec1.file_transfer_budget_kbps, 0);
+        assert!(dec1.low_bandwidth_mode);
+        assert!(dec1.disable_still_refine);
+
+        // Push all the way to floor (80 kbps / 5 fps) and verify floor congestion STILL returns Some(dec)
+        narrow.goodput_kbps = 70.0;
+        narrow.bandwidth_estimate_kbps = Some(80.0);
+        let dec2 = abr
+            .evaluate_at(&narrow, t0 + Duration::from_secs(3))
+            .expect("step to floor");
+        assert_eq!(dec2.target_bitrate_kbps, 80);
+        assert_eq!(dec2.target_fps, 5);
+        assert_eq!(dec2.target_width, 640);
+        assert_eq!(dec2.target_height, 360);
+
+        let floor_again = abr
+            .evaluate_at(&narrow, t0 + Duration::from_secs(5))
+            .expect("floor congestion MUST continue returning yield decisions");
+        assert_eq!(floor_again.target_bitrate_kbps, 80);
+        assert_eq!(floor_again.file_transfer_budget_kbps, 0);
+        assert!(floor_again.audio_paused);
+        assert!(floor_again.flush_stale_frames);
+
+        // Recovery on 220 kbps link: conservative +25kbps step (not +100kbps!) and file budget stays 0 (<500kbps)!
+        let mut stable_narrow = healthy_obs(PathKind::Ipv4Direct);
+        stable_narrow.goodput_kbps = 180.0;
+        stable_narrow.bandwidth_estimate_kbps = Some(250.0);
+        let _ = abr.evaluate_at(&stable_narrow, t0 + Duration::from_secs(6));
+        let rec = abr
+            .evaluate_at(&stable_narrow, t0 + Duration::from_secs(12))
+            .expect("conservative ramp-up after 5s stability");
+        assert_eq!(rec.target_bitrate_kbps, 105); // 80 + 25, NOT 80 + 100!
+        assert_eq!(rec.file_transfer_budget_kbps, 0);
+    }
+
+    #[test]
+    fn relay_profile_respects_low_custom_cap_without_artificial_1500_2500_floor() {
+        let mut cfg = VideoConfigSettings::default();
+        cfg.relay_profile.initial_width = 640;
+        cfg.relay_profile.initial_height = 360;
+        cfg.relay_profile.initial_fps = 10;
+        cfg.relay_profile.initial_bitrate_kbps = 240;
+        cfg.relay_profile.max_bitrate_kbps = 400;
+
+        let mut abr = AbrController::new(cfg, 1920, 1080, 60, PathKind::Ipv4Direct);
+        let t0 = Instant::now();
+        let dec = abr
+            .on_path_changed_at(PathKind::Relay, t0 + Duration::from_secs(1))
+            .expect("relay switch decision");
+        assert_eq!(dec.target_bitrate_kbps, 240);
+        assert_eq!(dec.target_width, 640);
+        assert_eq!(dec.target_height, 360);
+        assert_eq!(dec.target_fps, 10);
+        assert_eq!(dec.audio_bitrate_kbps, 16);
+        assert!(dec.audio_mono);
+        assert_eq!(dec.file_transfer_budget_kbps, 0);
+
+        let ov = abr.apply_user_override(1920, 1080, 60, 8000, true);
+        assert_eq!(ov.target_bitrate_kbps, 400);
     }
 }

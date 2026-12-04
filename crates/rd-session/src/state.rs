@@ -88,11 +88,45 @@ pub struct SessionSnapshot {
     pub target_fps: u32,
     #[serde(default)]
     pub target_bitrate_kbps: u32,
+    #[serde(default)]
+    pub degraded: bool,
+    #[serde(default)]
+    pub low_bandwidth_mode: bool,
+    #[serde(default)]
+    pub audio_paused: bool,
+    #[serde(default = "default_true")]
+    pub audio_user_enabled: bool,
+    #[serde(default = "default_audio_bitrate")]
+    pub audio_bitrate_kbps: u32,
+    #[serde(default)]
+    pub file_transfer_budget_kbps: u32,
+    #[serde(default)]
+    pub effective_width: u32,
+    #[serde(default)]
+    pub effective_height: u32,
+    #[serde(default)]
+    pub effective_fps: u32,
+    #[serde(default)]
+    pub effective_bitrate_kbps: u32,
+    #[serde(default = "default_degradation_policy")]
+    pub degradation_policy: String,
     pub native_viewport_open: bool,
     pub fit_mode: String,
     pub cas_sharpening: f32,
     pub view_only: bool,
     pub last_error: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_audio_bitrate() -> u32 {
+    64
+}
+
+fn default_degradation_policy() -> String {
+    "balanced".into()
 }
 
 impl Default for SessionSnapshot {
@@ -119,6 +153,17 @@ impl Default for SessionSnapshot {
             target_height: 0,
             target_fps: 60,
             target_bitrate_kbps: 12000,
+            degraded: false,
+            low_bandwidth_mode: false,
+            audio_paused: false,
+            audio_user_enabled: true,
+            audio_bitrate_kbps: 64,
+            file_transfer_budget_kbps: 0,
+            effective_width: 0,
+            effective_height: 0,
+            effective_fps: 0,
+            effective_bitrate_kbps: 0,
+            degradation_policy: "balanced".into(),
             native_viewport_open: false,
             fit_mode: "fit".into(),
             cas_sharpening: 0.45,
@@ -199,6 +244,8 @@ pub struct ConnectOptions {
     pub target_bitrate_kbps: Option<u32>,
     #[serde(default)]
     pub adaptive_bitrate: Option<bool>,
+    #[serde(default)]
+    pub degradation_policy: Option<String>,
     pub cas_sharpening: f32,
     pub headless_viewport: bool,
 }
@@ -224,8 +271,41 @@ impl Default for ConnectOptions {
             target_fps: None,
             target_bitrate_kbps: None,
             adaptive_bitrate: None,
+            degradation_policy: None,
             cas_sharpening: 0.45,
             headless_viewport: false,
+        }
+    }
+}
+
+/// Active controller video & audio preference preserved across seamless `SessionResume` reconnects.
+#[derive(Debug, Clone)]
+pub struct ActiveMediaPreference {
+    pub preset_id: String,
+    pub max_width: u32,
+    pub max_height: u32,
+    pub target_fps: u32,
+    pub max_bitrate_kbps: u32,
+    pub adaptive: bool,
+    pub degradation_policy: String,
+    pub min_bitrate_kbps: u32,
+    pub min_fps: u32,
+    pub audio_user_enabled: bool,
+}
+
+impl Default for ActiveMediaPreference {
+    fn default() -> Self {
+        Self {
+            preset_id: "hd60".into(),
+            max_width: 0,
+            max_height: 0,
+            target_fps: 60,
+            max_bitrate_kbps: 12_000,
+            adaptive: true,
+            degradation_policy: "balanced".into(),
+            min_bitrate_kbps: 0,
+            min_fps: 0,
+            audio_user_enabled: true,
         }
     }
 }

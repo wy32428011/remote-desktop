@@ -213,6 +213,28 @@ pub fn compute_video_rect(
     video_h: u32,
     fit_mode: NativeDisplayFit,
 ) -> VideoViewportRect {
+    compute_video_rect_with_logical(
+        client_w,
+        client_h,
+        video_w,
+        video_h,
+        video_w,
+        video_h,
+        fit_mode,
+    )
+}
+
+/// Like [`compute_video_rect`], but in `Actual1To1` mode preserves the logical native display
+/// dimensions when ABR temporarily downscales `(video_w, video_h)` at the same aspect ratio.
+pub fn compute_video_rect_with_logical(
+    client_w: u32,
+    client_h: u32,
+    video_w: u32,
+    video_h: u32,
+    logical_w: u32,
+    logical_h: u32,
+    fit_mode: NativeDisplayFit,
+) -> VideoViewportRect {
     let cw = client_w.max(1) as f32;
     let ch = client_h.max(1) as f32;
     let vw = video_w.max(1) as f32;
@@ -226,17 +248,39 @@ pub fn compute_video_rect(
             height: ch,
         },
         NativeDisplayFit::Actual1To1 => {
-            if vw <= cw && vh <= ch {
-                let x = ((cw - vw) * 0.5).floor();
-                let y = ((ch - vh) * 0.5).floor();
+            let (target_w, target_h) = if logical_w >= 64 && logical_h >= 64 {
+                let lw = logical_w as f32;
+                let lh = logical_h as f32;
+                let video_aspect = vw / vh;
+                let logical_aspect = lw / lh;
+                let aspect_diff = ((video_aspect / logical_aspect) - 1.0).abs();
+                if aspect_diff <= 0.08 {
+                    (lw.max(vw), lh.max(vh))
+                } else {
+                    (vw, vh)
+                }
+            } else {
+                (vw, vh)
+            };
+            if target_w <= cw && target_h <= ch {
+                let x = ((cw - target_w) * 0.5).floor();
+                let y = ((ch - target_h) * 0.5).floor();
                 VideoViewportRect {
                     x,
                     y,
-                    width: vw,
-                    height: vh,
+                    width: target_w,
+                    height: target_h,
                 }
             } else {
-                compute_video_rect(client_w, client_h, video_w, video_h, NativeDisplayFit::Fit)
+                compute_video_rect_with_logical(
+                    client_w,
+                    client_h,
+                    target_w.round() as u32,
+                    target_h.round() as u32,
+                    target_w.round() as u32,
+                    target_h.round() as u32,
+                    NativeDisplayFit::Fit,
+                )
             }
         }
         NativeDisplayFit::Fit => {
@@ -781,6 +825,30 @@ impl D3D11ZeroCopyRenderer {
         cas_strength: f32,
         full_range: bool,
     ) -> Result<()> {
+        self.render_and_present_with_logical(
+            nv12,
+            video_w,
+            video_h,
+            video_w,
+            video_h,
+            fit_mode,
+            cas_strength,
+            full_range,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_and_present_with_logical(
+        &mut self,
+        nv12: &ID3D11Texture2D,
+        video_w: u32,
+        video_h: u32,
+        logical_w: u32,
+        logical_h: u32,
+        fit_mode: NativeDisplayFit,
+        cas_strength: f32,
+        full_range: bool,
+    ) -> Result<()> {
         if let Some(h) = self.waitable_handle {
             unsafe {
                 let _ = WaitForSingleObjectEx(h, 4, true);
@@ -792,7 +860,15 @@ impl D3D11ZeroCopyRenderer {
             .as_ref()
             .ok_or_else(|| anyhow!("missing swapchain RTV"))?
             .clone();
-        let rect = compute_video_rect(self.width, self.height, video_w, video_h, fit_mode);
+        let rect = compute_video_rect_with_logical(
+            self.width,
+            self.height,
+            video_w,
+            video_h,
+            logical_w,
+            logical_h,
+            fit_mode,
+        );
         self.last_video_rect = rect;
 
         self.pipeline.draw_nv12_to_rtv(
@@ -842,6 +918,37 @@ mod tests {
         D3D11_BIND_RENDER_TARGET, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_TEXTURE2D_DESC,
         D3D11_USAGE_STAGING,
     };
+
+    #[test]
+    fn actual_1to1_preserves_logical_size_under_abr_downscale() {
+        // 1920x1080 logical desktop inside 2560x1440 window, ABR downscaled stream to 640x360
+        let rect = compute_video_rect_with_logical(
+            2560,
+            1440,
+            640,
+            360,
+            1920,
+            1080,
+            NativeDisplayFit::Actual1To1,
+        );
+        assert_eq!(rect.width, 1920.0);
+        assert_eq!(rect.height, 1080.0);
+        assert_eq!(rect.x, 320.0);
+        assert_eq!(rect.y, 180.0);
+
+        // If aspect ratio actually switches (e.g. rotated portrait display 720x1280), do not distort
+        let rotated = compute_video_rect_with_logical(
+            2560,
+            1440,
+            720,
+            1280,
+            1920,
+            1080,
+            NativeDisplayFit::Actual1To1,
+        );
+        assert_eq!(rotated.width, 720.0);
+        assert_eq!(rotated.height, 1280.0);
+    }
 
     #[test]
     fn encode_decode_d3d11va_and_hlsl_cas_render_roundtrip_on_gpu() {

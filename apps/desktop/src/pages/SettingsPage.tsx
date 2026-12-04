@@ -15,11 +15,17 @@ import {
 } from "lucide-react";
 import { api } from "../services/tauri";
 import { useAppStore } from "../stores/appStore";
-import type { AppConfig, NetworkMode, ProxyMode, VideoCodec } from "../types";
+import type { AppConfig, DegradationPolicy, NetworkMode, ProxyMode, VideoCodec } from "../types";
 import { formatBundleKind, formatBytes, formatTimestampMs } from "../utils/format";
 import {
+  DEGRADATION_POLICY_OPTIONS,
   FPS_OPTIONS,
   getResolutionDimensions,
+  MAX_VIDEO_BITRATE_KBPS,
+  MAX_VIDEO_FPS,
+  MIN_VIDEO_BITRATE_KBPS,
+  MIN_VIDEO_FPS,
+  normalizeDegradationPolicy,
   QUALITY_OPTIONS,
   RESOLUTION_OPTIONS,
 } from "../utils/videoOptions";
@@ -75,6 +81,33 @@ export const SettingsPage: React.FC = () => {
         .split(/\r?\n/)
         .map((u) => u.trim())
         .filter(Boolean);
+      const clampedInitBitrate = Math.min(
+        MAX_VIDEO_BITRATE_KBPS,
+        Math.max(MIN_VIDEO_BITRATE_KBPS, Math.round(draft.video.initial_bitrate_kbps || 80))
+      );
+      const clampedMaxBitrate = Math.min(
+        MAX_VIDEO_BITRATE_KBPS,
+        Math.max(clampedInitBitrate, Math.round(draft.video.max_bitrate_kbps || clampedInitBitrate))
+      );
+      const clampedFps = Math.min(
+        MAX_VIDEO_FPS,
+        Math.max(MIN_VIDEO_FPS, Math.round(draft.video.fps || 30))
+      );
+      const relay = draft.video.relay_profile ?? {
+        initial_width: 1280,
+        initial_height: 720,
+        initial_bitrate_kbps: 1500,
+        max_bitrate_kbps: 5000,
+        initial_fps: 30,
+      };
+      const clampedRelayInitBr = Math.min(
+        MAX_VIDEO_BITRATE_KBPS,
+        Math.max(MIN_VIDEO_BITRATE_KBPS, Math.round(relay.initial_bitrate_kbps || 80))
+      );
+      const clampedRelayMaxBr = Math.min(
+        MAX_VIDEO_BITRATE_KBPS,
+        Math.max(clampedRelayInitBr, Math.round(relay.max_bitrate_kbps || clampedRelayInitBr))
+      );
       const nextCfg: AppConfig = {
         ...draft,
         network: {
@@ -82,6 +115,23 @@ export const SettingsPage: React.FC = () => {
           relay: {
             ...draft.network.relay,
             custom_urls: urls,
+          },
+        },
+        video: {
+          ...draft.video,
+          fps: clampedFps,
+          initial_bitrate_kbps: clampedInitBitrate,
+          max_bitrate_kbps: clampedMaxBitrate,
+          degradation_policy: normalizeDegradationPolicy(draft.video.degradation_policy),
+          relay_profile: {
+            initial_width: Math.min(3840, Math.max(320, Math.round(relay.initial_width || 640))),
+            initial_height: Math.min(2160, Math.max(240, Math.round(relay.initial_height || 360))),
+            initial_fps: Math.min(
+              MAX_VIDEO_FPS,
+              Math.max(MIN_VIDEO_FPS, Math.round(relay.initial_fps || 15))
+            ),
+            initial_bitrate_kbps: clampedRelayInitBr,
+            max_bitrate_kbps: clampedRelayMaxBr,
           },
         },
         security: {
@@ -409,18 +459,24 @@ export const SettingsPage: React.FC = () => {
                 </select>
               </div>
               <div>
-                <label className="block text-slate-400 mb-1">默认帧频 (FPS)</label>
+                <label className="block text-slate-400 mb-1">默认帧频 (FPS，最低 5)</label>
                 <select
                   value={draft.video.fps}
                   onChange={(e) =>
                     setDraft({
                       ...draft,
-                      video: { ...draft.video, fps: Number(e.target.value) || 60 },
+                      video: {
+                        ...draft.video,
+                        fps: Math.max(MIN_VIDEO_FPS, Number(e.target.value) || 60),
+                      },
                     })
                   }
                   className="w-full px-2.5 py-2 rounded-lg bg-slate-950 border border-slate-800 font-mono text-slate-200 focus:outline-none"
                 >
-                  {FPS_OPTIONS.map((fps) => (
+                  {(FPS_OPTIONS.includes(draft.video.fps)
+                    ? FPS_OPTIONS
+                    : [...FPS_OPTIONS, draft.video.fps].sort((a, b) => a - b)
+                  ).map((fps) => (
                     <option key={fps} value={fps}>
                       {fps} FPS
                     </option>
@@ -429,44 +485,72 @@ export const SettingsPage: React.FC = () => {
               </div>
             </div>
 
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <div>
-                <label className="block text-slate-400 mb-1">初始码率 (kbps)</label>
+                <label className="block text-slate-400 mb-1">初始码率 (kbps，≥80)</label>
                 <input
                   type="number"
-                  min={500}
-                  max={50000}
+                  min={MIN_VIDEO_BITRATE_KBPS}
+                  max={MAX_VIDEO_BITRATE_KBPS}
                   value={draft.video.initial_bitrate_kbps}
-                  onChange={(e) =>
+                  onChange={(e) => {
+                    const parsed = Number(e.target.value);
                     setDraft({
                       ...draft,
                       video: {
                         ...draft.video,
-                        initial_bitrate_kbps: Number(e.target.value) || 8000,
+                        initial_bitrate_kbps: Number.isFinite(parsed)
+                          ? parsed
+                          : MIN_VIDEO_BITRATE_KBPS,
                       },
-                    })
-                  }
+                    });
+                  }}
                   className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 font-mono text-slate-200"
                 />
               </div>
               <div>
-                <label className="block text-slate-400 mb-1">上限码率 (kbps)</label>
+                <label className="block text-slate-400 mb-1">上限码率 (kbps，≥80)</label>
                 <input
                   type="number"
-                  min={1000}
-                  max={80000}
+                  min={MIN_VIDEO_BITRATE_KBPS}
+                  max={MAX_VIDEO_BITRATE_KBPS}
                   value={draft.video.max_bitrate_kbps}
+                  onChange={(e) => {
+                    const parsed = Number(e.target.value);
+                    setDraft({
+                      ...draft,
+                      video: {
+                        ...draft.video,
+                        max_bitrate_kbps: Number.isFinite(parsed)
+                          ? parsed
+                          : MIN_VIDEO_BITRATE_KBPS,
+                      },
+                    });
+                  }}
+                  className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 font-mono text-slate-200"
+                />
+              </div>
+              <div>
+                <label className="block text-slate-400 mb-1">弱网降级策略</label>
+                <select
+                  value={normalizeDegradationPolicy(draft.video.degradation_policy)}
                   onChange={(e) =>
                     setDraft({
                       ...draft,
                       video: {
                         ...draft.video,
-                        max_bitrate_kbps: Number(e.target.value) || 20000,
+                        degradation_policy: e.target.value as DegradationPolicy,
                       },
                     })
                   }
-                  className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 font-mono text-slate-200"
-                />
+                  className="w-full px-2.5 py-2 rounded-lg bg-slate-950 border border-slate-800 text-slate-200 focus:outline-none"
+                >
+                  {DEGRADATION_POLICY_OPTIONS.map((opt) => (
+                    <option key={opt.id} value={opt.id}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
               </div>
             </div>
 
@@ -513,6 +597,158 @@ export const SettingsPage: React.FC = () => {
                   className="accent-cyan-400"
                 />
               </label>
+            </div>
+
+            {/* Relay 中继场景默认视频档位 */}
+            <div className="rounded-lg bg-slate-950/70 border border-slate-800/90 p-3 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-slate-200 font-medium">Relay 中继起始档位 (relay_profile)</span>
+                <span className="text-[11px] text-slate-500">
+                  走中继路径时按此档位起步，避免高码率打爆窄带宽
+                </span>
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">宽 (px)</label>
+                  <input
+                    type="number"
+                    min={320}
+                    max={3840}
+                    value={draft.video.relay_profile?.initial_width ?? 1280}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        video: {
+                          ...draft.video,
+                          relay_profile: {
+                            ...(draft.video.relay_profile ?? {
+                              initial_width: 1280,
+                              initial_height: 720,
+                              initial_fps: 30,
+                              initial_bitrate_kbps: 1500,
+                              max_bitrate_kbps: 5000,
+                            }),
+                            initial_width: Number(e.target.value) || 640,
+                          },
+                        },
+                      })
+                    }
+                    className="w-full px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-800 font-mono text-slate-200"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">高 (px)</label>
+                  <input
+                    type="number"
+                    min={240}
+                    max={2160}
+                    value={draft.video.relay_profile?.initial_height ?? 720}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        video: {
+                          ...draft.video,
+                          relay_profile: {
+                            ...(draft.video.relay_profile ?? {
+                              initial_width: 1280,
+                              initial_height: 720,
+                              initial_fps: 30,
+                              initial_bitrate_kbps: 1500,
+                              max_bitrate_kbps: 5000,
+                            }),
+                            initial_height: Number(e.target.value) || 360,
+                          },
+                        },
+                      })
+                    }
+                    className="w-full px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-800 font-mono text-slate-200"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">FPS (≥5)</label>
+                  <input
+                    type="number"
+                    min={MIN_VIDEO_FPS}
+                    max={MAX_VIDEO_FPS}
+                    value={draft.video.relay_profile?.initial_fps ?? 30}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        video: {
+                          ...draft.video,
+                          relay_profile: {
+                            ...(draft.video.relay_profile ?? {
+                              initial_width: 1280,
+                              initial_height: 720,
+                              initial_fps: 30,
+                              initial_bitrate_kbps: 1500,
+                              max_bitrate_kbps: 5000,
+                            }),
+                            initial_fps: Number(e.target.value) || MIN_VIDEO_FPS,
+                          },
+                        },
+                      })
+                    }
+                    className="w-full px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-800 font-mono text-slate-200"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">初始码率 (kbps)</label>
+                  <input
+                    type="number"
+                    min={MIN_VIDEO_BITRATE_KBPS}
+                    max={MAX_VIDEO_BITRATE_KBPS}
+                    value={draft.video.relay_profile?.initial_bitrate_kbps ?? 1500}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        video: {
+                          ...draft.video,
+                          relay_profile: {
+                            ...(draft.video.relay_profile ?? {
+                              initial_width: 1280,
+                              initial_height: 720,
+                              initial_fps: 30,
+                              initial_bitrate_kbps: 1500,
+                              max_bitrate_kbps: 5000,
+                            }),
+                            initial_bitrate_kbps: Number(e.target.value) || MIN_VIDEO_BITRATE_KBPS,
+                          },
+                        },
+                      })
+                    }
+                    className="w-full px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-800 font-mono text-slate-200"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">上限码率 (kbps)</label>
+                  <input
+                    type="number"
+                    min={MIN_VIDEO_BITRATE_KBPS}
+                    max={MAX_VIDEO_BITRATE_KBPS}
+                    value={draft.video.relay_profile?.max_bitrate_kbps ?? 5000}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        video: {
+                          ...draft.video,
+                          relay_profile: {
+                            ...(draft.video.relay_profile ?? {
+                              initial_width: 1280,
+                              initial_height: 720,
+                              initial_fps: 30,
+                              initial_bitrate_kbps: 1500,
+                              max_bitrate_kbps: 5000,
+                            }),
+                            max_bitrate_kbps: Number(e.target.value) || MIN_VIDEO_BITRATE_KBPS,
+                          },
+                        },
+                      })
+                    }
+                    className="w-full px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-800 font-mono text-slate-200"
+                  />
+                </div>
+              </div>
             </div>
           </div>
         </div>
@@ -590,6 +826,29 @@ export const SettingsPage: React.FC = () => {
                 />
               </label>
             </div>
+
+            <label className="flex items-center justify-between px-3 py-2 rounded-lg bg-slate-950/75 border border-slate-800 cursor-pointer">
+              <div>
+                <div className="text-slate-200">文件传输 QoS 自适应限速 (adaptive_limit)</div>
+                <div className="text-[11px] text-slate-500 mt-0.5">
+                  开启后在弱网拥塞或键鼠实时操作期间自动限速/暂停文件传输，保障操控不卡顿
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                checked={draft.file_transfer.adaptive_limit}
+                onChange={(e) =>
+                  setDraft({
+                    ...draft,
+                    file_transfer: {
+                      ...draft.file_transfer,
+                      adaptive_limit: e.target.checked,
+                    },
+                  })
+                }
+                className="accent-cyan-400 shrink-0 ml-3"
+              />
+            </label>
 
             <div>
               <label className="block text-slate-400 mb-1">文件接收沙箱目录 (为空时使用默认 Downloads)</label>

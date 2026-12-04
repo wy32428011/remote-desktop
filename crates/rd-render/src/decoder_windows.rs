@@ -528,7 +528,10 @@ impl MfHardwareDecoder {
     }
 
     pub fn flush(&mut self) {
-        unsafe { let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0); }
+        unsafe {
+            let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+            let _ = self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+        }
     }
 
     pub fn decode(

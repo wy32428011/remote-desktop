@@ -231,19 +231,49 @@ fn apply_physical_nic_bindings(
     Ok((builder, bound_label))
 }
 
+/// Computes resilient QUIC keepalive & idle timeouts:
+/// `(conn_keep_alive, conn_max_idle, path_keep_alive, path_max_idle)`.
+///
+/// Guarantees `conn_max_idle >= max(30s, 5 * heartbeat)` so high packet loss, high RTT,
+/// or Relay path transitions never falsely kill an active session, while honoring `iroh 1.5`
+/// per-path limits (`path_keep_alive <= 5s`, `path_max_idle <= 15s`).
+pub fn compute_quic_timeouts(heartbeat_interval_ms: u64) -> (Duration, Duration, Duration, Duration) {
+    let hb = Duration::from_millis(heartbeat_interval_ms.clamp(1000, 10_000));
+    let conn_idle = (hb * 5).max(Duration::from_secs(30));
+    let path_hb = hb.min(Duration::from_secs(3));
+    let path_idle = Duration::from_secs(15);
+    (hb, conn_idle, path_hb, path_idle)
+}
+
+/// Tightened QUIC datagram send buffer (64 KiB vs 1 MiB default) to prevent multi-second
+/// stale frame queueing and datagram starvation of high-priority control/input streams.
+pub const QUIC_DATAGRAM_SEND_BUFFER_BYTES: usize = 64 * 1024;
+pub const QUIC_DATAGRAM_RECV_BUFFER_BYTES: usize = 256 * 1024;
+/// Tightened QUIC send window (512 KiB vs 4 MiB) to cap weak-link bufferbloat while
+/// sustaining high throughput on LAN / WAN direct paths.
+pub const QUIC_SEND_WINDOW_BYTES: u64 = 512 * 1024;
+pub const QUIC_STREAM_RECV_WINDOW_BYTES: u32 = 512 * 1024;
+pub const QUIC_CONN_RECV_WINDOW_BYTES: u32 = 4 * 1024 * 1024;
+
 fn build_quic_transport_config(net_cfg: &NetworkConfig) -> QuicTransportConfig {
-    let hb = Duration::from_millis(net_cfg.quic.heartbeat_interval_ms.clamp(1000, 10000));
+    let (hb, conn_idle, path_hb, path_idle) =
+        compute_quic_timeouts(net_cfg.quic.heartbeat_interval_ms);
     let mut builder = QuicTransportConfig::builder()
         .keep_alive_interval(hb)
-        .receive_window(VarInt::from_u32(8 * 1024 * 1024))
-        .stream_receive_window(VarInt::from_u32(4 * 1024 * 1024))
-        .send_window(4 * 1024 * 1024)
+        .default_path_keep_alive_interval(path_hb)
+        .default_path_max_idle_timeout(path_idle)
+        .receive_window(VarInt::from_u32(QUIC_CONN_RECV_WINDOW_BYTES))
+        .stream_receive_window(VarInt::from_u32(QUIC_STREAM_RECV_WINDOW_BYTES))
+        .send_window(QUIC_SEND_WINDOW_BYTES)
+        .datagram_send_buffer_size(QUIC_DATAGRAM_SEND_BUFFER_BYTES)
         .max_concurrent_bidi_streams(VarInt::from_u32(32))
         .max_concurrent_uni_streams(VarInt::from_u32(128));
-    if !net_cfg.quic.datagram_enabled {
+    if net_cfg.quic.datagram_enabled {
+        builder = builder.datagram_receive_buffer_size(Some(QUIC_DATAGRAM_RECV_BUFFER_BYTES));
+    } else {
         builder = builder.datagram_receive_buffer_size(None);
     }
-    if let Ok(idle) = Duration::from_secs(15).try_into() {
+    if let Ok(idle) = conn_idle.try_into() {
         builder = builder.max_idle_timeout(Some(idle));
     }
     builder.build()
@@ -842,6 +872,168 @@ mod tests {
         let snap = watcher.latest();
         assert!(snap.active_path_kind.is_direct());
         assert_eq!(snap.relay_traffic_ratio, 0.0);
+
+        let (host, h_conn) = accept_task.await.unwrap();
+        host.disconnect(&h_conn, "done");
+        client.disconnect(&c_conn, "done");
+        host.shutdown().await;
+        client.shutdown().await;
+    }
+
+    #[test]
+    fn quic_timeouts_guarantee_resilient_idle_and_path_bounds() {
+        let (hb2, idle2, phb2, pidle2) = compute_quic_timeouts(2000);
+        assert_eq!(hb2, Duration::from_secs(2));
+        assert!(idle2 >= Duration::from_secs(30));
+        assert!(idle2 >= hb2 * 5);
+        assert!(phb2 <= Duration::from_secs(5));
+        assert!(pidle2 <= Duration::from_secs(15));
+
+        let (hb10, idle10, phb10, pidle10) = compute_quic_timeouts(10_000);
+        assert_eq!(hb10, Duration::from_secs(10));
+        assert_eq!(idle10, Duration::from_secs(50));
+        assert!(phb10 <= Duration::from_secs(5));
+        assert!(pidle10 <= Duration::from_secs(15));
+    }
+
+    #[tokio::test]
+    async fn quic_stream_priorities_tight_datagram_buffer_and_tracked_short_streams() {
+        use crate::connection::channel_stream_priority;
+        use crate::datagram::send_video_fragments_datagram;
+        use crate::stream::{
+            recv_video_short_stream, send_video_short_stream_tracked, VideoShortStreamTracker,
+        };
+        use bytes::Bytes;
+        use tokio::sync::Semaphore;
+
+        let host = NetworkEngine::new();
+        let client = NetworkEngine::new();
+        let cfg = NetworkConfig {
+            mode: NetworkMode::LanOnly,
+            lan_discovery: false,
+            ..Default::default()
+        };
+
+        host.start(
+            SecretKey::generate(),
+            "PrioHost".into(),
+            CapabilityManifest::default(),
+            cfg.clone(),
+            SecuritySettings::default(),
+        )
+        .await
+        .unwrap();
+        client
+            .start(
+                SecretKey::generate(),
+                "PrioClient".into(),
+                CapabilityManifest::default(),
+                cfg,
+                SecuritySettings::default(),
+            )
+            .await
+            .unwrap();
+
+        let host_addr = host.get_address().unwrap();
+        let accept_task = tokio::spawn(async move {
+            let conn = host.accept().await.unwrap();
+            let (hdr, send, _recv) = conn.accept_bi_with_header().await.unwrap();
+            assert_eq!(hdr.channel, ChannelId::SessionControl);
+            assert_eq!(
+                send.priority().unwrap(),
+                channel_stream_priority(ChannelId::SessionControl)
+            );
+            // Drain earlier uni streams opened for priority checks until the tracked Video IDR arrives
+            loop {
+                let (uhdr, urecv) = conn.accept_uni_with_header().await.unwrap();
+                if uhdr.channel == ChannelId::Video {
+                    let payload = recv_video_short_stream(urecv, 64 * 1024, Duration::from_secs(2))
+                        .await
+                        .unwrap();
+                    assert_eq!(payload.len(), 2048);
+                    break;
+                }
+            }
+            (host, conn)
+        });
+
+        let c_conn = client
+            .connect(EndpointConnectTarget::Addr(host_addr))
+            .await
+            .unwrap();
+
+        // 1. Verify tightened datagram send buffer (64 KiB vs old 1 MiB default)
+        let dgram_space = c_conn.datagram_send_buffer_space();
+        assert!(
+            dgram_space <= QUIC_DATAGRAM_SEND_BUFFER_BYTES,
+            "expected tightened datagram buffer <= {}, got {}",
+            QUIC_DATAGRAM_SEND_BUFFER_BYTES,
+            dgram_space
+        );
+
+        // 2. Verify atomic datagram admission drops oversized frame burst cleanly without partial queueing
+        let max_dg = c_conn.max_datagram_size().unwrap();
+        let frag_sz = max_dg.min(1000);
+        let huge_frags: Vec<Bytes> = (0..100).map(|_| Bytes::from(vec![0xAB; frag_sz])).collect();
+        let dg_res = send_video_fragments_datagram(
+            &c_conn,
+            &huge_frags,
+            std::time::Instant::now(),
+            Duration::from_millis(200),
+        );
+        assert!(
+            dg_res.is_err(),
+            "frame exceeding 64KiB datagram buffer MUST be atomically rejected"
+        );
+
+        // 3. Verify QUIC stream priorities per ChannelId
+        let (ctrl_s, _ctrl_r) = c_conn
+            .open_channel_bi(ChannelId::SessionControl, 1)
+            .await
+            .unwrap();
+        assert_eq!(ctrl_s.priority().unwrap(), 80);
+
+        let kb_s = c_conn
+            .open_channel_uni(ChannelId::KeyboardButton, 1)
+            .await
+            .unwrap();
+        assert_eq!(kb_s.priority().unwrap(), 100);
+
+        let ptr_s = c_conn
+            .open_channel_uni(ChannelId::PointerMotion, 1)
+            .await
+            .unwrap();
+        assert_eq!(ptr_s.priority().unwrap(), 40);
+
+        let clip_s = c_conn
+            .open_channel_uni(ChannelId::Clipboard, 1)
+            .await
+            .unwrap();
+        assert_eq!(clip_s.priority().unwrap(), -50);
+
+        let file_s = c_conn
+            .open_channel_uni(ChannelId::FileTransfer, 1)
+            .await
+            .unwrap();
+        assert_eq!(file_s.priority().unwrap(), -100);
+
+        // 4. Verify tracked video short stream confirmed delivery with await_peer_ack=true
+        let limiter = Arc::new(Semaphore::new(4));
+        let tracker = Arc::new(VideoShortStreamTracker::new(2));
+        send_video_short_stream_tracked(
+            &c_conn,
+            1,
+            Bytes::from(vec![0x55; 2048]),
+            true,
+            Duration::from_secs(2),
+            &limiter,
+            &tracker,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(tracker.in_flight_count(), 0);
+        assert_eq!(tracker.take_timed_out_keyframes(), 0);
 
         let (host, h_conn) = accept_task.await.unwrap();
         host.disconnect(&h_conn, "done");

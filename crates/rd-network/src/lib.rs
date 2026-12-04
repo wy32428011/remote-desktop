@@ -8,11 +8,22 @@ pub mod relay;
 pub mod scheduler;
 pub mod stream;
 
-pub use connection::PeerConnection;
+pub use connection::{channel_stream_priority, PeerConnection};
 pub use discovery::LanPeer;
-pub use endpoint::{EndpointConnectTarget, NetworkEngine};
+pub use endpoint::{
+    compute_quic_timeouts, EndpointConnectTarget, NetworkEngine, QUIC_CONN_RECV_WINDOW_BYTES,
+    QUIC_DATAGRAM_RECV_BUFFER_BYTES, QUIC_DATAGRAM_SEND_BUFFER_BYTES, QUIC_SEND_WINDOW_BYTES,
+    QUIC_STREAM_RECV_WINDOW_BYTES,
+};
 pub use iroh::endpoint::{RecvStream, SendStream};
 pub use iroh::{EndpointAddr, EndpointId, RelayUrl, SecretKey};
-pub use metrics::{NetworkDiagnostics, PathSnapshot};
+pub use metrics::{
+    NetworkDiagnostics, OpenPathEntry, PathSnapshot, SelectedPathSample, SelectedPathWindowTracker,
+    WindowedPathDeltas,
+};
 pub use proxy::{apply_process_proxy_policy, ProxyPolicyReport};
 pub use scheduler::{BoundedScheduler, OutboundClass};
+pub use stream::{
+    send_video_short_stream_tracked, VideoShortStreamTracker, VIDEO_STREAM_RESET_SUPERSEDED,
+    VIDEO_STREAM_RESET_TIMEOUT, VIDEO_STREAM_RESET_WRITE_ERR,
+};

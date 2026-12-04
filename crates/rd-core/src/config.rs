@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+use crate::codec::{DegradationPolicy, MAX_VIDEO_BITRATE_KBPS, MIN_VIDEO_BITRATE_KBPS};
 use crate::error::{RdError, Result};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -158,6 +159,7 @@ pub struct VideoConfigSettings {
     pub gop_seconds: u32,
     pub capture_queue_size: usize,
     pub video_queue_size: usize,
+    pub degradation_policy: DegradationPolicy,
     pub relay_profile: RelayVideoProfile,
 }
 
@@ -182,9 +184,10 @@ impl Default for VideoConfigSettings {
             adaptive_resolution: true,
             adaptive_fps: true,
             b_frames: 0,
-            gop_seconds: 2,
+            gop_seconds: 30,
             capture_queue_size: 2,
             video_queue_size: 3,
+            degradation_policy: DegradationPolicy::Balanced,
             relay_profile: RelayVideoProfile::default(),
         }
     }
@@ -262,6 +265,19 @@ impl Default for FileTransferSettings {
             require_confirmation: true,
             adaptive_limit: true,
             receive_dir: String::new(),
+        }
+    }
+}
+
+impl FileTransferSettings {
+    /// Resolves effective file-transfer bandwidth budget honoring `adaptive_limit`.
+    /// When `adaptive_limit == true`, directly obeys ABR's `abr_budget_kbps` (including `0` pause).
+    /// When `adaptive_limit == false`, uses `unthrottled_kbps` unless emergency congestion pause is forced.
+    pub fn resolve_budget_kbps(&self, abr_budget_kbps: u32, unthrottled_kbps: u32) -> u32 {
+        if self.adaptive_limit {
+            abr_budget_kbps
+        } else {
+            unthrottled_kbps
         }
     }
 }
@@ -375,6 +391,14 @@ impl AppConfig {
         }
         if self.video.fps == 0 || self.video.fps > 240 {
             return Err(RdError::Config("视频帧率必须在 1..=240 之间".into()));
+        }
+        if self.video.initial_bitrate_kbps < MIN_VIDEO_BITRATE_KBPS
+            || self.video.max_bitrate_kbps < MIN_VIDEO_BITRATE_KBPS
+            || self.video.max_bitrate_kbps > MAX_VIDEO_BITRATE_KBPS
+        {
+            return Err(RdError::Config(format!(
+                "视频码率必须在 {MIN_VIDEO_BITRATE_KBPS}..={MAX_VIDEO_BITRATE_KBPS} kbps 之间"
+            )));
         }
         if self.video.capture_queue_size == 0 || self.video.capture_queue_size > 4 {
             return Err(RdError::Config("待编码队列容量必须为 1..=4".into()));
@@ -524,5 +548,27 @@ minimize_to_tray = false
         assert!(!cfg.application.minimize_to_tray);
         assert!(cfg.application.auto_check_updates);
         assert_eq!(cfg.application.skipped_update_version, "");
+    }
+
+    #[test]
+    fn validates_80kbps_5fps_low_bandwidth_config_and_file_adaptive_limit() {
+        let mut cfg = AppConfig::default();
+        cfg.video.width = 640;
+        cfg.video.height = 360;
+        cfg.video.fps = 5;
+        cfg.video.initial_fps = 5;
+        cfg.video.initial_bitrate_kbps = 80;
+        cfg.video.max_bitrate_kbps = 160;
+        cfg.video.degradation_policy = DegradationPolicy::ControlFirst;
+        assert!(cfg.validate().is_ok());
+
+        cfg.video.initial_bitrate_kbps = 40;
+        assert!(cfg.validate().is_err());
+
+        let mut ft = FileTransferSettings::default();
+        assert_eq!(ft.resolve_budget_kbps(0, 8000), 0);
+        assert_eq!(ft.resolve_budget_kbps(120, 8000), 120);
+        ft.adaptive_limit = false;
+        assert_eq!(ft.resolve_budget_kbps(0, 8000), 8000);
     }
 }

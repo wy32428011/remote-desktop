@@ -15,6 +15,12 @@ use rd_core::{RdError, SurfaceFormat};
 use rd_core::{CodecProfile, Result, VideoCodec};
 use rd_protocol::VIDEO_FLAG_KEYFRAME;
 
+pub const MIN_VIDEO_BITRATE_KBPS: u32 = 80;
+pub const MAX_VIDEO_BITRATE_KBPS: u32 = 120_000;
+pub const LOW_BITRATE_CBR_THRESHOLD_KBPS: u32 = 1_500;
+pub const STILL_REFINE_MIN_BITRATE_KBPS: u32 = 2_500;
+pub const DEFAULT_GOP_SECONDS: u32 = 30;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EncoderConfig {
     pub codec: VideoCodec,
@@ -34,11 +40,11 @@ impl EncoderConfig {
             codec,
             width,
             height,
-            target_fps,
-            bitrate_kbps,
+            target_fps: target_fps.max(1),
+            bitrate_kbps: bitrate_kbps.clamp(MIN_VIDEO_BITRATE_KBPS, MAX_VIDEO_BITRATE_KBPS),
             full_range: false,
             low_latency: true,
-            gop_seconds: 2,
+            gop_seconds: DEFAULT_GOP_SECONDS,
             allow_hardware: true,
         }
     }
@@ -85,6 +91,10 @@ pub trait VideoEncoder: Send {
     fn is_hardware(&self) -> bool;
     fn current_parameter_sets(&self) -> Bytes;
     fn set_bitrate(&mut self, bitrate_kbps: u32) -> Result<()>;
+    fn set_still_refine_enabled(&mut self, _enabled: bool) {}
+    fn still_refine_enabled(&self) -> bool {
+        true
+    }
     fn reconfigure(&mut self, config: EncoderConfig) -> Result<()>;
     fn encode_ex(&mut self, frame: &CapturedFrame, req: EncodeRequest) -> Result<Option<EncodedFrame>>;
     fn drain_pending(&mut self) -> Result<Option<EncodedFrame>> {

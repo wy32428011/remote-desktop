@@ -15,4 +15,8 @@ message AudioControl {
   bool enabled = 1;
   bool muted = 2;
   string reason = 3;
+  uint32 target_bitrate_kbps = 4; // 0 = unchanged, else 12..=64
+  uint32 channels = 5;            // 0 = unchanged, 1 = mono, 2 = stereo
+  bool dtx = 6;                   // enable Opus DTX when true
+  bool congestion_paused = 7;     // true = auto-paused by ABR/QoS (distinct from user mute)
 }

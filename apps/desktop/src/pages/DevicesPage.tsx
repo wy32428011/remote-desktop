@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import {
   Play,
   Plus,
@@ -10,6 +10,8 @@ import {
 import { api } from "../services/tauri";
 import { useAppStore } from "../stores/appStore";
 import type { SessionPermissions, TrustStatus } from "../types";
+import { formatBitrateKbps } from "../utils/format";
+import { getDegradationPolicyLabel, resolveDefaultVideoOptions } from "../utils/videoOptions";
 
 const DEFAULT_PERMS: SessionPermissions = {
   view_desktop: true,
@@ -25,6 +27,7 @@ const DEFAULT_PERMS: SessionPermissions = {
 };
 
 export const DevicesPage: React.FC = () => {
+  const config = useAppStore((s) => s.config);
   const lanPeers = useAppStore((s) => s.lanPeers);
   const trustedDevices = useAppStore((s) => s.trustedDevices);
   const refreshDevices = useAppStore((s) => s.refreshDevices);
@@ -35,6 +38,12 @@ export const DevicesPage: React.FC = () => {
   const [newAlias, setNewAlias] = useState("");
   const [connectingId, setConnectingId] = useState<string | null>(null);
 
+  useEffect(() => {
+    void refreshDevices();
+  }, [refreshDevices]);
+
+  const videoDefaults = resolveDefaultVideoOptions(config);
+
   const handleConnect = async (
     endpointId: string,
     directAddrs: string[] = [],
@@ -42,6 +51,7 @@ export const DevicesPage: React.FC = () => {
   ) => {
     setConnectingId(endpointId);
     try {
+      const defaults = resolveDefaultVideoOptions(useAppStore.getState().config);
       await api.connectPeer({
         endpoint_id: endpointId,
         relay_urls: [],
@@ -53,13 +63,15 @@ export const DevicesPage: React.FC = () => {
         requested_preset: "standard",
         requested_permissions: null,
         preferred_codec: null,
-        quality_preset: "native:high:60fps",
-        resolution_mode: "native",
-        quality_level: "high",
-        target_width: 0,
-        target_height: 0,
-        target_fps: 60,
-        adaptive_bitrate: true,
+        quality_preset: defaults.qualityPreset,
+        resolution_mode: defaults.resolutionMode,
+        quality_level: defaults.qualityLevel,
+        target_width: defaults.targetWidth,
+        target_height: defaults.targetHeight,
+        target_fps: defaults.targetFps,
+        target_bitrate_kbps: defaults.targetBitrateKbps,
+        adaptive_bitrate: defaults.adaptiveBitrate,
+        degradation_policy: defaults.degradationPolicy,
         cas_sharpening: 0.45,
         headless_viewport: false,
       });
@@ -130,20 +142,27 @@ export const DevicesPage: React.FC = () => {
 
   return (
     <div className="space-y-5">
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-xl font-semibold text-slate-100">局域网发现与设备管理</h1>
           <p className="text-xs text-slate-400 mt-1">
             基于 Iroh mDNS Address Lookup 自动发现局域网在线节点，并管理已配对设备的信任等级与授权范围
           </p>
         </div>
-        <button
-          onClick={() => refreshDevices()}
-          className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs text-slate-200 flex items-center gap-1.5 cursor-pointer"
-        >
-          <RefreshCw className="w-3.5 h-3.5" />
-          立即刷新
-        </button>
+        <div className="flex items-center gap-2.5">
+          <span className="px-2.5 py-1.5 rounded-lg bg-slate-900/80 border border-slate-800 text-[11px] font-mono text-slate-300">
+            默认画质：{videoDefaults.resolutionMode === "native" ? "原屏" : videoDefaults.resolutionMode} ·{" "}
+            {videoDefaults.targetFps}FPS · {formatBitrateKbps(videoDefaults.targetBitrateKbps, 1)} ·{" "}
+            {getDegradationPolicyLabel(videoDefaults.degradationPolicy)}
+          </span>
+          <button
+            onClick={() => refreshDevices()}
+            className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs text-slate-200 flex items-center gap-1.5 cursor-pointer"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            立即刷新
+          </button>
+        </div>
       </div>
 
       {/* 局域网 mDNS 实时发现 */}

@@ -2,8 +2,9 @@ use parking_lot::{Mutex, RwLock};
 use rd_capture::enumerate_displays;
 use rd_codec::probe_encode_capabilities;
 use rd_core::{
-    unix_ms, AppConfig, CapabilityManifest, DeviceIdentity, DisplayInfo, NetworkConfig,
-    QualityPresetId, RdError, Result, SessionPermissions, TrustStatus,
+    unix_ms, AppConfig, CapabilityManifest, DegradationPolicy, DeviceIdentity, DisplayInfo,
+    NetworkConfig, QualityPresetId, RdError, Result, SessionPermissions, TrustStatus,
+    MAX_VIDEO_BITRATE_KBPS, MAX_VIDEO_FPS, MIN_VIDEO_BITRATE_KBPS, MIN_VIDEO_FPS,
 };
 use rd_file_transfer::{prepare_incoming_receive, prepare_outgoing_offer, TransferRateLimiter};
 use rd_input::{create_input_injector, InputInjector};
@@ -135,6 +136,18 @@ impl SharedNodeCore {
                 state,
                 SessionFsmState::Active | SessionFsmState::Degraded | SessionFsmState::Reconnecting
             ) && permissions.is_view_only();
+            snap.degraded = state == SessionFsmState::Degraded;
+            if matches!(state, SessionFsmState::Closed | SessionFsmState::Idle) {
+                snap.low_bandwidth_mode = false;
+                snap.audio_paused = false;
+                snap.audio_user_enabled = true;
+                snap.audio_bitrate_kbps = 64;
+                snap.file_transfer_budget_kbps = 0;
+                snap.effective_width = 0;
+                snap.effective_height = 0;
+                snap.effective_fps = 0;
+                snap.effective_bitrate_kbps = 0;
+            }
         }
         self.emit(SessionEvent::SessionStateChanged {
             state,
@@ -144,6 +157,48 @@ impl SharedNodeCore {
             peer_name: peer_name.to_string(),
             session_epoch,
         });
+    }
+
+    /// Transitions between `Active` and `Degraded` cleanly without clobbering `Reconnecting`/`Closed`,
+    /// emitting `SessionStateChanged` only when the FSM state actually changes.
+    pub fn set_degraded_fsm(&self, degraded: bool) {
+        let emit_payload = {
+            let mut snap = self.snapshot.write();
+            snap.degraded = degraded;
+            let next = if degraded && snap.state == SessionFsmState::Active {
+                Some(SessionFsmState::Degraded)
+            } else if !degraded && snap.state == SessionFsmState::Degraded {
+                Some(SessionFsmState::Active)
+            } else {
+                None
+            };
+            if let Some(target_state) = next {
+                let _ = snap.state.transition(target_state);
+                snap.state = target_state;
+                Some((
+                    target_state,
+                    snap.role,
+                    snap.session_id.clone(),
+                    snap.peer_endpoint_id.clone(),
+                    snap.peer_device_name.clone(),
+                    snap.session_epoch,
+                ))
+            } else {
+                None
+            }
+        };
+        if let Some((state, role, session_id, peer_endpoint_id, peer_name, session_epoch)) =
+            emit_payload
+        {
+            self.emit(SessionEvent::SessionStateChanged {
+                state,
+                role,
+                session_id,
+                peer_endpoint_id,
+                peer_name,
+                session_epoch,
+            });
+        }
     }
 }
 
@@ -187,6 +242,9 @@ impl RemoteDesktopNode {
         let rate_limiter = Arc::new(AuthRateLimiter::new(config.security.max_auth_attempts));
         let resume_ttl_ms = config.network.reconnect_window_ms.min(30_000);
 
+        let file_limiter = Arc::new(TransferRateLimiter::default());
+        file_limiter.set_adaptive_enabled(config.file_transfer.adaptive_limit);
+
         let core = Arc::new(SharedNodeCore {
             data_dir: data_dir.to_path_buf(),
             config_path: cfg_path,
@@ -203,7 +261,7 @@ impl RemoteDesktopNode {
             snapshot: RwLock::new(SessionSnapshot::default()),
             pending_auth: Mutex::new(HashMap::new()),
             transfers: Mutex::new(HashMap::new()),
-            file_limiter: Arc::new(TransferRateLimiter::default()),
+            file_limiter,
             next_transfer_id: AtomicU64::new(1),
             next_epoch: AtomicU32::new(1),
             capture_backend: RwLock::new("dxgi".into()),
@@ -423,7 +481,7 @@ impl RemoteDesktopNode {
         on_frame: Option<crate::controller::FrameHook>,
     ) -> Result<()> {
         if let Some(prev) = self.core.controller_handle.lock().take() {
-            prev.disconnect();
+            prev.disconnect(&self.core);
         }
         run_controller_session(Arc::clone(&self.core), opts, on_frame).await?;
         Ok(())
@@ -431,7 +489,7 @@ impl RemoteDesktopNode {
 
     pub fn disconnect(&self) {
         if let Some(ctrl) = self.core.controller_handle.lock().take() {
-            ctrl.disconnect();
+            ctrl.disconnect(&self.core);
         }
         if let Some(host) = self.core.host_handle.lock().take() {
             host.emergency_stop(&self.core, "本地结束当前被控会话");
@@ -443,7 +501,7 @@ impl RemoteDesktopNode {
             host.emergency_stop(&self.core, reason);
         }
         if let Some(ctrl) = self.core.controller_handle.lock().take() {
-            ctrl.disconnect();
+            ctrl.disconnect(&self.core);
         }
         self.core.emit(SessionEvent::EmergencyStopped {
             reason: reason.to_string(),
@@ -509,16 +567,21 @@ impl RemoteDesktopNode {
     }
 
     pub fn set_quality_preset(&self, preset_id: &str, adaptive: bool) -> Result<()> {
-        let preset = match preset_id.trim().to_ascii_lowercase().as_str() {
-            "ultra_low" => QualityPresetId::UltraLowBandwidth,
-            "smooth" => QualityPresetId::Smooth,
-            "balanced" => QualityPresetId::Balanced,
-            "2k60" => QualityPresetId::Uhd2k60,
-            "2k144" => QualityPresetId::HighRefresh144,
-            "4k60" => QualityPresetId::Uhd4k60,
-            "4k120" => QualityPresetId::Uhd4k120,
-            _ => QualityPresetId::Hd60,
-        };
+        let trimmed = preset_id.trim().to_ascii_lowercase();
+        if trimmed == "clarity" {
+            return self.set_video_params_with_policy(
+                0,
+                0,
+                30,
+                20_000,
+                adaptive,
+                Some("native"),
+                Some("crisp"),
+                Some("clarity"),
+                Some(DegradationPolicy::Clarity.as_str()),
+            );
+        }
+        let preset = QualityPresetId::from_str_opt(&trimmed).unwrap_or(QualityPresetId::Hd60);
         let (w, h, fps, _, max_br) = preset.target_spec();
         let res_mode = match h {
             2160 => "2160p",
@@ -526,9 +589,13 @@ impl RemoteDesktopNode {
             1080 => "1080p",
             720 => "720p",
             540 => "540p",
+            480 => "480p",
+            360 => "360p",
             _ => "native",
         };
-        let qual_lvl = if max_br <= 3000 {
+        let qual_lvl = if max_br <= 450 {
+            "control_first"
+        } else if max_br <= 3000 {
             "low"
         } else if max_br <= 7000 {
             "standard"
@@ -537,7 +604,8 @@ impl RemoteDesktopNode {
         } else {
             "ultra"
         };
-        self.set_video_params(
+        let policy = preset.degradation_policy();
+        self.set_video_params_with_policy(
             w,
             h,
             fps,
@@ -545,7 +613,8 @@ impl RemoteDesktopNode {
             adaptive,
             Some(res_mode),
             Some(qual_lvl),
-            Some(preset_id),
+            Some(preset.as_str()),
+            Some(policy.as_str()),
         )
     }
 
@@ -561,14 +630,40 @@ impl RemoteDesktopNode {
         quality_level: Option<&str>,
         preset_id: Option<&str>,
     ) -> Result<()> {
+        self.set_video_params_with_policy(
+            max_width,
+            max_height,
+            target_fps,
+            max_bitrate_kbps,
+            adaptive,
+            resolution_mode,
+            quality_level,
+            preset_id,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_video_params_with_policy(
+        &self,
+        max_width: u32,
+        max_height: u32,
+        target_fps: u32,
+        max_bitrate_kbps: u32,
+        adaptive: bool,
+        resolution_mode: Option<&str>,
+        quality_level: Option<&str>,
+        preset_id: Option<&str>,
+        degradation_policy: Option<&str>,
+    ) -> Result<()> {
         let ctrl = self
             .core
             .controller_handle
             .lock()
             .clone()
             .ok_or_else(|| RdError::Protocol("当前没有活跃的控制端会话".into()))?;
-        let fps = target_fps.clamp(15, 240);
-        let br = max_bitrate_kbps.clamp(400, 100_000);
+        let fps = target_fps.clamp(MIN_VIDEO_FPS, MAX_VIDEO_FPS);
+        let br = max_bitrate_kbps.clamp(MIN_VIDEO_BITRATE_KBPS, MAX_VIDEO_BITRATE_KBPS);
         let res_mode = resolution_mode
             .map(|s| rd_core::ResolutionPreset::from_str_opt(s).as_str().to_string())
             .unwrap_or_else(|| {
@@ -581,9 +676,31 @@ impl RemoteDesktopNode {
         let qual_lvl = quality_level
             .map(|s| rd_core::VideoQualityLevel::from_str_opt(s).as_str().to_string())
             .unwrap_or_else(|| "high".to_string());
+        let policy = degradation_policy
+            .map(DegradationPolicy::from_str_opt)
+            .unwrap_or_else(|| {
+                if qual_lvl == "control_first" || br <= 300 {
+                    DegradationPolicy::ControlFirst
+                } else if br <= 600 {
+                    DegradationPolicy::LowBandwidth
+                } else {
+                    self.core.config.read().video.degradation_policy
+                }
+            });
         let wire_preset = preset_id
             .map(|s| s.to_string())
             .unwrap_or_else(|| format!("{res_mode}:{qual_lvl}:{fps}fps"));
+
+        {
+            let mut pref = ctrl.media_pref.lock();
+            pref.preset_id = wire_preset.clone();
+            pref.max_width = max_width;
+            pref.max_height = max_height;
+            pref.target_fps = fps;
+            pref.max_bitrate_kbps = br;
+            pref.adaptive = adaptive;
+            pref.degradation_policy = policy.as_str().to_string();
+        }
 
         let ep = ctrl.session_epoch.load(Ordering::Relaxed);
         let cf = ControlFrame::from_proto(
@@ -597,6 +714,9 @@ impl RemoteDesktopNode {
                 target_fps: fps,
                 max_bitrate_kbps: br,
                 adaptive,
+                degradation_policy: policy.as_str().to_string(),
+                min_bitrate_kbps: 0,
+                min_fps: 0,
             },
         )?;
         ctrl.send_control(cf);
@@ -609,7 +729,67 @@ impl RemoteDesktopNode {
         snap.target_fps = fps;
         snap.target_bitrate_kbps = br;
         snap.adaptive_bitrate = adaptive;
+        snap.degradation_policy = policy.as_str().to_string();
         Ok(())
+    }
+
+    /// Toggles remote audio streaming for the active session (Controller sends `AudioControl`
+    /// so the Host stops sending Opus datagrams immediately to save ~80 kbps on narrow links).
+    pub fn set_session_audio_enabled(&self, enabled: bool) -> Result<()> {
+        if let Some(ctrl) = self.core.controller_handle.lock().clone() {
+            ctrl.media_pref.lock().audio_user_enabled = enabled;
+            let (permitted, paused_by_qos) = {
+                let s = self.core.snapshot.read();
+                (s.permissions.receive_audio, s.audio_paused)
+            };
+            let host_audio_muted = ctrl.host_audio_muted.load(Ordering::Relaxed);
+            let has_player = {
+                let g = ctrl.audio_player.lock();
+                if let Some(ap) = g.as_ref() {
+                    ap.set_muted(!permitted || !enabled || paused_by_qos || host_audio_muted);
+                    true
+                } else {
+                    false
+                }
+            };
+            let ep = ctrl.session_epoch.load(Ordering::Relaxed);
+            let cf = ControlFrame::from_proto(
+                MessageType::AudioControl,
+                0,
+                ep,
+                &pb::AudioControl {
+                    enabled,
+                    muted: !enabled,
+                    reason: if enabled {
+                        "controller_enabled".into()
+                    } else {
+                        "controller_muted".into()
+                    },
+                    target_bitrate_kbps: 0,
+                    channels: 0,
+                    dtx: true,
+                    congestion_paused: false,
+                },
+            )?;
+            ctrl.send_control(cf);
+            let unavailable = ctrl.audio_unavailable_reason.lock().clone();
+            let mut snap = self.core.snapshot.write();
+            crate::controller::apply_controller_audio_snapshot(
+                &mut snap,
+                permitted,
+                enabled,
+                paused_by_qos,
+                host_audio_muted,
+                has_player,
+                unavailable.as_deref(),
+            );
+            return Ok(());
+        }
+        if let Some(host) = self.core.host_handle.lock().clone() {
+            host.set_local_audio_enabled(&self.core, enabled);
+            return Ok(());
+        }
+        Err(RdError::Protocol("当前没有活跃会话".into()))
     }
 
     pub fn set_viewport_options(
@@ -629,8 +809,20 @@ impl RemoteDesktopNode {
             "actual" | "1:1" => NativeDisplayFit::Actual1To1,
             _ => NativeDisplayFit::Fit,
         };
-        let host_requires_view_only = self.core.snapshot.read().permissions.is_view_only();
+        ctrl.local_view_only.store(view_only, Ordering::Relaxed);
+        let (host_requires_view_only, was_view_only) = {
+            let s = self.core.snapshot.read();
+            (s.permissions.is_view_only(), s.view_only)
+        };
         let effective_view_only = view_only || host_requires_view_only;
+        // Safety: when switching into view_only, release any currently held remote keys/buttons FIRST
+        // so disabling local viewport input capture can never leave stuck inputs on the host.
+        if effective_view_only && !was_view_only {
+            let _ = ctrl
+                .input_bus
+                .lock()
+                .push_release_all("view_only_enabled".into());
+        }
         if let Some(vp) = ctrl.viewport.lock().as_ref() {
             vp.set_fit_mode(fit);
             vp.set_cas_sharpening(cas_sharpening);
@@ -689,9 +881,12 @@ impl RemoteDesktopNode {
             .lock()
             .clone()
             .ok_or_else(|| RdError::Input("当前没有活跃的控制端会话".into()))?;
-        let tx = ctrl.input_tx.lock().clone();
-        tx.try_send(ViewportInputEvent::SystemShortcut(shortcut))
-            .map_err(|_| RdError::Input("输入通道繁忙".into()))
+        let bus = ctrl.input_bus.lock().clone();
+        if bus.push(ViewportInputEvent::SystemShortcut(shortcut)) {
+            Ok(())
+        } else {
+            Err(RdError::Input("输入通道繁忙".into()))
+        }
     }
 
     pub fn inject_test_input(&self, ev: ViewportInputEvent) -> Result<()> {
@@ -701,16 +896,24 @@ impl RemoteDesktopNode {
             .lock()
             .clone()
             .ok_or_else(|| RdError::Input("当前没有活跃的控制端会话".into()))?;
-        let tx = ctrl.input_tx.lock().clone();
-        tx.try_send(ev)
-            .map_err(|_| RdError::Input("输入通道繁忙".into()))
+        let bus = ctrl.input_bus.lock().clone();
+        if bus.push(ev) {
+            Ok(())
+        } else {
+            Err(RdError::Input("输入通道繁忙".into()))
+        }
     }
 
     pub async fn send_file(&self, file_path: &Path) -> Result<u64> {
         let tid = self.core.next_transfer_id.fetch_add(1, Ordering::Relaxed);
         let ctrl_opt = self.core.controller_handle.lock().clone();
         if let Some(ctrl) = ctrl_opt {
-            let (offer, _) = prepare_outgoing_offer(file_path, tid, true)?;
+            let path_owned = file_path.to_path_buf();
+            let (offer, _) = tokio::task::spawn_blocking(move || {
+                prepare_outgoing_offer(&path_owned, tid, true)
+            })
+            .await
+            .map_err(|e| RdError::FileTransfer(format!("计算文件摘要任务异常: {e}")))??;
             ctrl.pending_outgoing_files
                 .lock()
                 .insert(tid, file_path.to_path_buf());
@@ -732,7 +935,12 @@ impl RemoteDesktopNode {
         }
         let host_opt = self.core.host_handle.lock().clone();
         if let Some(host) = host_opt {
-            let (offer, _) = prepare_outgoing_offer(file_path, tid, false)?;
+            let path_owned = file_path.to_path_buf();
+            let (offer, _) = tokio::task::spawn_blocking(move || {
+                prepare_outgoing_offer(&path_owned, tid, false)
+            })
+            .await
+            .map_err(|e| RdError::FileTransfer(format!("计算文件摘要任务异常: {e}")))??;
             host.pending_outgoing_files
                 .lock()
                 .insert(tid, file_path.to_path_buf());
@@ -847,7 +1055,7 @@ impl RemoteDesktopNode {
     pub fn simulate_drop_for_test(&self) {
         if let Some(host) = self.core.host_handle.lock().take() {
             host.stop.store(true, Ordering::Relaxed);
-            let _ = host.injector.lock().release_all_inputs();
+            host.input_dispatcher.release_all_sync();
             if let Some(cap) = host.capture_handle.lock().take() {
                 cap.stop();
             }
@@ -862,6 +1070,13 @@ impl RemoteDesktopNode {
             .as_ref()
             .map(|c| c.received_frame_count.load(Ordering::Relaxed))
             .unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_controller_for_test(
+        &self,
+    ) -> Option<Arc<crate::controller::ActiveControllerHandle>> {
+        self.core.controller_handle.lock().clone()
     }
 
     // ---- Queries & Config ----
@@ -1040,6 +1255,9 @@ impl RemoteDesktopNode {
         std::fs::write(&self.core.config_path, toml_str)
             .map_err(|e| RdError::Config(format!("保存配置失败: {e}")))?;
         let net_changed = cfg.network != self.core.config.read().network;
+        self.core
+            .file_limiter
+            .set_adaptive_enabled(cfg.file_transfer.adaptive_limit);
         *self.core.config.write() = cfg.clone();
         if prev_sec.unattended_access != cfg.security.unattended_access
             || prev_sec.unattended_require_trusted_device

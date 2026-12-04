@@ -143,6 +143,7 @@ fn bench_profile(
     let t_total_start = Instant::now();
     let mut t_measure_start = Instant::now();
 
+    let frame_step_us = (1_000_000u64 / fps.max(1) as u64).max(4_000);
     while frame_idx < warmup_frames + measured_frames {
         if frame_idx == warmup_frames {
             t_measure_start = Instant::now();
@@ -151,7 +152,7 @@ fn bench_profile(
         let cap = CapturedFrame {
             width,
             height,
-            timestamp_us: (frame_idx as u64) * 16_666,
+            timestamp_us: (frame_idx as u64) * frame_step_us,
             display_numeric_id: 0,
             dirty_area_ratio: 0.25,
             surface: FrameSurface::GpuD3D11 {
@@ -187,12 +188,21 @@ fn bench_profile(
     times_ms.sort_by(f64::total_cmp);
     let mean = times_ms.iter().sum::<f64>() / times_ms.len().max(1) as f64;
     let actual_fps = (measured_frames as f64) / measure_elapsed;
-    let avg_mbps =
-        (total_output_bytes as f64 * 8.0) / ((produced_measured.max(1) as f64 / fps as f64) * 1_000_000.0);
+    let avg_kbps =
+        (total_output_bytes as f64 * 8.0) / ((produced_measured.max(1) as f64 / fps as f64) * 1000.0);
+    let target_label = if bitrate_kbps >= 1000 {
+        format!("{}Mbps", bitrate_kbps / 1000)
+    } else {
+        format!("{bitrate_kbps}kbps")
+    };
+    let avg_label = if avg_kbps >= 1000.0 {
+        format!("{:.2} Mbps", avg_kbps / 1000.0)
+    } else {
+        format!("{avg_kbps:.1} kbps")
+    };
 
     println!(
-        "[{codec:?} {width}x{height}@{fps} 目标{}Mbps] 编码器={} | HW={} | 出帧={}/{} | Mean={:.2}ms | P50={:.2}ms | P95={:.2}ms | P99={:.2}ms | 吞吐={:.1} FPS | 平均码率={:.2} Mbps",
-        bitrate_kbps / 1000,
+        "[{codec:?} {width}x{height}@{fps} 目标{target_label}] 编码器={} | HW={} | 出帧={}/{} | Mean={:.2}ms | P50={:.2}ms | P95={:.2}ms | P99={:.2}ms | 吞吐={:.1} FPS | 平均码率={avg_label}",
         enc.encoder_name(),
         enc.is_hardware(),
         produced_measured,
@@ -201,13 +211,25 @@ fn bench_profile(
         percentile(&times_ms, 0.50),
         percentile(&times_ms, 0.95),
         percentile(&times_ms, 0.99),
-        actual_fps,
-        avg_mbps
+        actual_fps
     );
     Ok(())
 }
 
 fn main() -> Result<()> {
+    let mut low_bw = false;
+    for arg in std::env::args().skip(1) {
+        match arg.as_str() {
+            "--help" | "-h" => {
+                println!("用法: encoder-benchmark [--low-bw]");
+                println!("  --low-bw    附加运行弱网生存档位编码基准（360p5@120kbps / 360p10@220kbps / 480p12@350kbps / 540p15@500kbps）");
+                return Ok(());
+            }
+            "--low-bw" => low_bw = true,
+            other => anyhow::bail!("未知参数: {other}（使用 --help 查看帮助）"),
+        }
+    }
+
     println!("=== RemoteDesktop Media Foundation GPU 零拷贝编码基准测试 ===");
     println!("检测到系统 DXGI 适配器:");
     for (i, a) in list_gpu_adapters().into_iter().enumerate() {
@@ -219,12 +241,22 @@ fn main() -> Result<()> {
     println!("输入方式: GPU VRAM BGRA ID3D11Texture2D -> HLSL BT.709 NV12 -> MF MFT");
     println!("------------------------------------------------------------");
 
-    for &(codec, w, h, fps, kbps) in &[
+    let mut profiles: Vec<(VideoCodec, u32, u32, u32, u32)> = vec![
         (VideoCodec::H264, 1920, 1080, 60, 10_000),
         (VideoCodec::H264, 3840, 2160, 60, 25_000),
         (VideoCodec::Hevc, 1920, 1080, 60, 10_000),
         (VideoCodec::Hevc, 3840, 2160, 60, 25_000),
-    ] {
+    ];
+    if low_bw {
+        profiles.extend_from_slice(&[
+            (VideoCodec::H264, 640, 360, 5, 120),
+            (VideoCodec::H264, 640, 360, 10, 220),
+            (VideoCodec::H264, 854, 480, 12, 350),
+            (VideoCodec::H264, 960, 540, 15, 500),
+        ]);
+    }
+
+    for &(codec, w, h, fps, kbps) in &profiles {
         if let Err(err) = bench_profile(&device, &context, codec, w, h, fps, kbps) {
             println!("[{codec:?} {w}x{h}@{fps}] 执行异常并跳过: {err}");
         }

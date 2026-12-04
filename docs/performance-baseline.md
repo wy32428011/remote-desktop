@@ -1,6 +1,6 @@
 # RemoteDesktop 性能目标与实机基准记录
 
-> **声明**：本文档严格区分**「架构设计目标」**（设计阶段预期指标）与**「本机实测基线」**（基于可复现 Release 基准程序在本机硬件上测得的实际输出数据）。所有测量命令均可直接复现，不篡改、不推算未测场景指标。
+> **声明**：本文档严格区分**「架构设计目标与弱网验收标准」**（设计阶段预期指标及待跨网/限速实测验收口径）与**「本机实测基线」**（基于可复现 Release 基准程序在本机硬件上测得的实际输出数据）。所有测量命令均可直接复现，绝不篡改或推算未测场景指标。
 
 ---
 
@@ -12,11 +12,42 @@
 | 1080p60 GPU 解码与渲染 | 目标 D3D11VA 硬解 `< 4 ms` + HLSL BT.709/CAS 单 Pass 渲染 `< 2 ms` |
 | 4K60 硬件编解码吞吐 | 目标硬件 MFT 能够维持 `>= 60 FPS` 实时编解码能力 |
 | 本地直连端到端管线延迟 | 目标 `< 20 ms`（编码 + 本机 QUIC 直连 + D3D11VA 解码 + 渲染同步），实际物理端到端还需叠加采集与显示器刷新周期 |
-| 媒体拥塞与文件隔离 | 文件传输服从 `TransferRateLimiter` 动态让路，保障键鼠操作与实时视频通道可用 |
+| 媒体拥塞与文件隔离 | QUIC 流优先级隔离（键鼠 `+100` > 控制 `+80` > 指针回退 `+40` > 视频 `0`/IDR `+10` > 剪贴板 `-50` > 文件 `-100`），双向文件传输服从 `TransferRateLimiter` 与实时输入退让，保障键鼠操作及画面可用 |
+| 极低带宽远控可用性 | 在 `100 kbps – 1 Mbps`、高丢包（`2% – 10%`）、高 RTT（`100 – 300 ms`）或 Relay 限速下，通过 80 kbps / 5 fps 生存档位、CBR 紧 VBV 码控、禁用 `still_refine`、音频降码/暂停与背景业务暂停，保持键鼠操控可用、不断连、不卡键、画面可持续刷新 |
 
 ---
 
-## 二、可复现测试环境与编译口径
+## 二、弱网 / 低带宽验证矩阵与验收标准（Design Targets — 待限速/跨网实测）
+
+> **状态标记**：下表为弱网改造后的**设计目标与自动化/人工限速验收口径**（尚未在跨公网/Clumsy/tc 实机限速环境中采集正式实测数据，不计入第三节「本机实测基线」）。
+
+| 场景编号 | 模拟网络条件（推荐 Clumsy / tc / 私有 Relay） | 业务负载 | 关键验收标准（设计目标） |
+| :--- | :--- | :--- | :--- |
+| **W1 极窄操控生存** | `150 kbps` 双向限速、`RTT 150 ms`、`2%` 随机丢包 | 持续移动鼠标、点击窗口、连续打字 | 按键/点击端到端送达 P95 `< 350 ms`、0 卡键/丢点击；ABR 在 `<= 3 s` 内收敛至 `<= 160 kbps`（`640x360 @ 5–10 fps`）；音频自动暂停（`audio_paused = true`）、文件预算 `0`、`still_refine` 关闭；连续运行 5 分钟无误断连 |
+| **W2 窄带办公** | `300 kbps` 限速、`RTT 100 ms`、`3%` 丢包 | 桌面滚动、编辑器打字、偶尔复制剪贴板 | ABR 稳定在 `220–300 kbps`（`360p10` / `480p12`），无 `+100 kbps` 锯齿振荡；音频降级至 `16 kbps` 单声道 VoIP+DTX；复制 200 KiB 文本不阻塞 `Ping`/`ReceiverReport`/键鼠 |
+| **W3 窄带并发大文件上传** | `600 kbps` 限速、`RTT 120 ms`、`5%` 丢包 | 控制端向被控端上传 20 MiB 文件 + 连续键鼠操作 | `QosStatus.remote_file_budget_kbps` 实时抑制控制端上传（键鼠活跃与拥塞期间自动退让/暂停，4 KiB 小块分片）；`KeyboardButton(+100)` 与 `SessionControl(+80)` 不被 `FileTransfer(-100)` 饿死；键鼠延迟增量 `< 80 ms` |
+| **W4 Relay 无 Datagram 回退** | 强制 Relay（或 `--no-datagram`）、`500 kbps`、`RTT 180 ms` | 视频流 + 键鼠交互 + 音频 | P 帧走 `VideoShortStreamTracker` 追踪短流，过期 P 帧自动 `reset` 取消；鼠标回退走独立 `ChannelId::PointerMotion(+40)` 不阻塞 `KeyboardButton(+100)`；连接级 `max_idle_timeout >= 30s` 无误超时断线 |
+| **W5 突发抖动与路径切换** | `10 Mbps` 直连突降 `200 kbps` / Direct ↔ Relay 切换 / 8s 断流闪断重连 | 持续操作 + 画面刷新 | Direct→Relay 即刻触发 `on_path_changed_at` 与 `flush_stale_frames`；45s 滑动 `min_rtt` 基准不被持续缓冲膨胀拉偏且切路径自动重置；`SessionResume` 重连后保持上次低带宽/音频设置不回弹 60fps/6Mbps；弱网恢复后无 PLI 风暴且不永久退化软解 |
+
+### 可复现本地弱网组件验证命令
+
+```powershell
+# 1. 验证 QUIC 流优先级隔离（并发 FileTransfer -100 下测量 SessionControl +80 RTT）与软件限速
+cargo run --release -p network-benchmark -- --priority-test --pace-kbps 250
+
+# 2. 验证禁用 Datagram（Relay/短流回退路径）与加长心跳下的连接稳定性
+cargo run --release -p network-benchmark -- --no-datagram --heartbeat-ms 5000
+
+# 3. 验证低码率生存档位（360p5@120kbps / 360p10@220kbps / 480p12@350kbps / 540p15@500kbps）CBR 编码输出
+cargo run --release -p encoder-benchmark -- --low-bw
+
+# 4. 验证操控优先预设 + 无 Datagram 短流回退的端到端延迟与零参考链丢帧
+cargo run --release -p latency-test -- --preset control_first --no-datagram
+```
+
+---
+
+## 三、可复现测试环境与编译口径
 
 - **操作系统**：`Microsoft Windows 11 专业版 10.0.26200 (26200)`
 - **处理器**：`Intel(R) Core(TM) i9-9980XE CPU @ 3.00GHz`
@@ -28,7 +59,7 @@
 
 ---
 
-## 三、本机实测基线数据（Measured Baseline — `--release`）
+## 四、本机实测基线数据（Measured Baseline — `--release`）
 
 ### 1. Iroh QUIC 网络通道基准 (`network-benchmark`)
 
@@ -79,7 +110,7 @@
 
 ---
 
-## 四、测试边界与已知限制说明
+## 五、测试边界与已知限制说明
 
-1. 当前仓库内自动化测试与基准已完整验证 **P2P Direct（`LanOnly` / 回环直连）** 与 **无 Datagram 回退到 QUIC 短流**（`integration_direct_e2e::relay_policy_and_stream_fallback_path`）。
-2. 公网穿透跨 NAT 与真实私有 `iroh-relay` 容器转发链路已在部署模板与策略矩阵中支持，但受限于单机本地环境，未在本机执行跨公网 NAT / 云端中继节点的广域网 RTT 实测。
+1. 当前仓库内自动化测试与基准已完整验证 **P2P Direct（`LanOnly` / 回环直连）**、**QUIC 流优先级与收紧缓冲/保活配置**、**滑动窗口丢包与 `min_rtt` 抗缓冲膨胀**、**ABR 极低带宽收敛（80 kbps / 5 fps）** 以及 **无 Datagram 回退到 QUIC 短流**（`integration_direct_e2e::relay_policy_and_stream_fallback_path`）。
+2. 第二节弱网测试矩阵（`W1`–`W5`）中的广域网限速、随机丢包注入与真实跨公网 `iroh-relay` 节点实测数据需在配置 Clumsy / Linux `tc netem` 或云端 Relay 的双机环境中执行采集，待实测完成后方可归档至第四节「实测基线」。

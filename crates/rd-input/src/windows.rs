@@ -3,7 +3,7 @@ use rd_core::RdError;
 use rd_core::{DisplayInfo, Result};
 
 #[cfg(target_os = "windows")]
-use crate::{map_normalized_to_virtual_desktop, DesktopRect};
+use crate::{map_normalized_to_virtual_desktop, DesktopRect, VirtualDesktopCache};
 use crate::{InputInjector, MouseBtn, PressedStateTracker, SystemShortcut};
 
 #[cfg(target_os = "windows")]
@@ -298,6 +298,7 @@ mod imp {
 
     pub struct WindowsInputInjector {
         tracker: PressedStateTracker,
+        vdesk_cache: VirtualDesktopCache,
         restricted: bool,
         tx: Option<mpsc::SyncSender<InputWorkerCmd>>,
         worker: Option<std::thread::JoinHandle<()>>,
@@ -312,6 +313,7 @@ mod imp {
                 .ok();
             Self {
                 tracker: PressedStateTracker::default(),
+                vdesk_cache: VirtualDesktopCache::default(),
                 restricted: false,
                 tx: worker.as_ref().map(|_| tx),
                 worker,
@@ -585,8 +587,8 @@ mod imp {
             }
         }
 
-        fn virtual_desktop_rect(&self) -> DesktopRect {
-            if let Some(tx) = &self.tx {
+        fn query_virtual_desktop_rect_via(tx: &Option<mpsc::SyncSender<InputWorkerCmd>>) -> DesktopRect {
+            if let Some(tx) = tx {
                 let (reply_tx, reply_rx) = mpsc::sync_channel(1);
                 if tx.send(InputWorkerCmd::VirtualDesktop { reply: reply_tx }).is_ok() {
                     if let Ok(rect) = reply_rx.recv_timeout(Duration::from_millis(500)) {
@@ -603,6 +605,12 @@ mod imp {
                     height: GetSystemMetrics(SM_CYVIRTUALSCREEN),
                 }
             }
+        }
+
+        fn virtual_desktop_rect(&mut self, display: Option<&DisplayInfo>) -> DesktopRect {
+            let tx_ref = &self.tx;
+            self.vdesk_cache
+                .get_or_refresh(display, || Self::query_virtual_desktop_rect_via(tx_ref))
         }
 
         fn send_raw_inputs(&mut self, inputs: &[INPUT]) -> Result<()> {
@@ -740,7 +748,7 @@ mod imp {
             x_norm: f32,
             y_norm: f32,
         ) -> Result<()> {
-            let vdesk = self.virtual_desktop_rect();
+            let vdesk = self.virtual_desktop_rect(Some(display));
             let (vx, vy) = map_normalized_to_virtual_desktop(x_norm, y_norm, display, vdesk);
             let flags = (MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK).0;
             self.send_raw_inputs(&[Self::make_mouse_input(vx, vy, 0, flags)])
@@ -773,7 +781,7 @@ mod imp {
 
             // Atomic batch of coordinate positioning + button click per spec section 9.1
             if let (Some(disp), Some((xn, yn))) = (display, coords) {
-                let vdesk = self.virtual_desktop_rect();
+                let vdesk = self.virtual_desktop_rect(Some(disp));
                 let (vx, vy) = map_normalized_to_virtual_desktop(xn, yn, disp, vdesk);
                 let move_flags =
                     (MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK).0;
@@ -902,12 +910,33 @@ mod imp {
         fn active_pressed_count(&self) -> usize {
             self.tracker.pressed_count()
         }
+
+        fn set_topology_epoch(&mut self, topology_epoch: u32) {
+            self.vdesk_cache.set_topology_epoch(topology_epoch);
+        }
+
+        fn invalidate_virtual_desktop_cache(&mut self) {
+            self.vdesk_cache.invalidate();
+        }
+
+        fn has_pressed_inputs(&self) -> bool {
+            self.tracker.has_pressed_inputs()
+        }
+
+        fn held_input_duration(&self) -> Option<Duration> {
+            self.tracker.held_duration()
+        }
+
+        fn idle_held_duration(&self) -> Option<Duration> {
+            self.tracker.idle_since_last_change()
+        }
     }
 }
 
 #[cfg(not(target_os = "windows"))]
 mod imp {
     use super::*;
+    use std::time::Duration;
     #[derive(Default)]
     pub struct StubInputInjector {
         tracker: PressedStateTracker,
@@ -951,6 +980,15 @@ mod imp {
         }
         fn active_pressed_count(&self) -> usize {
             self.tracker.pressed_count()
+        }
+        fn has_pressed_inputs(&self) -> bool {
+            self.tracker.has_pressed_inputs()
+        }
+        fn held_input_duration(&self) -> Option<Duration> {
+            self.tracker.held_duration()
+        }
+        fn idle_held_duration(&self) -> Option<Duration> {
+            self.tracker.idle_since_last_change()
         }
     }
 }

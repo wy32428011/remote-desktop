@@ -3,12 +3,17 @@ use bytes::Bytes;
 use parking_lot::Mutex;
 use rd_capture::{CapturedFrame, FrameSurface};
 use rd_codec::{create_video_encoder, EncodeRequest, EncoderConfig};
-use rd_core::{CapabilityManifest, NetworkConfig, NetworkMode, SecuritySettings, VideoCodec};
-use rd_media::{
-    send_encoded_frame_hybrid, ConfigAckGate, DecodedReadyFrame, OutgoingEncodedVideoFrame,
-    VideoRxConfig, VideoRxPipeline, VideoTxStats,
+use rd_core::{
+    CapabilityManifest, NetworkConfig, NetworkMode, QualityPresetId, SecuritySettings, VideoCodec,
+    MAX_VIDEO_BITRATE_KBPS, MAX_VIDEO_FPS, MIN_VIDEO_BITRATE_KBPS, MIN_VIDEO_FPS,
 };
-use rd_network::{EndpointConnectTarget, NetworkEngine, SecretKey};
+use rd_media::{
+    send_encoded_frame_hybrid_tracked, ConfigAckGate, DecodedReadyFrame, OutgoingEncodedVideoFrame,
+    VideoRxConfig, VideoRxPipeline, VideoTxOptions, VideoTxStats,
+};
+use rd_network::{
+    EndpointConnectTarget, NetworkEngine, SecretKey, VideoShortStreamTracker,
+};
 use rd_protocol::{pb, ChannelId};
 use rd_render::decoder_windows::MfHardwareDecoder;
 use rd_render::renderer_d3d11::{
@@ -185,24 +190,130 @@ fn wait_gpu_done(context: &ID3D11DeviceContext, query: &ID3D11Asynchronous) {
     }
 }
 
+struct LatencyOpts {
+    width: u32,
+    height: u32,
+    fps: u32,
+    bitrate_kbps: u32,
+    datagram_enabled: bool,
+    warmup: usize,
+    measured: usize,
+}
+
+impl Default for LatencyOpts {
+    fn default() -> Self {
+        Self {
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            bitrate_kbps: 10_000,
+            datagram_enabled: true,
+            warmup: 15,
+            measured: 120,
+        }
+    }
+}
+
+fn parse_latency_args() -> Result<LatencyOpts> {
+    let mut opts = LatencyOpts::default();
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--help" | "-h" => {
+                println!("用法: latency-test [选项]");
+                println!("  --preset <name>        预设档位：control_first | low_bandwidth | ultra_low | smooth | balanced | hd60");
+                println!("  --width <px>           目标编码宽度（默认 1920）");
+                println!("  --height <px>          目标编码高度（默认 1080）");
+                println!("  --fps <fps>            目标帧率（5..=240，默认 60）");
+                println!("  --bitrate-kbps <kbps>  目标码率（80..=100000，默认 10000）");
+                println!("  --frames <n>           有效统计帧数（默认 120，低帧率预设默认 40）");
+                println!("  --no-datagram          禁用 QUIC Datagram（测试短流回退延迟与稳定性）");
+                std::process::exit(0);
+            }
+            "--preset" => {
+                let v = args
+                    .next()
+                    .ok_or_else(|| anyhow!("--preset 需要预设名称"))?;
+                let preset = QualityPresetId::from_str_opt(&v)
+                    .ok_or_else(|| anyhow!("未知预设: {v}"))?;
+                let (w, h, fps, init_kbps, _max_kbps) = preset.target_spec();
+                opts.width = w;
+                opts.height = h;
+                opts.fps = fps;
+                opts.bitrate_kbps = init_kbps;
+                if fps <= 15 && opts.measured == 120 {
+                    opts.warmup = 5;
+                    opts.measured = 40;
+                }
+            }
+            "--width" => {
+                opts.width = args
+                    .next()
+                    .ok_or_else(|| anyhow!("--width 需要数值"))?
+                    .parse::<u32>()?
+                    .clamp(320, 3840)
+                    & !1;
+            }
+            "--height" => {
+                opts.height = args
+                    .next()
+                    .ok_or_else(|| anyhow!("--height 需要数值"))?
+                    .parse::<u32>()?
+                    .clamp(240, 2160)
+                    & !1;
+            }
+            "--fps" => {
+                opts.fps = args
+                    .next()
+                    .ok_or_else(|| anyhow!("--fps 需要数值"))?
+                    .parse::<u32>()?
+                    .clamp(MIN_VIDEO_FPS, MAX_VIDEO_FPS);
+            }
+            "--bitrate-kbps" => {
+                opts.bitrate_kbps = args
+                    .next()
+                    .ok_or_else(|| anyhow!("--bitrate-kbps 需要数值"))?
+                    .parse::<u32>()?
+                    .clamp(MIN_VIDEO_BITRATE_KBPS, MAX_VIDEO_BITRATE_KBPS);
+            }
+            "--frames" => {
+                opts.measured = args
+                    .next()
+                    .ok_or_else(|| anyhow!("--frames 需要数值"))?
+                    .parse::<usize>()?
+                    .max(10);
+            }
+            "--no-datagram" => opts.datagram_enabled = false,
+            other => anyhow::bail!("未知参数: {other}（使用 --help 查看帮助）"),
+        }
+    }
+    Ok(opts)
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
-    println!("=== RemoteDesktop 端到端链路与媒体管线延迟基准测试 (1080p60 H.264 / Iroh Direct) ===");
-    println!("口径说明: VRAM GPU 纹理输入 -> HLSL BT.709 NV12 -> MF 硬件编码 -> Iroh QUIC -> RX 重组 -> D3D11VA 解码 -> D3D11 BT.709+CAS 渲染完成");
-
-    let width = 1920u32;
-    let height = 1080u32;
-    let fps = 60u32;
-    let warmup = 15usize;
-    let measured = 120usize;
+    let opts = parse_latency_args()?;
+    let width = opts.width;
+    let height = opts.height;
+    let fps = opts.fps;
+    let bitrate_kbps = opts.bitrate_kbps;
+    let warmup = opts.warmup;
+    let measured = opts.measured;
     let total_to_send = warmup + measured;
     let base_instant = Instant::now();
 
-    let net_cfg = NetworkConfig {
+    println!(
+        "=== RemoteDesktop 端到端链路与媒体管线延迟基准测试 ({width}x{height}@{fps} {bitrate_kbps}kbps H.264 / Datagram={}) ===",
+        opts.datagram_enabled
+    );
+    println!("口径说明: VRAM GPU 纹理输入 -> HLSL BT.709 NV12 -> MF 硬件编码 -> Iroh QUIC -> RX 重组 -> D3D11VA 解码 -> D3D11 BT.709+CAS 渲染完成");
+
+    let mut net_cfg = NetworkConfig {
         mode: NetworkMode::LanOnly,
         lan_discovery: false,
         ..Default::default()
     };
+    net_cfg.quic.datagram_enabled = opts.datagram_enabled;
     let sec = SecuritySettings::default();
 
     let host_net = NetworkEngine::new();
@@ -245,8 +356,13 @@ async fn main() -> Result<()> {
         let (device, context) = create_d3d11_video_device()?;
         println!("被控端 D3D11 编码设备: {}", active_adapter_name(&device));
         let gpu_textures = create_vram_bgra_textures(&device, width, height, 4)?;
-        let mut enc =
-            create_video_encoder(EncoderConfig::new(VideoCodec::H264, width, height, fps, 10_000))?;
+        let mut enc = create_video_encoder(EncoderConfig::new(
+            VideoCodec::H264,
+            width,
+            height,
+            fps,
+            bitrate_kbps,
+        ))?;
         println!("被控端编码器: {} (HW={})", enc.encoder_name(), enc.is_hardware());
 
         // Prime first frame to obtain real parameter sets before announcing VideoConfig
@@ -288,7 +404,7 @@ async fn main() -> Result<()> {
             width,
             height,
             fps,
-            bitrate_kbps: 10_000,
+            bitrate_kbps,
             parameter_sets: param_sets.clone(),
             ..Default::default()
         });
@@ -349,7 +465,8 @@ async fn main() -> Result<()> {
                     break;
                 }
             }
-            std::thread::sleep(Duration::from_millis(16));
+            let frame_interval_ms = (1000u64 / fps.max(1) as u64).max(1);
+            std::thread::sleep(Duration::from_millis(frame_interval_ms));
         }
         Ok(())
     });
@@ -470,15 +587,24 @@ async fn main() -> Result<()> {
         rx_pipe.stats().clone()
     });
 
-    // 6. Async TX sender loop
+    // 6. Async TX sender loop (uses tracked hybrid TX with dynamic deadlines & IDR cancellation)
     let limiter = Arc::new(Semaphore::new(4));
+    let tracker = Arc::new(VideoShortStreamTracker::default());
+    let tx_opts = VideoTxOptions {
+        rtt_ms: 10.0,
+        target_bitrate_kbps: bitrate_kbps,
+        max_datagram_frags_per_pframe: if bitrate_kbps < 500 { 3 } else { 24 },
+        await_idr_peer_ack: true,
+    };
     let mut tx_stats = VideoTxStats::default();
     while let Some(out_frame) = enc_rx.recv().await {
-        let _ = send_encoded_frame_hybrid(
+        let _ = send_encoded_frame_hybrid_tracked(
             &host_conn,
             1,
             &out_frame,
             &limiter,
+            &tracker,
+            tx_opts,
             &mut tx_stats,
             Some(&gate),
         )

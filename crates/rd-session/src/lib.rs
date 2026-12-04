@@ -1,6 +1,7 @@
 pub mod controller;
 pub mod events;
 pub mod host;
+pub mod input_queue;
 pub mod node;
 pub mod state;
 pub mod wire;
@@ -673,6 +674,607 @@ mod tests {
 
         assert!(host_notified, "Host must emit UIPI warning notice");
         assert!(ctrl_notified, "Controller must receive UIPI warning notice over MessageType::Error");
+
+        ctrl.disconnect();
+        ctrl.shutdown().await;
+        host.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn low_bandwidth_preset_syncs_qos_file_budget_audio_view_only_and_resume() {
+        let recorder = Arc::new(Mutex::new(MockInputRecorder::default()));
+        let (root, host, hid, ctrl, _cid) =
+            setup_pair("low_bw_qos", Arc::clone(&recorder)).await;
+        let inv = host.create_invite(Some(120)).unwrap();
+
+        ctrl.connect(ConnectOptions {
+            endpoint_id: hid.endpoint_id.clone(),
+            direct_addrs: inv.direct_addresses,
+            auth_method: "invite".into(),
+            invite_id: inv.invite_id,
+            invite_token: inv.invite_token,
+            requested_preset: "standard".into(),
+            quality_preset: "control_first".into(),
+            headless_viewport: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        // Wait until QosStatus propagates from Host to Controller with low_bandwidth_mode=true
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        while tokio::time::Instant::now() < deadline {
+            let cs = ctrl.session_snapshot();
+            let hs = host.session_snapshot();
+            if cs.low_bandwidth_mode
+                && cs.effective_bitrate_kbps > 0
+                && cs.effective_bitrate_kbps <= 250
+                && hs.effective_bitrate_kbps <= 250
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        let cs = ctrl.session_snapshot();
+        let hs = host.session_snapshot();
+        assert!(
+            hs.effective_bitrate_kbps <= 250 && hs.effective_fps <= 10,
+            "Host must NOT clamp control_first up to 2 Mbps: got {}kbps @ {}fps",
+            hs.effective_bitrate_kbps,
+            hs.effective_fps
+        );
+        assert!(cs.low_bandwidth_mode, "Controller must receive QosStatus low_bandwidth_mode");
+        assert!(
+            ctrl.core.file_limiter.budget_kbps() < 1000,
+            "Controller file_limiter must be throttled by Host QosStatus, got {} kbps",
+            ctrl.core.file_limiter.budget_kbps()
+        );
+
+        // Toggle remote audio off from controller -> Host updates audio_user_enabled
+        ctrl.set_session_audio_enabled(false).unwrap();
+        let aud_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while host.session_snapshot().audio_user_enabled && tokio::time::Instant::now() < aud_deadline
+        {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(!host.session_snapshot().audio_user_enabled);
+        assert!(!ctrl.session_snapshot().audio_user_enabled);
+
+        // Hold a key and switch Controller locally into view_only -> Host must release held key!
+        ctrl.inject_test_input(ViewportInputEvent::Key {
+            scancode: 0x1E,
+            extended: false,
+            pressed: true,
+        })
+        .unwrap();
+        let key_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while recorder.lock().held_keys.is_empty() && tokio::time::Instant::now() < key_deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(recorder.lock().held_keys.len(), 1);
+        ctrl.set_viewport_options("fit", 0.45, true).unwrap();
+        let rel_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !recorder.lock().held_keys.is_empty() && tokio::time::Instant::now() < rel_deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            recorder.lock().held_keys.is_empty(),
+            "switching to view_only must send InputReset and release held keys"
+        );
+
+        // Simulate abrupt drop -> SessionResume must preserve low-bandwidth & audio-off preferences!
+        let epoch1 = ctrl.session_snapshot().session_epoch;
+        host.simulate_drop_for_test();
+        let res_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+        while tokio::time::Instant::now() < res_deadline {
+            let cs2 = ctrl.session_snapshot();
+            let hs2 = host.session_snapshot();
+            if cs2.session_epoch > epoch1
+                && hs2.session_epoch == cs2.session_epoch
+                && hs2.effective_bitrate_kbps > 0
+                && hs2.effective_bitrate_kbps <= 250
+                && !hs2.audio_user_enabled
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let hs2 = host.session_snapshot();
+        assert!(hs2.session_epoch > epoch1);
+        assert!(
+            hs2.effective_bitrate_kbps <= 250,
+            "SessionResume must preserve low-bandwidth cap, got {}kbps",
+            hs2.effective_bitrate_kbps
+        );
+        assert!(
+            !hs2.audio_user_enabled,
+            "SessionResume must preserve controller audio mute state"
+        );
+
+        ctrl.disconnect();
+        ctrl.shutdown().await;
+        host.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn mouse_move_burst_coalesces_without_dropping_keys_over_pointer_channel() {
+        let recorder = Arc::new(Mutex::new(MockInputRecorder::default()));
+        let root = std::env::temp_dir().join(format!("rd_sess_test_coalesce_{}", unix_ms()));
+        let _ = std::fs::remove_dir_all(&root);
+        let host = RemoteDesktopNode::open(&root.join("host"), None).unwrap();
+        let ctrl = RemoteDesktopNode::open(&root.join("ctrl"), None).unwrap();
+
+        let mut no_dg = lan_only_net();
+        no_dg.quic.datagram_enabled = false;
+        host.set_network_mode_for_test(no_dg.clone());
+        ctrl.set_network_mode_for_test(no_dg);
+        host.set_capture_backend_for_test("synthetic");
+        host.set_headless_audio(true);
+        ctrl.set_headless_audio(true);
+        let rec_clone = Arc::clone(&recorder);
+        host.set_injector_factory_for_test(Arc::new(move || {
+            Box::new(SharedMockInjector(Arc::clone(&rec_clone)))
+        }));
+
+        let hid = host.start().await.unwrap();
+        let _cid = ctrl.start().await.unwrap();
+        let inv = host.create_invite(Some(120)).unwrap();
+
+        ctrl.connect(ConnectOptions {
+            endpoint_id: hid.endpoint_id.clone(),
+            direct_addrs: inv.direct_addresses,
+            auth_method: "invite".into(),
+            invite_id: inv.invite_id,
+            invite_token: inv.invite_token,
+            requested_preset: "standard".into(),
+            headless_viewport: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        while host.session_snapshot().state != SessionFsmState::Active
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+
+        // Burst 100 rapid absolute mouse moves ending at (0.88, 0.77), then key press/release + click
+        for i in 1..=100u64 {
+            let (x, y) = if i == 100 {
+                (0.88, 0.77)
+            } else {
+                (i as f32 / 200.0, 0.25)
+            };
+            ctrl.inject_test_input(ViewportInputEvent::MouseMoveAbs {
+                display_numeric_id: 0,
+                x_norm: x,
+                y_norm: y,
+                pointer_seq: i,
+                topology_epoch: 1,
+            })
+            .unwrap();
+        }
+        ctrl.inject_test_input(ViewportInputEvent::Key {
+            scancode: 0x1F,
+            extended: false,
+            pressed: true,
+        })
+        .unwrap();
+        ctrl.inject_test_input(ViewportInputEvent::Key {
+            scancode: 0x1F,
+            extended: false,
+            pressed: false,
+        })
+        .unwrap();
+        ctrl.inject_test_input(ViewportInputEvent::MouseButton {
+            button: 0,
+            pressed: true,
+            display_numeric_id: 0,
+            x_norm: 0.88,
+            y_norm: 0.77,
+            pointer_seq: 101,
+            topology_epoch: 1,
+        })
+        .unwrap();
+
+        let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < wait_deadline {
+            let ready = {
+                let r = recorder.lock();
+                r.keys.len() >= 2 && !r.clicks.is_empty() && !r.abs_moves.is_empty()
+            };
+            if ready {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        {
+            let r = recorder.lock();
+            assert_eq!(r.keys.len(), 2, "key down + key up must never be dropped");
+            assert!(r.held_keys.is_empty(), "key up must arrive cleanly");
+            assert_eq!(r.clicks.len(), 1, "mouse click must arrive cleanly");
+            assert!(
+                r.abs_moves.len() < 100,
+                "rapid mouse moves must be coalesced (received {})",
+                r.abs_moves.len()
+            );
+            let last_mv = *r.abs_moves.last().expect("final mouse position must be delivered");
+            assert!(
+                (last_mv.0 - 0.88).abs() < 0.01 && (last_mv.1 - 0.77).abs() < 0.01,
+                "trailing-edge final mouse coordinate must arrive accurately, got {:?}",
+                last_mv
+            );
+        }
+
+        ctrl.disconnect();
+        ctrl.shutdown().await;
+        host.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn controller_clipboard_perms_inverts_host_directions_accurately() {
+        let host_read_only = SessionPermissions {
+            clipboard_read: true,
+            clipboard_write: false,
+            ..Default::default()
+        };
+        let ctrl_local = crate::controller::controller_clipboard_perms(&host_read_only);
+        assert!(
+            !ctrl_local.clipboard_read,
+            "controller must NOT poll/push local clipboard when host denies clipboard_write"
+        );
+        assert!(
+            ctrl_local.clipboard_write,
+            "controller MUST accept host clipboard when host grants clipboard_read"
+        );
+
+        let host_write_only = SessionPermissions {
+            clipboard_read: false,
+            clipboard_write: true,
+            ..Default::default()
+        };
+        let ctrl_local2 = crate::controller::controller_clipboard_perms(&host_write_only);
+        assert!(
+            ctrl_local2.clipboard_read,
+            "controller MUST be allowed to push local clipboard when host grants clipboard_write"
+        );
+        assert!(
+            !ctrl_local2.clipboard_write,
+            "controller must NOT accept host clipboard when host denies clipboard_read"
+        );
+    }
+
+    #[test]
+    fn receiver_report_f64_sanitization_blocks_nan_inf_and_clamps() {
+        assert_eq!(crate::host::sanitize_f64_to_f32(f64::NAN, 0.0, 1.0, 0.0), 0.0);
+        assert_eq!(
+            crate::host::sanitize_f64_to_f32(f64::INFINITY, 0.0, 480.0, 0.0),
+            0.0
+        );
+        assert_eq!(
+            crate::host::sanitize_f64_to_f32(f64::NEG_INFINITY, 0.0, 10_000.0, 0.0),
+            0.0
+        );
+        assert_eq!(crate::host::sanitize_f64_to_f32(-5.0, 0.0, 1.0, 0.5), 0.0);
+        assert_eq!(crate::host::sanitize_f64_to_f32(99.0, 0.0, 1.0, 0.5), 1.0);
+        assert_eq!(crate::host::sanitize_f64_to_f32(12.5, 0.0, 10_000.0, 0.0), 12.5);
+    }
+
+    #[test]
+    fn controller_audio_snapshot_never_marks_available_without_player() {
+        let mut snap = SessionSnapshot {
+            audio_bitrate_kbps: 32,
+            ..Default::default()
+        };
+        let relay_reason = "当前中继模式不支持 Datagram 音频";
+        crate::controller::apply_controller_audio_snapshot(
+            &mut snap,
+            true,
+            true,
+            false,
+            false,
+            false,
+            Some(relay_reason),
+        );
+        assert!(!snap.audio_available);
+        assert_eq!(snap.audio_status, relay_reason);
+
+        // User toggles audio off then back on -> must restore unavailability reason, never claim "播放中"
+        crate::controller::apply_controller_audio_snapshot(
+            &mut snap,
+            true,
+            false,
+            false,
+            false,
+            false,
+            Some(relay_reason),
+        );
+        assert!(!snap.audio_available);
+        assert_eq!(snap.audio_status, "已手动关闭音频（省流）");
+
+        crate::controller::apply_controller_audio_snapshot(
+            &mut snap,
+            true,
+            true,
+            false,
+            false,
+            false,
+            Some(relay_reason),
+        );
+        assert!(!snap.audio_available);
+        assert_eq!(snap.audio_status, relay_reason);
+
+        // With an actual audio player running -> reports active Opus bitrate
+        crate::controller::apply_controller_audio_snapshot(
+            &mut snap,
+            true,
+            true,
+            false,
+            false,
+            true,
+            None,
+        );
+        assert!(snap.audio_available);
+        assert_eq!(snap.audio_status, "Opus 32kbps 播放中");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn host_security_rejects_unauthorized_audio_pointer_channel_abuse_nan_and_preserves_view_only() {
+        let recorder = Arc::new(Mutex::new(MockInputRecorder::default()));
+        let (root, host, hid, ctrl, _cid) = setup_pair("sec_p1_fixes", Arc::clone(&recorder)).await;
+        let inv = host.create_invite(Some(120)).unwrap();
+
+        // Start WITHOUT receive_audio permission so unauthorized AudioControl can be verified
+        let init_perms = SessionPermissions {
+            view_desktop: true,
+            control_mouse: true,
+            control_keyboard: true,
+            receive_audio: false,
+            clipboard_read: true,
+            clipboard_write: false,
+            file_upload: false,
+            file_download: false,
+            switch_display: true,
+            unattended: false,
+        };
+        ctrl.connect(ConnectOptions {
+            endpoint_id: hid.endpoint_id.clone(),
+            direct_addrs: inv.direct_addresses,
+            auth_method: "invite".into(),
+            invite_id: inv.invite_id,
+            invite_token: inv.invite_token,
+            requested_permissions: Some(init_perms),
+            headless_viewport: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        while host.session_snapshot().state != SessionFsmState::Active
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        assert_eq!(host.session_snapshot().state, SessionFsmState::Active);
+
+        let ctrl_handle = ctrl
+            .active_controller_for_test()
+            .expect("active controller handle");
+        let ep = ctrl_handle.session_epoch.load(Ordering::Relaxed);
+
+        // 1. Unauthorized AudioControl with absurd 256 kbps must be rejected cleanly
+        let bad_ac = ControlFrame::from_proto(
+            MessageType::AudioControl,
+            10,
+            ep,
+            &pb::AudioControl {
+                enabled: false,
+                muted: true,
+                reason: "spoof".into(),
+                target_bitrate_kbps: 256,
+                channels: 2,
+                dtx: false,
+                congestion_paused: false,
+            },
+        )
+        .unwrap();
+        ctrl_handle.send_control(bad_ac);
+
+        // 2. Malformed ReceiverReport with NaN / +Inf must NOT poison host telemetry
+        let nan_rr = ControlFrame::from_proto(
+            MessageType::ReceiverReport,
+            11,
+            ep,
+            &pb::ReceiverReport {
+                render_fps: f64::INFINITY,
+                decode_time_ms: f64::NAN,
+                decode_queue_depth: 9999,
+                estimated_e2e_ms: f64::NAN,
+                packet_loss_rate: f64::NAN,
+                frame_loss_rate: f64::NAN,
+                goodput_kbps: f64::INFINITY,
+                window_frames_received: 10,
+                window_frames_dropped: 1,
+                window_frame_loss_rate: f64::NAN,
+                waiting_for_idr: false,
+                stalled_ms: u32::MAX,
+                jitter_ms: f64::NAN,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        ctrl_handle.send_control(nan_rr);
+
+        // 3. PointerMotion channel abuse: send Key, MouseButton, InputReset + NaN MouseAbs on ChannelId::PointerMotion
+        let conn = ctrl_handle.conn.lock().clone().expect("active conn");
+        let mut ptr_stream = conn
+            .open_channel_uni(ChannelId::PointerMotion, ep)
+            .await
+            .unwrap();
+        let bad_key = ControlFrame::from_proto(
+            MessageType::InputEvent,
+            1,
+            ep,
+            &pb::InputEvent {
+                pointer_seq: 1,
+                topology_epoch: 1,
+                display_numeric_id: 0,
+                kind: Some(pb::input_event::Kind::Key(pb::KeyEvent {
+                    scancode: 0x1E,
+                    extended: false,
+                    pressed: true,
+                })),
+            },
+        )
+        .unwrap();
+        rd_network::stream::send_control(&mut ptr_stream, &bad_key)
+            .await
+            .unwrap();
+        let bad_click = ControlFrame::from_proto(
+            MessageType::InputEvent,
+            2,
+            ep,
+            &pb::InputEvent {
+                pointer_seq: 2,
+                topology_epoch: 1,
+                display_numeric_id: 0,
+                kind: Some(pb::input_event::Kind::MouseButton(pb::MouseButtonEvent {
+                    button: 0,
+                    pressed: true,
+                    has_coords: true,
+                    x_norm: 0.5,
+                    y_norm: 0.5,
+                })),
+            },
+        )
+        .unwrap();
+        rd_network::stream::send_control(&mut ptr_stream, &bad_click)
+            .await
+            .unwrap();
+        let nan_abs = ControlFrame::from_proto(
+            MessageType::InputEvent,
+            3,
+            ep,
+            &pb::InputEvent {
+                pointer_seq: 3,
+                topology_epoch: 1,
+                display_numeric_id: 0,
+                kind: Some(pb::input_event::Kind::MouseAbs(pb::MouseAbsoluteMove {
+                    x_norm: f32::NAN,
+                    y_norm: 0.5,
+                })),
+            },
+        )
+        .unwrap();
+        rd_network::stream::send_control(&mut ptr_stream, &nan_abs)
+            .await
+            .unwrap();
+        // Valid finite MouseAbs on PointerMotion MUST still pass
+        let ok_abs = ControlFrame::from_proto(
+            MessageType::InputEvent,
+            4,
+            ep,
+            &pb::InputEvent {
+                pointer_seq: 4,
+                topology_epoch: 1,
+                display_numeric_id: 0,
+                kind: Some(pb::input_event::Kind::MouseAbs(pb::MouseAbsoluteMove {
+                    x_norm: 0.42,
+                    y_norm: 0.64,
+                })),
+            },
+        )
+        .unwrap();
+        rd_network::stream::send_control(&mut ptr_stream, &ok_abs)
+            .await
+            .unwrap();
+        let _ = ptr_stream.finish();
+
+        // Wait until the valid MouseAbs arrives on host
+        let wait_abs = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < wait_abs {
+            if !recorder.lock().abs_moves.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        {
+            let r = recorder.lock();
+            assert!(r.keys.is_empty(), "Key event on PointerMotion must be dropped");
+            assert!(r.clicks.is_empty(), "MouseButton on PointerMotion must be dropped");
+            assert_eq!(r.abs_moves.len(), 1, "NaN MouseAbs must be dropped while finite passes");
+            assert!((r.abs_moves[0].0 - 0.42).abs() < 0.001);
+        }
+
+        // Verify unauthorized AudioControl was rejected & NaN ReceiverReport did not poison telemetry
+        let h_snap = host.session_snapshot();
+        assert!(!h_snap.audio_available);
+        assert_eq!(h_snap.audio_status, "未授权");
+        assert!(h_snap.audio_user_enabled, "unauthorized AudioControl must not flip user flag");
+        let h_tel = host.telemetry_snapshot();
+        assert!(h_tel.render_fps.is_finite());
+        assert!(h_tel.decode_ms.unwrap_or(0.0).is_finite());
+        assert!(h_tel.frame_loss_rate.is_finite());
+        assert!(h_tel.decode_queue_depth <= 256);
+
+        // 4. Local controller view_only MUST survive host permission updates;
+        //    and granting receive_audio + spoofed 256 kbps AudioControl must NEVER exceed 64 kbps or mark headless available
+        ctrl.set_viewport_options("fit", 0.45, true).unwrap();
+        assert!(ctrl.session_snapshot().view_only);
+
+        let mut updated_perms = init_perms;
+        updated_perms.receive_audio = true;
+        host.update_active_permissions(updated_perms).unwrap();
+
+        let wait_perm = tokio::time::Instant::now() + Duration::from_secs(3);
+        while !ctrl.session_snapshot().permissions.receive_audio
+            && tokio::time::Instant::now() < wait_perm
+        {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(ctrl.session_snapshot().permissions.receive_audio);
+        assert!(
+            ctrl.session_snapshot().view_only,
+            "mid-session AuthResult must preserve controller local view_only"
+        );
+        assert!(
+            !ctrl.session_snapshot().audio_available,
+            "controller without audio player must never mark audio_available=true"
+        );
+
+        let spoof_br = ControlFrame::from_proto(
+            MessageType::AudioControl,
+            12,
+            ep,
+            &pb::AudioControl {
+                enabled: true,
+                muted: false,
+                reason: "spoof_high_bitrate".into(),
+                target_bitrate_kbps: 256,
+                channels: 2,
+                dtx: false,
+                congestion_paused: false,
+            },
+        )
+        .unwrap();
+        ctrl_handle.send_control(spoof_br);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let h_snap2 = host.session_snapshot();
+        assert!(
+            !h_snap2.audio_available,
+            "host without audio sender must never mark audio_available=true"
+        );
+        assert!(
+            h_snap2.audio_bitrate_kbps <= 64,
+            "peer AudioControl target_bitrate_kbps must be clamped to ABR/64kbps cap (got {})",
+            h_snap2.audio_bitrate_kbps
+        );
 
         ctrl.disconnect();
         ctrl.shutdown().await;

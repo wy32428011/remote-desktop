@@ -14,6 +14,7 @@ use rd_core::{CodecProfile, RdError, Result, VideoCodec};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum NativeDisplayFit {
@@ -122,6 +123,7 @@ pub struct RenderFrameInput {
 pub(crate) struct NativeFrameQueue {
     frames: VecDeque<RenderFrameInput>,
     waiting_for_idr: bool,
+    drop_pframes_until_idr: bool,
     dropped: u64,
 }
 
@@ -131,6 +133,7 @@ impl NativeFrameQueue {
         Self {
             frames: VecDeque::with_capacity(4),
             waiting_for_idr: true,
+            drop_pframes_until_idr: false,
             dropped: 0,
         }
     }
@@ -138,6 +141,7 @@ impl NativeFrameQueue {
     pub(crate) fn clear_for_new_config(&mut self) {
         self.frames.clear();
         self.waiting_for_idr = true;
+        self.drop_pframes_until_idr = false;
     }
 
     pub(crate) fn push(&mut self, pkt: RenderFrameInput) -> (bool, bool) {
@@ -148,23 +152,27 @@ impl NativeFrameQueue {
                 self.frames.clear();
             }
             self.waiting_for_idr = false;
+            self.drop_pframes_until_idr = false;
             self.frames.push_back(pkt);
             return (dropped, false);
         }
-        if self.waiting_for_idr {
+        if self.waiting_for_idr || self.drop_pframes_until_idr {
             self.dropped += 1;
             return (true, false);
         }
         if self.frames.len() >= 3 {
             if self.frames.front().is_some_and(|f| f.is_keyframe) {
                 // Preserve an unconsumed IDR at the front of the queue so the viewport still
-                // renders immediately instead of staying black while waiting for a fresh IDR.
+                // renders immediately, AND block all subsequent P-frames from this broken GOP
+                // until a fresh IDR arrives so we never stitch a post-drop P-frame onto an older one.
                 self.dropped += 1;
+                self.drop_pframes_until_idr = true;
                 return (true, true);
             }
             self.dropped += self.frames.len() as u64 + 1;
             self.frames.clear();
             self.waiting_for_idr = true;
+            self.drop_pframes_until_idr = true;
             return (true, true);
         }
         self.frames.push_back(pkt);
@@ -184,10 +192,60 @@ impl NativeFrameQueue {
     }
 }
 
+/// Lightweight coalescer for high-polling-rate Raw Input relative mouse deltas (e.g., 1000 Hz mice)
+/// so relative motion bursts never flood narrow links while preserving exact cumulative delta.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) struct RelMouseCoalescer {
+    pending_dx: i32,
+    pending_dy: i32,
+    min_interval: Duration,
+    last_emit: Instant,
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+impl RelMouseCoalescer {
+    pub(crate) fn new(min_interval: Duration) -> Self {
+        let now = Instant::now();
+        Self {
+            pending_dx: 0,
+            pending_dy: 0,
+            min_interval,
+            last_emit: now.checked_sub(min_interval).unwrap_or(now),
+        }
+    }
+
+    pub(crate) fn push(&mut self, dx: i32, dy: i32, now: Instant) -> Option<(i32, i32)> {
+        self.pending_dx = self.pending_dx.saturating_add(dx);
+        self.pending_dy = self.pending_dy.saturating_add(dy);
+        self.flush_if_due(now)
+    }
+
+    pub(crate) fn flush_if_due(&mut self, now: Instant) -> Option<(i32, i32)> {
+        if (self.pending_dx == 0 && self.pending_dy == 0)
+            || now.duration_since(self.last_emit) < self.min_interval
+        {
+            return None;
+        }
+        self.flush_force(now)
+    }
+
+    pub(crate) fn flush_force(&mut self, now: Instant) -> Option<(i32, i32)> {
+        if self.pending_dx == 0 && self.pending_dy == 0 {
+            return None;
+        }
+        let out = (self.pending_dx, self.pending_dy);
+        self.pending_dx = 0;
+        self.pending_dy = 0;
+        self.last_emit = now;
+        Some(out)
+    }
+}
+
 pub(crate) struct SharedViewportState {
     pub queue: Mutex<NativeFrameQueue>,
     pub fit_mode: RwLock<NativeDisplayFit>,
     pub cas_strength: RwLock<f32>,
+    pub logical_size: RwLock<(u32, u32)>,
     pub display_numeric_id: AtomicU32,
     pub topology_epoch: AtomicU32,
     pub view_only: AtomicBool,
@@ -268,6 +326,16 @@ impl NativeViewportHandle {
         self.state
             .topology_epoch
             .store(topology_epoch, Ordering::Relaxed);
+    }
+
+    /// Updates the host display's native logical dimensions so `Actual1To1` preserves
+    /// consistent visual size even when ABR temporarily downscales the encoded stream.
+    pub fn set_logical_display_size(&self, width: u32, height: u32) {
+        if width >= 64 && height >= 64 {
+            *self.state.logical_size.write() = (width, height);
+            #[cfg(target_os = "windows")]
+            (self.wake_fn)();
+        }
     }
 
     pub fn clear_for_new_config(&self, display_numeric_id: u32, topology_epoch: u32) {
@@ -359,15 +427,56 @@ mod tests {
     }
 
     #[test]
-    fn native_frame_queue_preserves_unconsumed_idr_under_pframe_burst() {
+    fn native_frame_queue_preserves_unconsumed_idr_and_blocks_post_drop_pframes() {
         let mut q = NativeFrameQueue::new();
         assert_eq!(q.push(mk_frame(1, true)), (false, false));
         assert_eq!(q.push(mk_frame(2, false)), (false, false));
         assert_eq!(q.push(mk_frame(3, false)), (false, false));
-        // 4th frame overflows bounded queue, must request recovery IDR WITHOUT evicting IDR #1!
+        // 4th frame overflows bounded queue: must request recovery IDR WITHOUT evicting IDR #1!
         assert_eq!(q.push(mk_frame(4, false)), (true, true));
         let first = q.pop().expect("IDR #1 must still be preserved");
         assert!(first.is_keyframe);
         assert_eq!(first.frame_id, 1);
+        // After IDR #1 is popped (queue len=2), P5 must NOT be stitched after P3 since P4 was dropped!
+        assert_eq!(q.push(mk_frame(5, false)), (true, false));
+        assert_eq!(q.pop().expect("P2 intact").frame_id, 2);
+        assert_eq!(q.pop().expect("P3 intact").frame_id, 3);
+        assert!(q.pop().is_none(), "P5 must not enter broken GOP");
+
+        // Fresh IDR #6 resets the gate and allows P7
+        assert_eq!(q.push(mk_frame(6, true)), (false, false));
+        assert_eq!(q.push(mk_frame(7, false)), (false, false));
+        assert_eq!(q.pop().unwrap().frame_id, 6);
+        assert_eq!(q.pop().unwrap().frame_id, 7);
+    }
+
+    #[test]
+    fn rel_mouse_coalescer_merges_burst_and_preserves_total_delta() {
+        let mut c = RelMouseCoalescer::new(Duration::from_millis(8));
+        let t0 = Instant::now();
+        // First motion after idle flushes immediately (0ms latency)
+        assert_eq!(c.push(3, -2, t0), Some((3, -2)));
+        // 1000Hz burst inside 8ms window coalesces without losing deltas
+        let mut total_dx = 3;
+        let mut total_dy = -2;
+        for ms in 1..8u64 {
+            assert_eq!(c.push(2, 1, t0 + Duration::from_millis(ms)), None);
+        }
+        // Flush at 8ms emits exact merged delta (7 * 2, 7 * 1)
+        let merged = c
+            .flush_if_due(t0 + Duration::from_millis(8))
+            .expect("due flush");
+        assert_eq!(merged, (14, 7));
+        total_dx += merged.0;
+        total_dy += merged.1;
+        assert_eq!((total_dx, total_dy), (17, 5));
+
+        // Force flush before click immediately drains pending motion
+        assert_eq!(c.push(-4, 6, t0 + Duration::from_millis(9)), None);
+        assert_eq!(
+            c.flush_force(t0 + Duration::from_millis(10)),
+            Some((-4, 6))
+        );
+        assert_eq!(c.flush_force(t0 + Duration::from_millis(10)), None);
     }
 }

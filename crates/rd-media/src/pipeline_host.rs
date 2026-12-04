@@ -1,8 +1,12 @@
 use bytes::Bytes;
 use parking_lot::{Condvar, Mutex, RwLock};
 use rd_capture::{create_capture_backend, CaptureError, CapturedFrame};
-use rd_codec::{create_video_encoder, EncodeRequest, EncoderConfig};
+use rd_codec::{
+    create_video_encoder, EncodeRequest, EncoderConfig, MAX_VIDEO_BITRATE_KBPS,
+    MIN_VIDEO_BITRATE_KBPS, STILL_REFINE_MIN_BITRATE_KBPS,
+};
 use rd_core::{DisplayRotation, RdError, Result, VideoCodec};
+use rd_network::stream::{VideoShortStreamTracker, VIDEO_STREAM_RESET_SUPERSEDED};
 use rd_protocol::pb;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -10,6 +14,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 use tracing::{debug, info, warn};
+
+use crate::tx::{
+    ConfigAckGate, VideoTxOptions, VideoTxOutcome, DEFAULT_MAX_DATAGRAM_FRAGS_PER_PFRAME,
+};
+
+pub const MIN_PIPELINE_BITRATE_KBPS: u32 = MIN_VIDEO_BITRATE_KBPS;
+pub const MAX_PIPELINE_BITRATE_KBPS: u32 = MAX_VIDEO_BITRATE_KBPS;
+pub const MIN_PIPELINE_FPS: u32 = 2;
+pub const MAX_PIPELINE_FPS: u32 = 240;
 
 #[derive(Debug, Clone)]
 pub struct HostVideoPipelineConfig {
@@ -100,9 +113,17 @@ struct TargetEncoderParams {
     allow_hardware: bool,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct HostNetworkFeedback {
+    rtt_ms: f32,
+    target_bitrate_kbps: u32,
+    max_datagram_frags_per_pframe: u16,
+    disable_still_refine: bool,
+}
+
 struct PendingOutputQueue {
     latest_config: Mutex<Option<pb::VideoConfig>>,
-    frames: Mutex<VecDeque<OutgoingEncodedVideoFrame>>,
+    frames: Mutex<VecDeque<(OutgoingEncodedVideoFrame, Instant)>>,
     notify: Notify,
 }
 
@@ -120,30 +141,87 @@ impl PendingOutputQueue {
         self.notify.notify_one();
     }
 
-    fn push_frame(&self, frame: OutgoingEncodedVideoFrame, dropped_counter: &AtomicU64) {
+    /// Enqueues an encoded frame while preserving reference-chain integrity.
+    /// Returns `true` if a P-frame was dropped and broke the reference chain (requiring a recovery IDR).
+    fn push_frame(
+        &self,
+        frame: OutgoingEncodedVideoFrame,
+        dropped_counter: &AtomicU64,
+        drop_pframes_until_idr: &AtomicBool,
+    ) -> bool {
         let mut q = self.frames.lock();
+        let mut ref_chain_broken = false;
         if frame.is_keyframe {
             if !q.is_empty() {
                 dropped_counter.fetch_add(q.len() as u64, Ordering::Relaxed);
                 q.clear();
             }
-            q.push_back(frame);
+            drop_pframes_until_idr.store(false, Ordering::Release);
+            q.push_back((frame, Instant::now()));
+        } else if drop_pframes_until_idr.load(Ordering::Acquire) {
+            // Already waiting for a recovery IDR after a prior drop; never queue doomed P-frames.
+            dropped_counter.fetch_add(1, Ordering::Relaxed);
         } else if q.len() >= 3 {
-            if q.front().is_some_and(|f| f.is_keyframe) {
-                // Never evict an unsent IDR keyframe waiting for TX or VideoConfigAck;
-                // drop the newest P-frame instead so the initial/recovery IDR reaches the controller.
+            if q.front().is_some_and(|(f, _)| f.is_keyframe) {
+                // Preserve an unsent IDR keyframe at front so the controller renders immediately,
+                // drop this P-frame, and halt further P-frames until a fresh IDR restores the chain.
                 dropped_counter.fetch_add(1, Ordering::Relaxed);
+                drop_pframes_until_idr.store(true, Ordering::Release);
+                ref_chain_broken = true;
             } else {
-                // Evict oldest predicted frame so encoder queue never bloats latency
-                q.pop_front();
-                dropped_counter.fetch_add(1, Ordering::Relaxed);
-                q.push_back(frame);
+                // Dropping any middle P-frame breaks the reference chain: clear stale P-frames and
+                // enter drop_pframes_until_idr so we stop transmitting doomed P-frames on narrow links.
+                dropped_counter.fetch_add(q.len() as u64 + 1, Ordering::Relaxed);
+                q.clear();
+                drop_pframes_until_idr.store(true, Ordering::Release);
+                ref_chain_broken = true;
             }
         } else {
-            q.push_back(frame);
+            q.push_back((frame, Instant::now()));
         }
         drop(q);
         self.notify.notify_one();
+        ref_chain_broken
+    }
+
+    fn oldest_frame_age_ms(&self) -> f32 {
+        self.frames
+            .lock()
+            .front()
+            .map(|(_, ts)| ts.elapsed().as_secs_f32() * 1000.0)
+            .unwrap_or(0.0)
+    }
+
+    /// Flushes stale queued frames (keeping at most a very fresh unsent IDR < 1s old).
+    /// Returns `true` if any frame was evicted.
+    fn flush_stale(&self, dropped_counter: &AtomicU64, drop_pframes_until_idr: &AtomicBool) -> bool {
+        let mut q = self.frames.lock();
+        if q.is_empty() {
+            return false;
+        }
+        let mut flushed = false;
+        let fresh_idr = if q.front().is_some_and(|(f, ts)| {
+            f.is_keyframe && ts.elapsed() < Duration::from_secs(1)
+        }) {
+            q.pop_front()
+        } else {
+            None
+        };
+        if !q.is_empty() {
+            dropped_counter.fetch_add(q.len() as u64, Ordering::Relaxed);
+            q.clear();
+            flushed = true;
+        }
+        if let Some(idr) = fresh_idr {
+            q.push_back(idr);
+            if flushed {
+                // Evicted P-frames behind the IDR: keep the IDR but halt further P-frames until next IDR.
+                drop_pframes_until_idr.store(true, Ordering::Release);
+            }
+        } else if flushed {
+            drop_pframes_until_idr.store(true, Ordering::Release);
+        }
+        flushed
     }
 }
 
@@ -151,10 +229,15 @@ pub struct HostCaptureEncodeHandle {
     stop: Arc<AtomicBool>,
     raw_slot: Arc<(Mutex<RawFrameSlot>, Condvar)>,
     force_keyframe: Arc<AtomicBool>,
+    drop_pframes_until_idr: Arc<AtomicBool>,
+    last_kf_request_at: Arc<Mutex<Instant>>,
     pending_bitrate: Arc<AtomicU32>,
     pending_display_switch: Arc<Mutex<Option<String>>>,
     target_params: Arc<Mutex<TargetEncoderParams>>,
-    reconfigure_needed: Arc<AtomicBool>,
+    disable_still_refine: Arc<AtomicBool>,
+    network_feedback: Arc<Mutex<HostNetworkFeedback>>,
+    config_ack_gate: Arc<Mutex<Option<Arc<ConfigAckGate>>>>,
+    short_stream_tracker: Arc<VideoShortStreamTracker>,
     topology_epoch: Arc<AtomicU32>,
     config_id: Arc<AtomicU32>,
     stats: Arc<RwLock<HostVideoStats>>,
@@ -162,6 +245,30 @@ pub struct HostCaptureEncodeHandle {
     dropped_encode_frames: Arc<AtomicU64>,
     capture_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     encode_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+fn trigger_rate_limited_idr(
+    force_keyframe: &AtomicBool,
+    last_kf_request_at: &Mutex<Instant>,
+    min_cooldown: Duration,
+) -> bool {
+    let mut last = last_kf_request_at.lock();
+    if last.elapsed() < min_cooldown {
+        return false;
+    }
+    *last = Instant::now();
+    force_keyframe.store(true, Ordering::Release);
+    true
+}
+
+fn recovery_idr_cooldown_for_rtt(rtt_ms: f32) -> Duration {
+    let rtt = if rtt_ms.is_finite() && rtt_ms > 0.0 {
+        rtt_ms as f64
+    } else {
+        25.0
+    };
+    let ms = (rtt * 2.0).clamp(400.0, 2000.0) as u64;
+    Duration::from_millis(ms)
 }
 
 fn rotation_to_deg(r: DisplayRotation) -> u32 {
@@ -196,9 +303,26 @@ impl HostCaptureEncodeHandle {
             Condvar::new(),
         ));
         let force_keyframe = Arc::new(AtomicBool::new(true));
+        let drop_pframes_until_idr = Arc::new(AtomicBool::new(false));
+        let last_kf_request_at = Arc::new(Mutex::new(Instant::now() - Duration::from_secs(5)));
         let pending_bitrate = Arc::new(AtomicU32::new(0));
         let pending_display_switch: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let reconfigure_needed = Arc::new(AtomicBool::new(false));
+        let clamped_init_br = cfg
+            .bitrate_kbps
+            .clamp(MIN_PIPELINE_BITRATE_KBPS, MAX_PIPELINE_BITRATE_KBPS);
+        let clamped_init_fps = cfg.fps.clamp(MIN_PIPELINE_FPS, MAX_PIPELINE_FPS);
+        let disable_still_refine = Arc::new(AtomicBool::new(
+            clamped_init_br < STILL_REFINE_MIN_BITRATE_KBPS,
+        ));
+        let network_feedback = Arc::new(Mutex::new(HostNetworkFeedback {
+            rtt_ms: 25.0,
+            target_bitrate_kbps: clamped_init_br,
+            max_datagram_frags_per_pframe: DEFAULT_MAX_DATAGRAM_FRAGS_PER_PFRAME,
+            disable_still_refine: clamped_init_br < STILL_REFINE_MIN_BITRATE_KBPS,
+        }));
+        let config_ack_gate: Arc<Mutex<Option<Arc<ConfigAckGate>>>> = Arc::new(Mutex::new(None));
+        let short_stream_tracker = Arc::new(VideoShortStreamTracker::new(2));
         let external_topology_epoch = cfg.shared_topology_epoch.is_some();
         let topology_epoch = cfg
             .shared_topology_epoch
@@ -211,8 +335,8 @@ impl HostCaptureEncodeHandle {
             codec: cfg.codec,
             max_width: cfg.width,
             max_height: cfg.height,
-            fps: cfg.fps,
-            bitrate_kbps: cfg.bitrate_kbps,
+            fps: clamped_init_fps,
+            bitrate_kbps: clamped_init_br,
             full_range: cfg.full_range,
             allow_hardware: cfg.allow_hardware,
         }));
@@ -221,8 +345,8 @@ impl HostCaptureEncodeHandle {
             codec: cfg.codec.as_str().to_string(),
             width: cfg.width,
             height: cfg.height,
-            target_fps: cfg.fps,
-            bitrate_kbps: cfg.bitrate_kbps,
+            target_fps: clamped_init_fps,
+            bitrate_kbps: clamped_init_br,
             active_config_id: initial_config_id,
             ..Default::default()
         }));
@@ -242,6 +366,7 @@ impl HostCaptureEncodeHandle {
         let cap_stats = Arc::clone(&stats);
         let cap_params = Arc::clone(&target_params);
         let cap_reconf = Arc::clone(&reconfigure_needed);
+        let cap_disable_refine = Arc::clone(&disable_still_refine);
         let cap_thread = std::thread::Builder::new()
             .name("rd-host-capture".into())
             .spawn(move || {
@@ -290,7 +415,13 @@ impl HostCaptureEncodeHandle {
                         }
                     }
 
-                    let fps = cap_params.lock().fps.clamp(5, 240);
+                    let (fps, cur_br_kbps) = {
+                        let p = cap_params.lock();
+                        (
+                            p.fps.clamp(MIN_PIPELINE_FPS, MAX_PIPELINE_FPS),
+                            p.bitrate_kbps,
+                        )
+                    };
                     let interval = Duration::from_micros((1_000_000 / fps) as u64);
 
                     match capture.capture_frame() {
@@ -318,7 +449,7 @@ impl HostCaptureEncodeHandle {
                                 let throttle = if !had_any_frame {
                                     Duration::ZERO
                                 } else {
-                                    Duration::from_millis(80)
+                                    Duration::from_millis(200)
                                 };
                                 if last_forced_at.elapsed() >= throttle {
                                     if let Ok(Some(frame)) = capture.capture_forced() {
@@ -337,6 +468,8 @@ impl HostCaptureEncodeHandle {
                                 }
                             } else if !still_refined
                                 && last_dirty.elapsed() >= Duration::from_millis(150)
+                                && !cap_disable_refine.load(Ordering::Acquire)
+                                && cur_br_kbps >= STILL_REFINE_MIN_BITRATE_KBPS
                             {
                                 if let Ok(Some(frame)) = capture.capture_forced() {
                                     still_refined = true;
@@ -410,8 +543,13 @@ impl HostCaptureEncodeHandle {
             cfg.width,
             cfg.height,
         );
-        let mut init_enc_cfg =
-            EncoderConfig::new(cfg.codec, init_w, init_h, cfg.fps, cfg.bitrate_kbps);
+        let mut init_enc_cfg = EncoderConfig::new(
+            cfg.codec,
+            init_w,
+            init_h,
+            clamped_init_fps,
+            clamped_init_br,
+        );
         init_enc_cfg.full_range = cfg.full_range;
         init_enc_cfg.allow_hardware = cfg.allow_hardware;
 
@@ -421,9 +559,15 @@ impl HostCaptureEncodeHandle {
         let enc_stop = Arc::clone(&stop);
         let enc_slot = Arc::clone(&raw_slot);
         let enc_fkf = Arc::clone(&force_keyframe);
+        let enc_drop_until_idr = Arc::clone(&drop_pframes_until_idr);
+        let enc_last_kf_req = Arc::clone(&last_kf_request_at);
         let enc_bitrate = Arc::clone(&pending_bitrate);
         let enc_params = Arc::clone(&target_params);
         let enc_reconf = Arc::clone(&reconfigure_needed);
+        let enc_disable_refine = Arc::clone(&disable_still_refine);
+        let enc_net_fb = Arc::clone(&network_feedback);
+        let enc_ack_gate = Arc::clone(&config_ack_gate);
+        let enc_tracker = Arc::clone(&short_stream_tracker);
         let enc_topo = Arc::clone(&topology_epoch);
         let enc_cfg_id = Arc::clone(&config_id);
         let enc_for_cfg = Arc::clone(&encoded_for_config);
@@ -442,6 +586,9 @@ impl HostCaptureEncodeHandle {
                     }
                 };
                 let mut cur_cfg = encoder.config();
+                let init_allow_refine = !enc_disable_refine.load(Ordering::Acquire)
+                    && cur_cfg.bitrate_kbps >= STILL_REFINE_MIN_BITRATE_KBPS;
+                encoder.set_still_refine_enabled(init_allow_refine);
                 {
                     // Synchronize desired codec with the actual activated encoder codec
                     // so a fallback (e.g. AV1->HEVC or HEVC->H264) never triggers an infinite reconfigure loop.
@@ -458,6 +605,17 @@ impl HostCaptureEncodeHandle {
                 let mut fps_times: VecDeque<Instant> = VecDeque::with_capacity(160);
 
                 while !enc_stop.load(Ordering::Relaxed) {
+                    // Check whether any tracked background P-frame short stream timed out since last cycle.
+                    if enc_tracker.take_timed_out_pframes() > 0 {
+                        enc_drop_until_idr.store(true, Ordering::Release);
+                        let rtt_ms = enc_net_fb.lock().rtt_ms;
+                        trigger_rate_limited_idr(
+                            &enc_fkf,
+                            &enc_last_kf_req,
+                            recovery_idr_cooldown_for_rtt(rtt_ms),
+                        );
+                    }
+
                     let next_item = {
                         let (lock, cv) = &*enc_slot;
                         let mut slot = lock.lock();
@@ -487,8 +645,20 @@ impl HostCaptureEncodeHandle {
                         }
                     }
 
-                    // Check target quality or source resolution changes
+                    // Keep still_refine gate synchronized with live ABR/congestion flag and bitrate.
+                    let allow_refine = !enc_disable_refine.load(Ordering::Acquire)
+                        && cur_cfg.bitrate_kbps >= STILL_REFINE_MIN_BITRATE_KBPS;
+                    if encoder.still_refine_enabled() != allow_refine {
+                        encoder.set_still_refine_enabled(allow_refine);
+                    }
+
+                    // Check target quality or source resolution changes.
+                    // Decoupled from capture FPS: pure FPS/bitrate adjustments NEVER tear down/reconfigure MFT!
                     let desired = *enc_params.lock();
+                    if cur_cfg.target_fps != desired.fps {
+                        cur_cfg.target_fps = desired.fps;
+                        enc_stats.write().target_fps = desired.fps;
+                    }
                     let (target_w, target_h) = clamp_even_fit(
                         frame.width,
                         frame.height,
@@ -499,7 +669,7 @@ impl HostCaptureEncodeHandle {
                         || cur_cfg.codec != desired.codec
                         || cur_cfg.width != target_w
                         || cur_cfg.height != target_h
-                        || cur_cfg.target_fps != desired.fps;
+                        || cur_cfg.full_range != desired.full_range;
 
                     if need_reconf {
                         let mut new_enc_cfg = EncoderConfig::new(
@@ -531,10 +701,17 @@ impl HostCaptureEncodeHandle {
                             }
                         }
                         cur_cfg = encoder.config();
+                        let allow_refine_post = !enc_disable_refine.load(Ordering::Acquire)
+                            && cur_cfg.bitrate_kbps >= STILL_REFINE_MIN_BITRATE_KBPS;
+                        encoder.set_still_refine_enabled(allow_refine_post);
                         enc_params.lock().codec = cur_cfg.codec;
                         let new_cfg_id = enc_cfg_id.fetch_add(1, Ordering::Relaxed) + 1;
                         enc_for_cfg.store(0, Ordering::Release);
+                        enc_drop_until_idr.store(false, Ordering::Release);
                         enc_fkf.store(true, Ordering::Release);
+                        if let Some(gate) = enc_ack_gate.lock().as_ref() {
+                            gate.mark_config_sent(new_cfg_id);
+                        }
 
                         let vcfg = pb::VideoConfig {
                             config_id: new_cfg_id,
@@ -566,92 +743,157 @@ impl HostCaptureEncodeHandle {
                         st.active_config_id = new_cfg_id;
                     }
 
+                    // Before encoding a P-frame, pause if ConfigAckGate hasn't acked the active config yet
+                    // (after its initial IDR was emitted) so we never advance frame_id_seq and create a gap!
+                    let cfg_id_cur = enc_cfg_id.load(Ordering::Relaxed);
+                    let pending_kf = enc_fkf.load(Ordering::Acquire);
+                    if !pending_kf && enc_for_cfg.load(Ordering::Acquire) > 0 {
+                        let waiting_ack = enc_ack_gate
+                            .lock()
+                            .as_ref()
+                            .is_some_and(|g| !g.is_acked(cfg_id_cur));
+                        if waiting_ack {
+                            continue;
+                        }
+                        if enc_drop_until_idr.load(Ordering::Acquire) {
+                            let rtt_ms = enc_net_fb.lock().rtt_ms;
+                            if !trigger_rate_limited_idr(
+                                &enc_fkf,
+                                &enc_last_kf_req,
+                                recovery_idr_cooldown_for_rtt(rtt_ms),
+                            ) {
+                                // Still inside recovery IDR cooldown: skip encoding doomed P-frames.
+                                continue;
+                            }
+                        }
+                    }
+
                     let force_kf = enc_fkf.swap(false, Ordering::AcqRel);
+                    let effective_still_refine = still_refine && allow_refine;
                     match encoder.encode_ex(
                         &frame,
                         EncodeRequest {
                             force_keyframe: force_kf,
-                            still_refine,
+                            still_refine: effective_still_refine,
                         },
                     ) {
-                        Ok(Some(encoded)) => {
-                            // If encoder internally downgraded codec (e.g. HW HEVC -> SW H.264), publish a matching VideoConfig first!
-                            if encoded.codec != cur_cfg.codec {
-                                cur_cfg = encoder.config();
-                                enc_params.lock().codec = encoded.codec;
-                                let new_cfg_id = enc_cfg_id.fetch_add(1, Ordering::Relaxed) + 1;
-                                enc_for_cfg.store(0, Ordering::Release);
-                                let vcfg = pb::VideoConfig {
-                                    config_id: new_cfg_id,
-                                    codec: encoded.codec.as_str().to_string(),
-                                    profile: "main".into(),
+                        Ok(Some(first_encoded)) => {
+                            let mut batch = Vec::with_capacity(4);
+                            batch.push(first_encoded);
+                            // Drain any buffered outputs from async/sync MFT immediately to prevent +N frame lag.
+                            for _ in 0..3 {
+                                match encoder.drain_pending() {
+                                    Ok(Some(extra)) => batch.push(extra),
+                                    _ => break,
+                                }
+                            }
+
+                            let mut saw_idr_in_batch = false;
+                            for encoded in batch {
+                                // If encoder internally downgraded codec (e.g. HW HEVC -> SW H.264), publish a matching VideoConfig first!
+                                if encoded.codec != cur_cfg.codec {
+                                    cur_cfg = encoder.config();
+                                    enc_params.lock().codec = encoded.codec;
+                                    let new_cfg_id =
+                                        enc_cfg_id.fetch_add(1, Ordering::Relaxed) + 1;
+                                    enc_for_cfg.store(0, Ordering::Release);
+                                    if let Some(gate) = enc_ack_gate.lock().as_ref() {
+                                        gate.mark_config_sent(new_cfg_id);
+                                    }
+                                    let vcfg = pb::VideoConfig {
+                                        config_id: new_cfg_id,
+                                        codec: encoded.codec.as_str().to_string(),
+                                        profile: "main".into(),
+                                        width: encoded.width,
+                                        height: encoded.height,
+                                        fps: cur_cfg.target_fps,
+                                        bitrate_kbps: cur_cfg.bitrate_kbps,
+                                        surface: "nv12".into(),
+                                        hardware: encoder.is_hardware(),
+                                        full_range: cur_cfg.full_range,
+                                        hdr: false,
+                                        parameter_sets: encoded.parameter_sets.to_vec(),
+                                        display_numeric_id: frame.display_numeric_id,
+                                        display_rotation: rotation_deg,
+                                        topology_epoch: enc_topo.load(Ordering::Relaxed),
+                                    };
+                                    enc_out.push_config(vcfg);
+                                    let mut st = enc_stats.write();
+                                    st.encoder_name = encoder.encoder_name().to_string();
+                                    st.hardware_encoding = encoder.is_hardware();
+                                    st.codec = encoded.codec.as_str().to_string();
+                                    st.active_config_id = new_cfg_id;
+                                }
+
+                                if encoded.is_keyframe {
+                                    saw_idr_in_batch = true;
+                                    enc_drop_until_idr.store(false, Ordering::Release);
+                                } else if enc_drop_until_idr.load(Ordering::Acquire) {
+                                    // Drop buffered P-frames while waiting for a fresh IDR without advancing frame_id_seq.
+                                    enc_drop.fetch_add(1, Ordering::Relaxed);
+                                    continue;
+                                }
+
+                                frame_id_seq += 1;
+                                enc_for_cfg.fetch_add(1, Ordering::Release);
+
+                                let now = Instant::now();
+                                fps_times.push_back(now);
+                                while fps_times
+                                    .front()
+                                    .is_some_and(|t| now.duration_since(*t) > Duration::from_secs(1))
+                                {
+                                    fps_times.pop_front();
+                                }
+
+                                let cfg_id_now = enc_cfg_id.load(Ordering::Relaxed);
+                                let topo_now = enc_topo.load(Ordering::Relaxed);
+                                let out_frame = OutgoingEncodedVideoFrame {
+                                    config_id: cfg_id_now,
+                                    frame_id: frame_id_seq,
+                                    capture_timestamp: encoded.capture_ts_us,
+                                    codec: encoded.codec,
                                     width: encoded.width,
                                     height: encoded.height,
-                                    fps: cur_cfg.target_fps,
-                                    bitrate_kbps: cur_cfg.bitrate_kbps,
-                                    surface: "nv12".into(),
-                                    hardware: encoder.is_hardware(),
-                                    full_range: cur_cfg.full_range,
-                                    hdr: false,
-                                    parameter_sets: encoded.parameter_sets.to_vec(),
+                                    flags: encoded.wire_flags(),
+                                    is_keyframe: encoded.is_keyframe,
+                                    parameter_sets: if encoded.parameter_sets.is_empty() {
+                                        encoder.current_parameter_sets()
+                                    } else {
+                                        encoded.parameter_sets.clone()
+                                    },
                                     display_numeric_id: frame.display_numeric_id,
                                     display_rotation: rotation_deg,
-                                    topology_epoch: enc_topo.load(Ordering::Relaxed),
+                                    topology_epoch: topo_now,
+                                    data: encoded.data,
+                                    encode_us: encoded.encode_us,
                                 };
-                                enc_out.push_config(vcfg);
+
+                                let broke_chain = enc_out.push_frame(
+                                    out_frame,
+                                    &enc_drop,
+                                    &enc_drop_until_idr,
+                                );
+                                if broke_chain {
+                                    let rtt_ms = enc_net_fb.lock().rtt_ms;
+                                    trigger_rate_limited_idr(
+                                        &enc_fkf,
+                                        &enc_last_kf_req,
+                                        recovery_idr_cooldown_for_rtt(rtt_ms),
+                                    );
+                                }
+
                                 let mut st = enc_stats.write();
-                                st.encoder_name = encoder.encoder_name().to_string();
-                                st.hardware_encoding = encoder.is_hardware();
-                                st.codec = encoded.codec.as_str().to_string();
-                                st.active_config_id = new_cfg_id;
+                                st.encoded_frames = frame_id_seq;
+                                st.encode_fps = fps_times.len() as f32;
+                                st.last_encode_ms = encoded.encode_us as f32 / 1000.0;
+                                st.dropped_encode_frames = enc_drop.load(Ordering::Relaxed);
                             }
 
-                            frame_id_seq += 1;
-                            enc_for_cfg.fetch_add(1, Ordering::Release);
-                            if force_kf && !encoded.is_keyframe {
-                                // Encoder emitted a buffered non-IDR frame; keep keyframe request active until an actual IDR is emitted.
+                            if force_kf && !saw_idr_in_batch {
+                                // Encoder emitted buffered non-IDR frames; keep keyframe request active until actual IDR arrives.
                                 enc_fkf.store(true, Ordering::Release);
                             }
-
-                            let now = Instant::now();
-                            fps_times.push_back(now);
-                            while fps_times
-                                .front()
-                                .is_some_and(|t| now.duration_since(*t) > Duration::from_secs(1))
-                            {
-                                fps_times.pop_front();
-                            }
-
-                            let cfg_id_now = enc_cfg_id.load(Ordering::Relaxed);
-                            let topo_now = enc_topo.load(Ordering::Relaxed);
-                            let out_frame = OutgoingEncodedVideoFrame {
-                                config_id: cfg_id_now,
-                                frame_id: frame_id_seq,
-                                capture_timestamp: encoded.capture_ts_us,
-                                codec: encoded.codec,
-                                width: encoded.width,
-                                height: encoded.height,
-                                flags: encoded.wire_flags(),
-                                is_keyframe: encoded.is_keyframe,
-                                parameter_sets: if encoded.parameter_sets.is_empty() {
-                                    encoder.current_parameter_sets()
-                                } else {
-                                    encoded.parameter_sets.clone()
-                                },
-                                display_numeric_id: frame.display_numeric_id,
-                                display_rotation: rotation_deg,
-                                topology_epoch: topo_now,
-                                data: encoded.data,
-                                encode_us: encoded.encode_us,
-                            };
-
-                            enc_out.push_frame(out_frame, &enc_drop);
-
-                            let mut st = enc_stats.write();
-                            st.encoded_frames = frame_id_seq;
-                            st.encode_fps = fps_times.len() as f32;
-                            st.last_encode_ms = encoded.encode_us as f32 / 1000.0;
-                            st.dropped_encode_frames = enc_drop.load(Ordering::Relaxed);
                         }
                         Ok(None) => {
                             if force_kf {
@@ -715,10 +957,15 @@ impl HostCaptureEncodeHandle {
             stop,
             raw_slot,
             force_keyframe,
+            drop_pframes_until_idr,
+            last_kf_request_at,
             pending_bitrate,
             pending_display_switch,
             target_params,
-            reconfigure_needed,
+            disable_still_refine,
+            network_feedback,
+            config_ack_gate,
+            short_stream_tracker,
             topology_epoch,
             config_id,
             stats,
@@ -730,14 +977,43 @@ impl HostCaptureEncodeHandle {
     }
 
     pub fn request_keyframe(&self) {
+        *self.last_kf_request_at.lock() = Instant::now();
         self.force_keyframe.store(true, Ordering::Release);
     }
 
-    pub fn set_bitrate_kbps(&self, bitrate_kbps: u32) {
-        self.pending_bitrate
-            .store(bitrate_kbps.clamp(300, 120_000), Ordering::Relaxed);
+    /// Rate-limited keyframe request helper (returns `true` if a new IDR was scheduled).
+    pub fn request_keyframe_rate_limited(&self, min_cooldown: Duration) -> bool {
+        trigger_rate_limited_idr(
+            &self.force_keyframe,
+            &self.last_kf_request_at,
+            min_cooldown,
+        )
     }
 
+    /// Dynamically updates encoder target bitrate (`80..=120_000` kbps) without MFT rebuild,
+    /// AND synchronizes `target_params.bitrate_kbps` so future reconfigures never revert to stale high bitrates.
+    pub fn set_bitrate_kbps(&self, bitrate_kbps: u32) {
+        let clamped = bitrate_kbps.clamp(MIN_PIPELINE_BITRATE_KBPS, MAX_PIPELINE_BITRATE_KBPS);
+        {
+            let mut p = self.target_params.lock();
+            p.bitrate_kbps = clamped;
+        }
+        self.network_feedback.lock().target_bitrate_kbps = clamped;
+        self.pending_bitrate.store(clamped, Ordering::Relaxed);
+    }
+
+    /// Dynamically updates capture pacing FPS (`2..=240`) without tearing down/reconfiguring MFT,
+    /// emitting a new `VideoConfig`, or forcing an IDR burst.
+    pub fn set_fps(&self, fps: u32) {
+        let clamped = fps.clamp(MIN_PIPELINE_FPS, MAX_PIPELINE_FPS);
+        self.target_params.lock().fps = clamped;
+        self.stats.write().target_fps = clamped;
+    }
+
+    /// Updates quality targets cleanly:
+    /// - FPS & bitrate adjust live with ZERO MFT reconfigure / `VideoConfig` / IDR overhead.
+    /// - Encoder reconfigure + new `VideoConfig` + IDR trigger ONLY when the clamped encode
+    ///   resolution (or codec/full_range) actually changes.
     pub fn set_quality(
         &self,
         max_width: u32,
@@ -745,17 +1021,130 @@ impl HostCaptureEncodeHandle {
         fps: u32,
         bitrate_kbps: u32,
     ) {
+        let clamped_fps = fps.clamp(MIN_PIPELINE_FPS, MAX_PIPELINE_FPS);
+        let clamped_br = bitrate_kbps.clamp(MIN_PIPELINE_BITRATE_KBPS, MAX_PIPELINE_BITRATE_KBPS);
         {
             let mut p = self.target_params.lock();
             p.max_width = max_width;
             p.max_height = max_height;
-            p.fps = fps.clamp(5, 240);
-            p.bitrate_kbps = bitrate_kbps.clamp(300, 120_000);
+            p.fps = clamped_fps;
+            p.bitrate_kbps = clamped_br;
         }
-        self.pending_bitrate
-            .store(bitrate_kbps.clamp(300, 120_000), Ordering::Relaxed);
-        self.reconfigure_needed.store(true, Ordering::Relaxed);
-        self.force_keyframe.store(true, Ordering::Relaxed);
+        self.network_feedback.lock().target_bitrate_kbps = clamped_br;
+        self.pending_bitrate.store(clamped_br, Ordering::Relaxed);
+        self.stats.write().target_fps = clamped_fps;
+    }
+
+    /// Explicitly enables/disables static-screen `still_refine` frames (e.g. disabled by ABR under congestion/low bandwidth).
+    pub fn set_still_refine_disabled(&self, disabled: bool) {
+        self.disable_still_refine.store(disabled, Ordering::Release);
+        self.network_feedback.lock().disable_still_refine = disabled;
+    }
+
+    /// Feeds live path RTT, bitrate target, dynamic datagram fragment cap, and `still_refine` gate
+    /// into both the capture/encode pipeline and TX options (`tx_options()`).
+    pub fn set_network_feedback(
+        &self,
+        rtt_ms: f32,
+        target_bitrate_kbps: u32,
+        max_datagram_frags: u16,
+        disable_still_refine: bool,
+    ) {
+        let clamped_br =
+            target_bitrate_kbps.clamp(MIN_PIPELINE_BITRATE_KBPS, MAX_PIPELINE_BITRATE_KBPS);
+        let clamped_frags = max_datagram_frags.clamp(1, DEFAULT_MAX_DATAGRAM_FRAGS_PER_PFRAME);
+        let effective_disable_refine =
+            disable_still_refine || clamped_br < STILL_REFINE_MIN_BITRATE_KBPS;
+        self.disable_still_refine
+            .store(effective_disable_refine, Ordering::Release);
+        let mut fb = self.network_feedback.lock();
+        fb.rtt_ms = if rtt_ms.is_finite() && rtt_ms > 0.0 {
+            rtt_ms
+        } else {
+            25.0
+        };
+        fb.target_bitrate_kbps = clamped_br;
+        fb.max_datagram_frags_per_pframe = clamped_frags;
+        fb.disable_still_refine = effective_disable_refine;
+    }
+
+    /// Builds current `VideoTxOptions` from live network feedback for `send_encoded_frame_hybrid_tracked`.
+    pub fn tx_options(&self) -> VideoTxOptions {
+        let fb = *self.network_feedback.lock();
+        VideoTxOptions {
+            rtt_ms: fb.rtt_ms,
+            target_bitrate_kbps: fb.target_bitrate_kbps,
+            max_datagram_frags_per_pframe: fb.max_datagram_frags_per_pframe,
+            await_idr_peer_ack: false,
+        }
+    }
+
+    /// Attaches the session's `ConfigAckGate` so the encoder pauses predicted P-frames while
+    /// awaiting `VIDEO_CONFIG_ACK`, preventing `frame_id` gaps on config transitions.
+    pub fn set_config_ack_gate(&self, gate: Arc<ConfigAckGate>) {
+        *self.config_ack_gate.lock() = Some(gate);
+    }
+
+    /// Returns the shared `VideoShortStreamTracker` for `send_encoded_frame_hybrid_tracked`.
+    pub fn short_stream_tracker(&self) -> Arc<VideoShortStreamTracker> {
+        Arc::clone(&self.short_stream_tracker)
+    }
+
+    /// Flushes stale raw/encoded queued frames, cancels obsolete in-flight P-frame short streams,
+    /// and schedules a rate-limited recovery IDR when needed.
+    pub fn flush_stale_frames(&self) {
+        {
+            let (lock, _) = &*self.raw_slot;
+            lock.lock().item = None;
+        }
+        let cancelled = self
+            .short_stream_tracker
+            .cancel_pending_pframes(VIDEO_STREAM_RESET_SUPERSEDED);
+        let flushed = self
+            .output
+            .flush_stale(&self.dropped_encode_frames, &self.drop_pframes_until_idr);
+        if flushed || cancelled > 0 {
+            self.drop_pframes_until_idr.store(true, Ordering::Release);
+            let rtt_ms = self.network_feedback.lock().rtt_ms;
+            trigger_rate_limited_idr(
+                &self.force_keyframe,
+                &self.last_kf_request_at,
+                recovery_idr_cooldown_for_rtt(rtt_ms),
+            );
+        }
+    }
+
+    /// Real send-queue age (ms): max of oldest queued encoded frame and oldest unacked in-flight
+    /// video short stream, for Host ABR `QosObservation.send_queue_age_ms`.
+    pub fn send_queue_age_ms(&self) -> f32 {
+        let q_age = self.output.oldest_frame_age_ms();
+        let stream_age = self.short_stream_tracker.oldest_in_flight_age_ms();
+        q_age.max(stream_age)
+    }
+
+    /// Signals that a transmitted P-frame was dropped/aborted on the wire; halts further doomed
+    /// P-frames and triggers a single rate-limited recovery IDR.
+    pub fn notify_tx_ref_chain_broken(&self) {
+        self.drop_pframes_until_idr.store(true, Ordering::Release);
+        let rtt_ms = self.network_feedback.lock().rtt_ms;
+        trigger_rate_limited_idr(
+            &self.force_keyframe,
+            &self.last_kf_request_at,
+            recovery_idr_cooldown_for_rtt(rtt_ms),
+        );
+    }
+
+    /// Convenience hook to feed `send_encoded_frame_hybrid_tracked` results back into the pipeline.
+    pub fn on_tx_outcome(&self, outcome: VideoTxOutcome) {
+        if outcome == VideoTxOutcome::DroppedRefChain
+            || self.short_stream_tracker.take_timed_out_pframes() > 0
+        {
+            self.notify_tx_ref_chain_broken();
+        }
+    }
+
+    pub fn is_dropping_pframes_until_idr(&self) -> bool {
+        self.drop_pframes_until_idr.load(Ordering::Acquire)
     }
 
     pub fn switch_display(&self, display_id: String) {
@@ -785,7 +1174,7 @@ impl HostCaptureEncodeHandle {
                 return (None, None);
             }
             let cfg = self.output.latest_config.lock().take();
-            let frame = self.output.frames.lock().pop_front();
+            let frame = self.output.frames.lock().pop_front().map(|(f, _)| f);
             if cfg.is_some() || frame.is_some() {
                 return (cfg, frame);
             }
@@ -798,6 +1187,8 @@ impl HostCaptureEncodeHandle {
 
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
+        self.short_stream_tracker
+            .cancel_all(VIDEO_STREAM_RESET_SUPERSEDED);
         {
             let (lock, cv) = &*self.raw_slot;
             lock.lock().stop = true;
@@ -816,5 +1207,58 @@ impl HostCaptureEncodeHandle {
 impl Drop for HostCaptureEncodeHandle {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rd_protocol::VIDEO_FLAG_KEYFRAME;
+
+    fn mk_out_frame(frame_id: u64, is_keyframe: bool) -> OutgoingEncodedVideoFrame {
+        OutgoingEncodedVideoFrame {
+            config_id: 1,
+            frame_id,
+            capture_timestamp: frame_id * 33_000,
+            codec: VideoCodec::H264,
+            width: 640,
+            height: 360,
+            flags: if is_keyframe { VIDEO_FLAG_KEYFRAME } else { 0 },
+            is_keyframe,
+            parameter_sets: Bytes::new(),
+            display_numeric_id: 0,
+            display_rotation: 0,
+            topology_epoch: 1,
+            data: Bytes::from_static(&[0, 0, 0, 1, 0x41]),
+            encode_us: 1000,
+        }
+    }
+
+    #[test]
+    fn pending_output_queue_overflow_halts_doomed_pframes_until_fresh_idr() {
+        let q = PendingOutputQueue::new();
+        let dropped = AtomicU64::new(0);
+        let drop_until_idr = AtomicBool::new(false);
+
+        // Fill queue with 3 P-frames
+        assert!(!q.push_frame(mk_out_frame(2, false), &dropped, &drop_until_idr));
+        assert!(!q.push_frame(mk_out_frame(3, false), &dropped, &drop_until_idr));
+        assert!(!q.push_frame(mk_out_frame(4, false), &dropped, &drop_until_idr));
+        assert!(!drop_until_idr.load(Ordering::Acquire));
+
+        // 4th P-frame overflows -> clears stale P-frames, signals ref-chain break, halts further P-frames
+        assert!(q.push_frame(mk_out_frame(5, false), &dropped, &drop_until_idr));
+        assert!(drop_until_idr.load(Ordering::Acquire));
+        assert!(q.frames.lock().is_empty());
+
+        // Subsequent P-frame #6 is immediately halted without re-triggering break
+        assert!(!q.push_frame(mk_out_frame(6, false), &dropped, &drop_until_idr));
+        assert!(q.frames.lock().is_empty());
+
+        // Fresh IDR #7 clears drop_pframes_until_idr and enqueues cleanly
+        assert!(!q.push_frame(mk_out_frame(7, true), &dropped, &drop_until_idr));
+        assert!(!drop_until_idr.load(Ordering::Acquire));
+        assert_eq!(q.frames.lock().len(), 1);
+        assert_eq!(q.frames.lock().front().unwrap().0.frame_id, 7);
     }
 }

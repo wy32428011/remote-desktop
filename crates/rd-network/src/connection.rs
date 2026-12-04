@@ -5,6 +5,24 @@ use rd_protocol::{
     read_stream_header, write_stream_header, ChannelId, StreamHeader,
 };
 
+/// QUIC stream transmission priority mapping per `ChannelId`.
+///
+/// Higher numeric priority is scheduled ahead of lower priority by `iroh`/`noq` whenever
+/// CWND is scarce, preventing video/clipboard/file bulk traffic from starving input or control.
+pub fn channel_stream_priority(channel: ChannelId) -> i32 {
+    match channel {
+        ChannelId::KeyboardButton => 100,
+        ChannelId::SessionControl => 80,
+        ChannelId::DisplayManagement => 70,
+        ChannelId::Telemetry => 60,
+        ChannelId::PointerMotion => 40,
+        ChannelId::Audio => 20,
+        ChannelId::Video => 0,
+        ChannelId::Clipboard => -50,
+        ChannelId::FileTransfer => -100,
+    }
+}
+
 #[derive(Clone)]
 pub struct PeerConnection {
     inner: Connection,
@@ -41,6 +59,7 @@ impl PeerConnection {
             .open_bi()
             .await
             .map_err(|e| RdError::Network(format!("打开双向流失败: {e}")))?;
+        let _ = send.set_priority(channel_stream_priority(channel));
         write_stream_header(&mut send, &StreamHeader::new(channel, session_epoch)).await?;
         Ok((send, recv))
     }
@@ -50,11 +69,22 @@ impl PeerConnection {
         channel: ChannelId,
         session_epoch: u32,
     ) -> Result<SendStream> {
+        self.open_channel_uni_with_priority(channel, session_epoch, channel_stream_priority(channel))
+            .await
+    }
+
+    pub async fn open_channel_uni_with_priority(
+        &self,
+        channel: ChannelId,
+        session_epoch: u32,
+        priority: i32,
+    ) -> Result<SendStream> {
         let mut send = self
             .inner
             .open_uni()
             .await
             .map_err(|e| RdError::Network(format!("打开单向流失败: {e}")))?;
+        let _ = send.set_priority(priority);
         write_stream_header(&mut send, &StreamHeader::new(channel, session_epoch)).await?;
         Ok(send)
     }
@@ -66,6 +96,7 @@ impl PeerConnection {
             .await
             .map_err(|e| RdError::Network(format!("接收双向流失败: {e}")))?;
         let header = read_stream_header(&mut recv).await?;
+        let _ = send.set_priority(channel_stream_priority(header.channel));
         Ok((header, send, recv))
     }
 

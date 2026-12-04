@@ -1,8 +1,22 @@
 export function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
   if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`;
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
+}
+
+export function formatBitrateKbps(kbps: number, mbpsDecimals = 2): string {
+  if (!Number.isFinite(kbps) || kbps <= 0) return "0 kbps";
+  if (kbps < 1000) {
+    return `${Math.round(kbps)} kbps`;
+  }
+  return `${(kbps / 1000).toFixed(mbpsDecimals)} Mbps`;
+}
+
+export function formatTransferRate(bytesPerSec: number): string {
+  if (!Number.isFinite(bytesPerSec) || bytesPerSec <= 0) return "0 B/s";
+  return `${formatBytes(bytesPerSec)}/s`;
 }
 
 export function formatBundleKind(kind: string): string {

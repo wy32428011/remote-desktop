@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   ArrowRight,
   Check,
@@ -13,17 +13,23 @@ import {
   ShieldCheck,
   Sparkles,
   Wifi,
+  Zap,
 } from "lucide-react";
 import { QrCodeSvg } from "../components/QrCodeSvg";
 import { api } from "../services/tauri";
 import { useAppStore } from "../stores/appStore";
-import type { ConnectOptions } from "../types";
+import type { ConnectOptions, DegradationPolicy } from "../types";
+import { formatBitrateKbps } from "../utils/format";
 import {
   computeRecommendedBitrateKbps,
+  DEGRADATION_POLICY_OPTIONS,
   FPS_OPTIONS,
   getResolutionDimensions,
   QUALITY_OPTIONS,
+  QUICK_PRESET_OPTIONS,
   RESOLUTION_OPTIONS,
+  resolveDefaultVideoOptions,
+  type QuickPresetOption,
   type ResolutionMode,
   type VideoQualityLevel,
 } from "../utils/videoOptions";
@@ -49,28 +55,56 @@ export const HomePage: React.FC = () => {
   >("invite");
   const [password, setPassword] = useState("");
   const [preset, setPreset] = useState<"view_only" | "standard" | "full">("standard");
+  const initialDefaults = resolveDefaultVideoOptions(config);
+  const userEditedVideoRef = useRef(false);
+
   const [resolutionMode, setResolutionMode] = useState<ResolutionMode>(
-    ((config?.video.resolution_mode as ResolutionMode) || "native")
+    initialDefaults.resolutionMode
   );
   const [qualityLevel, setQualityLevel] = useState<VideoQualityLevel>(
-    ((config?.video.quality_level as VideoQualityLevel) || "high")
+    initialDefaults.qualityLevel
   );
-  const [targetFps, setTargetFps] = useState<number>(config?.video.fps || 60);
+  const [targetFps, setTargetFps] = useState<number>(initialDefaults.targetFps);
   const [adaptiveBitrate, setAdaptiveBitrate] = useState<boolean>(
-    config?.video.adaptive_bitrate ?? true
+    initialDefaults.adaptiveBitrate
   );
+  const [degradationPolicy, setDegradationPolicy] = useState<DegradationPolicy>(
+    initialDefaults.degradationPolicy
+  );
+  const [selectedPresetId, setSelectedPresetId] = useState<string | null>(null);
   const [connecting, setConnecting] = useState(false);
   const [relaunching, setRelaunching] = useState(false);
   const [installingService, setInstallingService] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [showQr, setShowQr] = useState(true);
 
+  useEffect(() => {
+    if (!config || userEditedVideoRef.current) return;
+    const defaults = resolveDefaultVideoOptions(config);
+    setResolutionMode(defaults.resolutionMode);
+    setQualityLevel(defaults.qualityLevel);
+    setTargetFps(defaults.targetFps);
+    setAdaptiveBitrate(defaults.adaptiveBitrate);
+    setDegradationPolicy(defaults.degradationPolicy);
+  }, [config]);
+
+  const applyQuickPresetSelection = (presetOpt: QuickPresetOption) => {
+    userEditedVideoRef.current = true;
+    setSelectedPresetId(presetOpt.id);
+    setResolutionMode(presetOpt.resolutionMode);
+    setQualityLevel(presetOpt.qualityLevel);
+    setTargetFps(presetOpt.fps);
+    setDegradationPolicy(presetOpt.degradationPolicy);
+    setAdaptiveBitrate(true);
+  };
+
   const unattendedActive = Boolean(config?.security.unattended_access && hasHostPassword);
-  const previewBitrateKbps = computeRecommendedBitrateKbps(
-    resolutionMode,
-    qualityLevel,
-    targetFps
-  );
+  const selectedQuickPreset = selectedPresetId
+    ? QUICK_PRESET_OPTIONS.find((p) => p.id === selectedPresetId)
+    : undefined;
+  const previewBitrateKbps =
+    selectedQuickPreset?.targetBitrateKbps ??
+    computeRecommendedBitrateKbps(resolutionMode, qualityLevel, targetFps);
 
   const handleRelaunchAsAdmin = async () => {
     setRelaunching(true);
@@ -133,11 +167,9 @@ export const HomePage: React.FC = () => {
     setConnecting(true);
     try {
       const dims = getResolutionDimensions(resolutionMode);
-      const targetBitrateKbps = computeRecommendedBitrateKbps(
-        resolutionMode,
-        qualityLevel,
-        targetFps
-      );
+      const targetBitrateKbps =
+        selectedQuickPreset?.targetBitrateKbps ??
+        computeRecommendedBitrateKbps(resolutionMode, qualityLevel, targetFps);
       let opts: ConnectOptions = {
         endpoint_id: trimmed,
         relay_urls: [],
@@ -149,7 +181,8 @@ export const HomePage: React.FC = () => {
         requested_preset: preset,
         requested_permissions: null,
         preferred_codec: null,
-        quality_preset: `${resolutionMode}:${qualityLevel}:${targetFps}fps`,
+        quality_preset:
+          selectedQuickPreset?.id ?? `${resolutionMode}:${qualityLevel}:${targetFps}fps`,
         resolution_mode: resolutionMode,
         quality_level: qualityLevel,
         target_width: dims.width,
@@ -157,6 +190,7 @@ export const HomePage: React.FC = () => {
         target_fps: targetFps,
         target_bitrate_kbps: targetBitrateKbps,
         adaptive_bitrate: adaptiveBitrate,
+        degradation_policy: degradationPolicy,
         cas_sharpening: 0.45,
         headless_viewport: false,
       };
@@ -194,13 +228,29 @@ export const HomePage: React.FC = () => {
             所有连接均经由 Iroh QUIC 完成端到端加密，并强制在连接握手后进行应用层身份验证与权限裁剪
           </p>
         </div>
-        {session?.state === "active" && (
+        {(session?.state === "active" ||
+          session?.state === "degraded" ||
+          session?.state === "reconnecting") && (
           <button
             onClick={() => setTab("session")}
-            className="px-3.5 py-2 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-emerald-200 text-xs font-medium flex items-center gap-2 cursor-pointer"
+            className={`px-3.5 py-2 rounded-lg border text-xs font-medium flex items-center gap-2 cursor-pointer ${
+              session.state === "degraded" || session.state === "reconnecting"
+                ? "bg-amber-500/15 hover:bg-amber-500/25 border-amber-500/40 text-amber-200"
+                : "bg-emerald-500/15 hover:bg-emerald-500/25 border-emerald-500/40 text-emerald-200"
+            }`}
           >
-            <Wifi className="w-4 h-4 text-emerald-400" />
-            返回当前会话控制台
+            <Wifi
+              className={`w-4 h-4 ${
+                session.state === "degraded" || session.state === "reconnecting"
+                  ? "text-amber-400"
+                  : "text-emerald-400"
+              }`}
+            />
+            {session.state === "degraded"
+              ? "返回当前会话（弱网保护中）"
+              : session.state === "reconnecting"
+                ? "返回当前会话（重连中）"
+                : "返回当前会话控制台"}
           </button>
         )}
       </div>
@@ -433,28 +483,57 @@ export const HomePage: React.FC = () => {
 
             <div className="rounded-xl bg-slate-950/60 border border-slate-800/80 p-3 space-y-2.5">
               <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
-                <span className="text-slate-300 font-medium">独立画面参数（分辨率 / 画质 / 帧频）</span>
+                <span className="text-slate-300 font-medium">独立画面参数（分辨率 / 画质 / 帧频 / 弱网策略）</span>
                 <div className="flex items-center gap-3">
                   <span className="font-mono text-cyan-300">
-                    目标码率 ≈ {(previewBitrateKbps / 1000).toFixed(1)} Mbps
+                    目标码率 ≈ {formatBitrateKbps(previewBitrateKbps, 1)}
                   </span>
                   <label className="inline-flex items-center gap-1.5 text-slate-300 cursor-pointer">
                     <input
                       type="checkbox"
                       checked={adaptiveBitrate}
-                      onChange={(e) => setAdaptiveBitrate(e.target.checked)}
+                      onChange={(e) => {
+                        userEditedVideoRef.current = true;
+                        setAdaptiveBitrate(e.target.checked);
+                      }}
                       className="accent-cyan-400"
                     />
                     <span>自适应降码 (ABR)</span>
                   </label>
                 </div>
               </div>
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[11px] text-slate-500 flex items-center gap-1 mr-1">
+                  <Zap className="w-3 h-3 text-amber-400" />
+                  弱网快捷：
+                </span>
+                {QUICK_PRESET_OPTIONS.filter((p) => p.lowBandwidth).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => applyQuickPresetSelection(opt)}
+                    className={`px-2 py-1 rounded-md border text-[11px] cursor-pointer transition-colors ${
+                      selectedPresetId === opt.id
+                        ? "bg-amber-500/25 border-amber-400/60 text-amber-100"
+                        : "bg-amber-950/20 border-amber-500/30 text-amber-200/90 hover:bg-amber-500/15"
+                    }`}
+                  >
+                    {opt.label} ({opt.badge})
+                  </button>
+                ))}
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
                 <div>
                   <label className="block text-[11px] text-slate-400 mb-1">分辨率</label>
                   <select
                     value={resolutionMode}
-                    onChange={(e) => setResolutionMode(e.target.value as ResolutionMode)}
+                    onChange={(e) => {
+                      userEditedVideoRef.current = true;
+                      setSelectedPresetId(null);
+                      setResolutionMode(e.target.value as ResolutionMode);
+                    }}
                     className="w-full rounded-lg bg-slate-950 border border-slate-800 px-2.5 py-2 text-xs text-slate-100 focus:border-cyan-400/60 focus:outline-none"
                   >
                     {RESOLUTION_OPTIONS.map((opt) => (
@@ -468,7 +547,11 @@ export const HomePage: React.FC = () => {
                   <label className="block text-[11px] text-slate-400 mb-1">画质 / 清晰度</label>
                   <select
                     value={qualityLevel}
-                    onChange={(e) => setQualityLevel(e.target.value as VideoQualityLevel)}
+                    onChange={(e) => {
+                      userEditedVideoRef.current = true;
+                      setSelectedPresetId(null);
+                      setQualityLevel(e.target.value as VideoQualityLevel);
+                    }}
                     className="w-full rounded-lg bg-slate-950 border border-slate-800 px-2.5 py-2 text-xs text-slate-100 focus:border-cyan-400/60 focus:outline-none"
                   >
                     {QUALITY_OPTIONS.map((opt) => (
@@ -482,12 +565,37 @@ export const HomePage: React.FC = () => {
                   <label className="block text-[11px] text-slate-400 mb-1">帧频 (FPS)</label>
                   <select
                     value={targetFps}
-                    onChange={(e) => setTargetFps(Number(e.target.value))}
+                    onChange={(e) => {
+                      userEditedVideoRef.current = true;
+                      setSelectedPresetId(null);
+                      setTargetFps(Number(e.target.value));
+                    }}
                     className="w-full rounded-lg bg-slate-950 border border-slate-800 px-2.5 py-2 text-xs text-slate-100 focus:border-cyan-400/60 focus:outline-none"
                   >
-                    {FPS_OPTIONS.map((fps) => (
+                    {(FPS_OPTIONS.includes(targetFps)
+                      ? FPS_OPTIONS
+                      : [...FPS_OPTIONS, targetFps].sort((a, b) => a - b)
+                    ).map((fps) => (
                       <option key={fps} value={fps}>
                         {fps} FPS
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">弱网降级策略</label>
+                  <select
+                    value={degradationPolicy}
+                    onChange={(e) => {
+                      userEditedVideoRef.current = true;
+                      setSelectedPresetId(null);
+                      setDegradationPolicy(e.target.value as DegradationPolicy);
+                    }}
+                    className="w-full rounded-lg bg-slate-950 border border-slate-800 px-2.5 py-2 text-xs text-slate-100 focus:border-cyan-400/60 focus:outline-none"
+                  >
+                    {DEGRADATION_POLICY_OPTIONS.map((opt) => (
+                      <option key={opt.id} value={opt.id}>
+                        {opt.shortLabel}
                       </option>
                     ))}
                   </select>

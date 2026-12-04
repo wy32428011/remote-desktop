@@ -1,29 +1,32 @@
 use parking_lot::{Mutex, RwLock};
 use rd_audio::{AudioAvailability, HostAudioSender};
 use rd_capture::enumerate_displays;
-use rd_clipboard::ClipboardSyncManager;
+use rd_clipboard::{
+    build_clipboard_update_frame, send_clipboard_stream_paced, ClipboardSyncManager,
+    ClipboardTransferPolicy,
+};
 use rd_core::{
-    negotiate_video_profile, unix_ms, CodecProfile, DisplayInfo, RdError, SessionPermissions,
-    TrustStatus, VideoCodec,
+    negotiate_video_profile, unix_ms, CodecProfile, DegradationPolicy, DisplayInfo, RdError,
+    SessionPermissions, TrustStatus, VideoCodec, MAX_VIDEO_BITRATE_KBPS, MAX_VIDEO_FPS,
+    MIN_VIDEO_BITRATE_KBPS, MIN_VIDEO_FPS,
 };
 use rd_file_transfer::{
     prepare_incoming_receive, recv_file_stream, send_file_stream, IncomingTransferPlan,
     TransferProgress,
 };
-use rd_input::{InputInjector, InputOrderGuard, MouseBtn, SystemShortcut};
+use rd_input::{InputOrderGuard, MouseBtn, SystemShortcut};
 use rd_media::{
-    send_encoded_frame_hybrid, ConfigAckGate, HostCaptureEncodeHandle, HostVideoPipelineConfig,
-    VideoTxStats,
+    send_encoded_frame_hybrid_tracked, ConfigAckGate, HostCaptureEncodeHandle,
+    HostVideoPipelineConfig, VideoTxOutcome, VideoTxStats,
 };
 use rd_network::{stream, PeerConnection, RecvStream, SendStream};
 use rd_protocol::{
     pb, read_control_frame, ChannelId, ControlFrame, MessageType, PointerMotionDatagram,
     MAX_CLIPBOARD_BYTES, PROTOCOL_VERSION,
 };
-use rd_qos::{AbrController, QosObservation};
+use rd_qos::{AbrController, AbrDecision, QosObservation};
 use rd_security::{authorize_action, SecurityAction};
 use rd_storage::{SessionHistoryRow, TrustedDeviceRow};
-use rd_telemetry::PathKind;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -33,10 +36,11 @@ use tokio::sync::{mpsc, Semaphore};
 use tracing::{info, warn};
 
 use crate::events::SessionEvent;
+use crate::input_queue::{HostInputDispatcher, DEFAULT_STUCK_INPUT_WATCHDOG_IDLE};
 use crate::node::SharedNodeCore;
 use crate::state::{
     AuthDecision, PendingAuthPrompt, PendingFileOfferPrompt, SessionFsmState, SessionRole,
-    TransferUiItem,
+    SessionSnapshot, TransferUiItem,
 };
 use crate::wire::{
     caps_from_proto, caps_to_proto, display_to_proto, perms_from_proto, perms_to_proto,
@@ -48,9 +52,11 @@ pub struct ActiveHostHandle {
     pub peer_id: String,
     pub session_epoch: u32,
     pub permissions: Arc<RwLock<SessionPermissions>>,
-    pub injector: Arc<Mutex<Box<dyn InputInjector>>>,
+    pub input_dispatcher: Arc<HostInputDispatcher>,
     pub capture_handle: Arc<Mutex<Option<Arc<HostCaptureEncodeHandle>>>>,
     pub audio_sender: Arc<Mutex<Option<HostAudioSender>>>,
+    pub audio_user_enabled: Arc<AtomicBool>,
+    pub audio_unavailable_reason: Arc<Mutex<Option<String>>>,
     pub ctrl_tx: mpsc::Sender<ControlFrame>,
     pub stop: Arc<AtomicBool>,
     pub conn: PeerConnection,
@@ -59,7 +65,103 @@ pub struct ActiveHostHandle {
     pub active_incoming_plans: Arc<Mutex<HashMap<u64, IncomingTransferPlan>>>,
 }
 
+fn close_host_conn(core: &SharedNodeCore, conn: &PeerConnection, code: u32, reason: &str) {
+    if code != 0 {
+        conn.close(code, reason.as_bytes());
+    }
+    core.network.disconnect(conn, reason);
+}
+
+struct HostConnCleanupGuard {
+    core: Arc<SharedNodeCore>,
+    conn: PeerConnection,
+}
+
+impl Drop for HostConnCleanupGuard {
+    fn drop(&mut self) {
+        self.core
+            .network
+            .disconnect(&self.conn, "host connection ended");
+    }
+}
+
+pub(crate) fn sanitize_f64_to_f32(v: f64, min: f32, max: f32, fallback: f32) -> f32 {
+    if v.is_finite() {
+        (v as f32).clamp(min, max)
+    } else {
+        fallback
+    }
+}
+
+fn apply_host_audio_snapshot(
+    snap: &mut SessionSnapshot,
+    permitted: bool,
+    user_enabled: bool,
+    audio_paused: bool,
+    has_sender: bool,
+    effective_audio_kbps: u32,
+    unavailable_reason: Option<&str>,
+) {
+    snap.audio_user_enabled = user_enabled;
+    snap.audio_paused = audio_paused;
+    if effective_audio_kbps > 0 {
+        snap.audio_bitrate_kbps = effective_audio_kbps.clamp(12, 64);
+    }
+    if !permitted {
+        snap.audio_available = false;
+        snap.audio_status = "未授权".into();
+    } else if !user_enabled {
+        snap.audio_available = false;
+        snap.audio_status = "已手动关闭音频（省流）".into();
+    } else if audio_paused {
+        snap.audio_available = false;
+        snap.audio_status = "弱网保护已自动暂停音频".into();
+    } else if has_sender {
+        snap.audio_available = true;
+        snap.audio_status = format!("Opus {}kbps 实时传输中", snap.audio_bitrate_kbps.clamp(12, 64));
+    } else {
+        snap.audio_available = false;
+        if let Some(reason) = unavailable_reason {
+            snap.audio_status = reason.to_string();
+        } else if matches!(
+            snap.audio_status.as_str(),
+            "已手动关闭音频（省流）"
+                | "已关闭系统音频（省流）"
+                | "弱网保护已自动暂停音频"
+                | "未授权"
+        ) {
+            snap.audio_status = "音频初始化中...".into();
+        }
+    }
+}
+
 impl ActiveHostHandle {
+    pub fn set_local_audio_enabled(&self, core: &SharedNodeCore, enabled: bool) {
+        self.audio_user_enabled.store(enabled, Ordering::Relaxed);
+        let permitted = self.permissions.read().receive_audio;
+        let has_sender = {
+            let g = self.audio_sender.lock();
+            if let Some(audio) = g.as_ref() {
+                audio.set_enabled(permitted && enabled);
+                true
+            } else {
+                false
+            }
+        };
+        let unavailable = self.audio_unavailable_reason.lock().clone();
+        let mut snap = core.snapshot.write();
+        let audio_paused = snap.audio_paused;
+        apply_host_audio_snapshot(
+            &mut snap,
+            permitted,
+            enabled,
+            audio_paused,
+            has_sender,
+            0,
+            unavailable.as_deref(),
+        );
+    }
+
     pub fn update_permissions(&self, core: &SharedNodeCore, mut new_perms: SessionPermissions) {
         let (was_input_allowed, prev_unattended) = {
             let cur = self.permissions.read();
@@ -71,14 +173,32 @@ impl ActiveHostHandle {
 
         // Always release all held inputs immediately when permissions change or revoke
         if was_input_allowed || !new_perms.control_mouse || !new_perms.control_keyboard {
-            let _ = self.injector.lock().release_all_inputs();
+            self.input_dispatcher.release_all_sync();
         }
-        if let Some(audio) = self.audio_sender.lock().as_ref() {
-            audio.set_enabled(new_perms.receive_audio);
-        }
+        let user_audio_on = self.audio_user_enabled.load(Ordering::Relaxed);
+        let has_sender = {
+            let g = self.audio_sender.lock();
+            if let Some(audio) = g.as_ref() {
+                audio.set_enabled(new_perms.receive_audio && user_audio_on);
+                true
+            } else {
+                false
+            }
+        };
+        let unavailable = self.audio_unavailable_reason.lock().clone();
         let mut snap = core.snapshot.write();
         snap.permissions = new_perms;
         snap.clipboard_enabled = new_perms.clipboard_read || new_perms.clipboard_write;
+        let audio_paused = snap.audio_paused;
+        apply_host_audio_snapshot(
+            &mut snap,
+            new_perms.receive_audio,
+            user_audio_on,
+            audio_paused,
+            has_sender,
+            0,
+            unavailable.as_deref(),
+        );
         drop(snap);
 
         core.emit(SessionEvent::PermissionsUpdated {
@@ -119,7 +239,7 @@ impl ActiveHostHandle {
 
     pub fn emergency_stop(&self, core: &SharedNodeCore, reason: &str) {
         self.stop.store(true, Ordering::Relaxed);
-        let _ = self.injector.lock().release_all_inputs();
+        self.input_dispatcher.shutdown_sync();
         if let Some(cap) = self.capture_handle.lock().take() {
             cap.stop();
         }
@@ -145,7 +265,207 @@ impl ActiveHostHandle {
         core.emit(SessionEvent::EmergencyStopped {
             reason: reason.to_string(),
         });
-        self.conn.close(1, reason.as_bytes());
+        close_host_conn(core, &self.conn, 1, reason);
+    }
+}
+
+/// Applies every `AbrDecision` atomically across capture/encoder, audio, file transfer limiter,
+/// local snapshot/telemetry, and downstream `QosStatus` notifications to the Controller.
+#[derive(Clone)]
+struct HostAbrApplier {
+    core: Arc<SharedNodeCore>,
+    cap_shared: Arc<Mutex<Option<Arc<HostCaptureEncodeHandle>>>>,
+    audio_sender: Arc<Mutex<Option<HostAudioSender>>>,
+    audio_user_enabled: Arc<AtomicBool>,
+    audio_unavailable_reason: Arc<Mutex<Option<String>>>,
+    perms: Arc<RwLock<SessionPermissions>>,
+    ctrl_tx: mpsc::Sender<ControlFrame>,
+    session_epoch: u32,
+    /// Tracks the last `(target_width, target_height, target_fps)` sent to `cap.set_quality`
+    /// so non-16:9 aspect-ratio-fitted `cur_st.width/height` NEVER triggers repeated encoder rebuilds.
+    last_applied_target: Arc<Mutex<(u32, u32, u32)>>,
+    last_decision: Arc<Mutex<AbrDecision>>,
+    last_qos_sent: Arc<Mutex<Option<(pb::QosStatus, Instant)>>>,
+}
+
+impl HostAbrApplier {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        core: Arc<SharedNodeCore>,
+        cap_shared: Arc<Mutex<Option<Arc<HostCaptureEncodeHandle>>>>,
+        audio_sender: Arc<Mutex<Option<HostAudioSender>>>,
+        audio_user_enabled: Arc<AtomicBool>,
+        audio_unavailable_reason: Arc<Mutex<Option<String>>>,
+        perms: Arc<RwLock<SessionPermissions>>,
+        ctrl_tx: mpsc::Sender<ControlFrame>,
+        session_epoch: u32,
+        initial: AbrDecision,
+    ) -> Self {
+        let init_target = (
+            initial.target_width,
+            initial.target_height,
+            initial.target_fps,
+        );
+        Self {
+            core,
+            cap_shared,
+            audio_sender,
+            audio_user_enabled,
+            audio_unavailable_reason,
+            perms,
+            ctrl_tx,
+            session_epoch,
+            last_applied_target: Arc::new(Mutex::new(init_target)),
+            last_decision: Arc::new(Mutex::new(initial)),
+            last_qos_sent: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn latest_decision(&self) -> AbrDecision {
+        self.last_decision.lock().clone()
+    }
+
+    fn apply(&self, dec: &AbrDecision, rtt_ms: f32, force_quality_set: bool) {
+        *self.last_decision.lock() = dec.clone();
+
+        // 1. Update host file transfer rate limiter honoring `file_transfer.adaptive_limit`
+        let ft_cfg = self.core.config.read().file_transfer.clone();
+        self.core
+            .file_limiter
+            .set_adaptive_enabled(ft_cfg.adaptive_limit);
+        let resolved_ft = ft_cfg.resolve_budget_kbps(dec.file_transfer_budget_kbps, u32::MAX);
+        if resolved_ft == u32::MAX {
+            self.core.file_limiter.set_unlimited();
+        } else {
+            self.core.file_limiter.set_budget_kbps(resolved_ft);
+        }
+
+        // 2. Drive audio congestion pause & dynamic Opus bitrate (orthogonal to user mute)
+        let has_sender = {
+            let g = self.audio_sender.lock();
+            if let Some(audio) = g.as_ref() {
+                audio.set_congestion_paused(dec.audio_paused);
+                if !dec.audio_paused && dec.audio_bitrate_kbps > 0 {
+                    audio.set_bitrate_kbps(dec.audio_bitrate_kbps.clamp(12, 64));
+                }
+                true
+            } else {
+                false
+            }
+        };
+
+        // 3. Drive capture/encoder smoothly without non-16:9 reconfigure storms, plus flush & network feedback
+        if let Some(cap) = self.cap_shared.lock().as_ref() {
+            cap.set_network_feedback(
+                rtt_ms,
+                dec.target_bitrate_kbps,
+                dec.max_datagram_frags_per_pframe,
+                dec.disable_still_refine,
+            );
+            if dec.flush_stale_frames {
+                cap.flush_stale_frames();
+            }
+            let next_target = (dec.target_width, dec.target_height, dec.target_fps);
+            let target_changed = {
+                let mut prev = self.last_applied_target.lock();
+                if force_quality_set || *prev != next_target {
+                    *prev = next_target;
+                    true
+                } else {
+                    false
+                }
+            };
+            if target_changed {
+                cap.set_quality(
+                    dec.target_width,
+                    dec.target_height,
+                    dec.target_fps,
+                    dec.target_bitrate_kbps,
+                );
+            } else {
+                cap.set_bitrate_kbps(dec.target_bitrate_kbps);
+                if dec.request_keyframe {
+                    cap.request_keyframe();
+                }
+            }
+        }
+
+        // 4. Synchronize snapshot, FSM Degraded state, and TelemetryHub
+        let user_audio_on = self.audio_user_enabled.load(Ordering::Relaxed);
+        let audio_permitted = self.perms.read().receive_audio;
+        let unavailable = self.audio_unavailable_reason.lock().clone();
+        {
+            let mut snap = self.core.snapshot.write();
+            snap.effective_width = dec.target_width;
+            snap.effective_height = dec.target_height;
+            snap.effective_fps = dec.target_fps;
+            snap.effective_bitrate_kbps = dec.target_bitrate_kbps;
+            snap.low_bandwidth_mode = dec.low_bandwidth_mode;
+            snap.file_transfer_budget_kbps = dec.file_transfer_budget_kbps;
+            apply_host_audio_snapshot(
+                &mut snap,
+                audio_permitted,
+                user_audio_on,
+                dec.audio_paused,
+                has_sender,
+                dec.audio_bitrate_kbps,
+                unavailable.as_deref(),
+            );
+        }
+        self.core.set_degraded_fsm(dec.degraded);
+        self.core.telemetry.update_with(|t| {
+            t.degraded = dec.degraded;
+            t.low_bandwidth_mode = dec.low_bandwidth_mode;
+            t.audio_paused = dec.audio_paused;
+            t.file_transfer_budget_kbps = Some(dec.file_transfer_budget_kbps);
+        });
+
+        // 5. Notify Controller via QosStatus (for bidirectional upload throttling & UI feedback)
+        self.emit_qos_status(dec, false);
+    }
+
+    fn emit_qos_status(&self, dec: &AbrDecision, force: bool) {
+        let qos = pb::QosStatus {
+            effective_width: dec.target_width,
+            effective_height: dec.target_height,
+            effective_fps: dec.target_fps,
+            effective_bitrate_kbps: dec.target_bitrate_kbps,
+            degraded: dec.degraded,
+            low_bandwidth_mode: dec.low_bandwidth_mode,
+            remote_file_budget_kbps: dec.file_transfer_budget_kbps,
+            audio_paused: dec.audio_paused,
+            audio_bitrate_kbps: dec.audio_bitrate_kbps,
+            clipboard_throttled: dec.clipboard_throttled,
+            reason: dec.reason.clone(),
+        };
+        let should_send = {
+            let mut last = self.last_qos_sent.lock();
+            let changed = last.as_ref().is_none_or(|(prev, ts)| {
+                force
+                    || prev.effective_width != qos.effective_width
+                    || prev.effective_height != qos.effective_height
+                    || prev.effective_fps != qos.effective_fps
+                    || prev.effective_bitrate_kbps != qos.effective_bitrate_kbps
+                    || prev.degraded != qos.degraded
+                    || prev.low_bandwidth_mode != qos.low_bandwidth_mode
+                    || prev.remote_file_budget_kbps != qos.remote_file_budget_kbps
+                    || prev.audio_paused != qos.audio_paused
+                    || prev.audio_bitrate_kbps != qos.audio_bitrate_kbps
+                    || prev.clipboard_throttled != qos.clipboard_throttled
+                    || ts.elapsed() >= Duration::from_secs(2)
+            });
+            if changed {
+                *last = Some((qos.clone(), Instant::now()));
+            }
+            changed
+        };
+        if should_send {
+            if let Ok(cf) =
+                ControlFrame::from_proto(MessageType::QosStatus, 0, self.session_epoch, &qos)
+            {
+                let _ = self.ctrl_tx.try_send(cf);
+            }
+        }
     }
 }
 
@@ -209,6 +529,10 @@ async fn send_auth_error(
 }
 
 pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerConnection) {
+    let _conn_cleanup_guard = HostConnCleanupGuard {
+        core: Arc::clone(&core),
+        conn: conn.clone(),
+    };
     let remote_id = conn.remote_endpoint_id();
     info!(remote = %remote_id, "host accepted QUIC connection; awaiting Channel 0 handshake");
 
@@ -218,12 +542,12 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
             Ok(Ok(v)) => v,
             Ok(Err(e)) => {
                 warn!(remote = %remote_id, error = %e, "failed reading initial stream header");
-                conn.close(2, b"bad initial stream");
+                close_host_conn(&core, &conn, 2, "bad initial stream");
                 return;
             }
             Err(_) => {
                 warn!(remote = %remote_id, "handshake timed out");
-                conn.close(3, b"handshake timeout");
+                close_host_conn(&core, &conn, 3, "handshake timeout");
                 return;
             }
         };
@@ -234,7 +558,7 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
             &remote_id,
             &format!("opened {:?} before authentication", hdr.channel),
         );
-        conn.close(4, b"SessionControl required first");
+        close_host_conn(&core, &conn, 4, "SessionControl required first");
         return;
     }
 
@@ -260,17 +584,17 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
                 &remote_id,
                 &e.to_string(),
             );
-            conn.close(5, b"client hello required");
+            close_host_conn(&core, &conn, 5, "client hello required");
             return;
         }
         Err(_) => {
-            conn.close(5, b"client hello timeout");
+            close_host_conn(&core, &conn, 5, "client hello timeout");
             return;
         }
     };
 
     let Ok(client_hello) = hello_frame.decode_proto::<pb::ClientHello>() else {
-        conn.close(5, b"invalid client hello");
+        close_host_conn(&core, &conn, 5, "invalid client hello");
         return;
     };
     if client_hello.protocol_version != PROTOCOL_VERSION as u32
@@ -282,7 +606,7 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
             &remote_id,
             "ClientHello endpoint_id mismatch or unsupported version",
         );
-        conn.close(6, b"identity mismatch");
+        close_host_conn(&core, &conn, 6, "identity mismatch");
         return;
     }
 
@@ -350,7 +674,7 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
             &remote_id,
             "blocked device attempted connection",
         );
-        conn.close(7, b"blocked");
+        close_host_conn(&core, &conn, 7, "blocked");
         return;
     }
 
@@ -376,17 +700,17 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
                 &remote_id,
                 &e.to_string(),
             );
-            conn.close(8, b"auth required");
+            close_host_conn(&core, &conn, 8, "auth required");
             return;
         }
         Err(_) => {
-            conn.close(8, b"auth timeout");
+            close_host_conn(&core, &conn, 8, "auth timeout");
             return;
         }
     };
 
     let Ok(auth_req) = auth_frame.decode_proto::<pb::AuthRequest>() else {
-        conn.close(8, b"invalid auth request");
+        close_host_conn(&core, &conn, 8, "invalid auth request");
         return;
     };
 
@@ -404,7 +728,7 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
             retry_ms,
         )
         .await;
-        conn.close(9, b"rate limited");
+        close_host_conn(&core, &conn, 9, "rate limited");
         return;
     }
 
@@ -446,7 +770,7 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
                 );
                 send_auth_error(&mut ctrl_send, auth_frame.request_id, 0, e.to_string(), retry_ms)
                     .await;
-                conn.close(10, b"invite rejected");
+                close_host_conn(&core, &conn, 10, "invite rejected");
                 return;
             }
             core.rate_limiter.record_success(&remote_id);
@@ -473,7 +797,7 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
                     retry_ms,
                 )
                 .await;
-                conn.close(11, b"bad password");
+                close_host_conn(&core, &conn, 11, "bad password");
                 return;
             }
             core.rate_limiter.record_success(&remote_id);
@@ -495,7 +819,7 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
                     0,
                 )
                 .await;
-                conn.close(11, b"unattended disabled");
+                close_host_conn(&core, &conn, 11, "unattended disabled");
                 return;
             }
             if cfg_snap.security.unattended_require_trusted_device
@@ -517,7 +841,7 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
                     retry_ms,
                 )
                 .await;
-                conn.close(11, b"untrusted device");
+                close_host_conn(&core, &conn, 11, "untrusted device");
                 return;
             }
             let stored_hash = core.local_password_hash.read().clone();
@@ -539,7 +863,7 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
                     retry_ms,
                 )
                 .await;
-                conn.close(11, b"bad unattended password");
+                close_host_conn(&core, &conn, 11, "bad unattended password");
                 return;
             }
             core.rate_limiter.record_success(&remote_id);
@@ -595,7 +919,7 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
                     );
                     send_auth_error(&mut ctrl_send, auth_frame.request_id, 0, e.to_string(), retry_ms)
                         .await;
-                    conn.close(12, b"resume rejected");
+                    close_host_conn(&core, &conn, 12, "resume rejected");
                     return;
                 }
             }
@@ -669,7 +993,7 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
                                 &reason,
                             );
                             send_auth_error(&mut ctrl_send, auth_frame.request_id, 0, reason, 0).await;
-                            conn.close(13, b"rejected by host");
+                            close_host_conn(&core, &conn, 13, "rejected by host");
                             return;
                         }
                         _ => {
@@ -681,7 +1005,7 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
                                 0,
                             )
                             .await;
-                            conn.close(13, b"approval timeout");
+                            close_host_conn(&core, &conn, 13, "approval timeout");
                             return;
                         }
                     }
@@ -702,7 +1026,7 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
                 0,
             )
             .await;
-            conn.close(14, b"unknown auth");
+            close_host_conn(&core, &conn, 14, "unknown auth");
             return;
         }
     }
@@ -788,36 +1112,39 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
     {
         Ok(Ok(f)) => f,
         _ => {
-            conn.close(15, b"missing session start");
+            close_host_conn(&core, &conn, 15, "missing session start");
             return;
         }
     };
 
-    let (pref_disp_num, req_w_raw, req_h_raw, req_fps_raw, req_bitrate_kbps, has_explicit_req) =
-        if start_frame.message_type == MessageType::SessionStart {
-            if let Ok(s) = start_frame.decode_proto::<pb::SessionStart>() {
-                (
-                    s.preferred_display_numeric_id,
-                    s.requested_width,
-                    s.requested_height,
-                    if s.requested_fps > 0 { s.requested_fps } else { cfg_snap.video.fps },
-                    if s.requested_bitrate_kbps > 0 {
-                        s.requested_bitrate_kbps
-                    } else {
-                        cfg_snap.video.initial_bitrate_kbps
-                    },
-                    s.requested_fps > 0 || s.requested_bitrate_kbps > 0,
-                )
-            } else {
-                (
-                    active_display_num,
-                    0,
-                    0,
-                    cfg_snap.video.fps,
-                    cfg_snap.video.initial_bitrate_kbps,
-                    false,
-                )
-            }
+    let (
+        pref_disp_num,
+        req_w_raw,
+        req_h_raw,
+        req_fps_raw,
+        req_bitrate_kbps,
+        has_explicit_req,
+        req_audio_enabled,
+    ) = if start_frame.message_type == MessageType::SessionStart {
+        if let Ok(s) = start_frame.decode_proto::<pb::SessionStart>() {
+            let audio_req = s.audio_config.as_ref().is_none_or(|a| a.enabled);
+            (
+                s.preferred_display_numeric_id,
+                s.requested_width,
+                s.requested_height,
+                if s.requested_fps > 0 {
+                    s.requested_fps
+                } else {
+                    cfg_snap.video.fps
+                },
+                if s.requested_bitrate_kbps > 0 {
+                    s.requested_bitrate_kbps
+                } else {
+                    cfg_snap.video.initial_bitrate_kbps
+                },
+                s.requested_fps > 0 || s.requested_bitrate_kbps > 0,
+                audio_req,
+            )
         } else {
             (
                 active_display_num,
@@ -826,8 +1153,20 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
                 cfg_snap.video.fps,
                 cfg_snap.video.initial_bitrate_kbps,
                 false,
+                true,
             )
-        };
+        }
+    } else {
+        (
+            active_display_num,
+            0,
+            0,
+            cfg_snap.video.fps,
+            cfg_snap.video.initial_bitrate_kbps,
+            false,
+            true,
+        )
+    };
 
     let selected_disp = displays
         .iter()
@@ -840,14 +1179,14 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
     let req_w = if req_w_raw > 0 {
         req_w_raw.min(3840)
     } else {
-        selected_disp.width.clamp(640, 3840)
+        selected_disp.width.clamp(320, 3840)
     };
     let req_h = if req_h_raw > 0 {
         req_h_raw.min(2160)
     } else {
-        selected_disp.height.clamp(360, 2160)
+        selected_disp.height.clamp(240, 2160)
     };
-    let req_fps = req_fps_raw.clamp(15, 240);
+    let req_fps = req_fps_raw.clamp(MIN_VIDEO_FPS, MAX_VIDEO_FPS);
 
     // Negotiate mutually supported codec & hardware capability ceiling (up to 4K / requested FPS)
     // without quantizing custom/intermediate targets like 1600x900 or 2560x1600 down to a lower tier.
@@ -880,30 +1219,46 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
 
     let init_w = req_w.min(selected_disp.width).min(codec_cap_w).max(320) & !1;
     let init_h = req_h.min(selected_disp.height).min(codec_cap_h).max(240) & !1;
-    let init_fps = req_fps.min(codec_cap_fps.max(15)).clamp(15, 240);
+    let init_fps = req_fps
+        .min(codec_cap_fps.max(MIN_VIDEO_FPS))
+        .clamp(MIN_VIDEO_FPS, MAX_VIDEO_FPS);
 
     // Close any superseded host session first so input/capture cleanly resets
     if let Some(prev) = core.host_handle.lock().take() {
         prev.stop.store(true, Ordering::Relaxed);
-        let _ = prev.injector.lock().release_all_inputs();
+        prev.input_dispatcher.shutdown_sync();
         if let Some(cap) = prev.capture_handle.lock().take() {
             cap.stop();
         }
         if let Some(aud) = prev.audio_sender.lock().take() {
             aud.stop();
         }
-        prev.conn.close(0, b"superseded");
+        close_host_conn(&core, &prev.conn, 0, "superseded");
     }
 
+    let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<ControlFrame>(128);
+    let input_reporter = InputFailureReporter::new(
+        Arc::clone(&core),
+        ctrl_tx.clone(),
+        session_epoch,
+    );
     let injector = (core.injector_factory.read())();
-    let injector_arc = Arc::new(Mutex::new(injector));
+    let rep_for_disp = input_reporter.clone();
+    let input_dispatcher = Arc::new(HostInputDispatcher::start(
+        injector,
+        DEFAULT_STUCK_INPUT_WATCHDOG_IDLE,
+        Arc::new(move |action, err| rep_for_disp.report(action, err)),
+    ));
     let perms_arc = Arc::new(RwLock::new(granted_perms));
+    let audio_user_enabled = Arc::new(AtomicBool::new(req_audio_enabled));
     let topology_epoch = Arc::new(AtomicU32::new(1));
+    input_dispatcher.set_topology_epoch(1);
     let displays_arc = Arc::new(RwLock::new(displays.clone()));
     let active_display_id_arc = Arc::new(AtomicU32::new(selected_disp.numeric_id));
 
     let path_watcher = core.network.watch_paths(&conn);
-    let initial_path = path_watcher.latest().active_path_kind;
+    let initial_ps = path_watcher.latest();
+    let initial_path = initial_ps.active_path_kind;
 
     let abr = Arc::new(Mutex::new(AbrController::new(
         cfg_snap.video.clone(),
@@ -912,17 +1267,25 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
         init_fps,
         initial_path,
     )));
-    let abr_init = if has_explicit_req && initial_path.is_direct() {
-        // On direct links, start directly at the user's chosen resolution/FPS with crisp initial bitrate
-        // (capped safely on frame 1 at 16 Mbps while ABR/user override ramps or maintains clarity;
-        // `on_idr_send_failure` still fast-downshifts if an unexpectedly constrained link drops IDR).
-        let direct_start_kbps = req_bitrate_kbps.clamp(2_000, 35_000);
-        abr.lock().apply_user_override(
+    let abr_init = if has_explicit_req {
+        // Honor exact user-selected low-bandwidth or crisp-clarity bitrate without clamping up to 2 Mbps!
+        let start_kbps = req_bitrate_kbps.clamp(MIN_VIDEO_BITRATE_KBPS, MAX_VIDEO_BITRATE_KBPS);
+        let init_policy = if start_kbps <= 300 {
+            DegradationPolicy::ControlFirst
+        } else if start_kbps <= 600 {
+            DegradationPolicy::LowBandwidth
+        } else {
+            cfg_snap.video.degradation_policy
+        };
+        abr.lock().apply_user_override_with_policy(
             init_w,
             init_h,
             init_fps,
-            direct_start_kbps,
+            start_kbps,
             cfg_snap.video.adaptive_bitrate,
+            init_policy,
+            None,
+            None,
         )
     } else {
         abr.lock().current_decision("initial")
@@ -948,7 +1311,7 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
         width: abr_init.target_width,
         height: abr_init.target_height,
         fps: abr_init.target_fps,
-        bitrate_kbps: abr_init.target_bitrate_kbps.max(400),
+        bitrate_kbps: abr_init.target_bitrate_kbps.max(MIN_VIDEO_BITRATE_KBPS),
         full_range: false,
         allow_hardware: true,
         topology_epoch: topology_epoch.load(Ordering::Relaxed),
@@ -957,32 +1320,64 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
         Ok(h) => Arc::new(h),
         Err(e) => {
             warn!(error = %e, "failed to start host capture/encode pipeline");
-            let _ = injector_arc.lock().release_all_inputs();
-            conn.close(16, b"capture init failed");
+            input_dispatcher.shutdown_sync();
+            close_host_conn(&core, &conn, 16, "capture init failed");
             return;
         }
     };
+    let ack_gate = Arc::new(ConfigAckGate::new());
+    cap_handle_box.set_config_ack_gate(Arc::clone(&ack_gate));
     let cap_shared: Arc<Mutex<Option<Arc<HostCaptureEncodeHandle>>>> =
         Arc::new(Mutex::new(Some(Arc::clone(&cap_handle_box))));
 
+    let audio_sender: Arc<Mutex<Option<HostAudioSender>>> = Arc::new(Mutex::new(None));
+    let audio_unavailable_reason: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(
+        if granted_perms.receive_audio && core.headless_audio.load(Ordering::Relaxed) {
+            Some("未开启".to_string())
+        } else {
+            None
+        },
+    ));
+    let abr_applier = HostAbrApplier::new(
+        Arc::clone(&core),
+        Arc::clone(&cap_shared),
+        Arc::clone(&audio_sender),
+        Arc::clone(&audio_user_enabled),
+        Arc::clone(&audio_unavailable_reason),
+        Arc::clone(&perms_arc),
+        ctrl_tx.clone(),
+        session_epoch,
+        abr_init.clone(),
+    );
+
     // Audio pipeline (spawned asynchronously so WASAPI init never delays initial VideoConfig / IDR delivery)
     let audio_status = if granted_perms.receive_audio && !core.headless_audio.load(Ordering::Relaxed) {
-        "音频初始化中...".to_string()
-    } else {
+        if !req_audio_enabled {
+            "已手动关闭音频（省流）".to_string()
+        } else {
+            "音频初始化中...".to_string()
+        }
+    } else if !granted_perms.receive_audio {
         "未授权".to_string()
+    } else {
+        "未开启".to_string()
     };
     let audio_available = false;
-    let audio_sender: Arc<Mutex<Option<HostAudioSender>>> = Arc::new(Mutex::new(None));
     if granted_perms.receive_audio && !core.headless_audio.load(Ordering::Relaxed) {
         let aud_conn = conn.clone();
         let aud_slot = Arc::clone(&audio_sender);
         let aud_stop = Arc::clone(&stop);
         let aud_core = Arc::clone(&core);
         let aud_sid = session_id.clone();
+        let aud_user_on = Arc::clone(&audio_user_enabled);
+        let aud_unavail = Arc::clone(&audio_unavailable_reason);
+        let aud_perms = Arc::clone(&perms_arc);
+        let aud_applier = abr_applier.clone();
         let frame_dur_ms = cfg_snap.audio.frame_duration_ms;
+        let init_aud_br = abr_init.audio_bitrate_kbps.clamp(12, 64);
         tokio::spawn(async move {
             let res = tokio::task::spawn_blocking(move || {
-                HostAudioSender::start(aud_conn, session_epoch, 64, frame_dur_ms)
+                HostAudioSender::start(aud_conn, session_epoch, init_aud_br, frame_dur_ms)
             })
             .await;
             match res {
@@ -991,15 +1386,32 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
                         sender.stop();
                         return;
                     }
+                    let latest_dec = aud_applier.latest_decision();
+                    let user_on = aud_user_on.load(Ordering::Relaxed);
+                    let permitted = aud_perms.read().receive_audio;
+                    sender.set_enabled(permitted && user_on);
+                    sender.set_congestion_paused(latest_dec.audio_paused);
+                    if !latest_dec.audio_paused && latest_dec.audio_bitrate_kbps > 0 {
+                        sender.set_bitrate_kbps(latest_dec.audio_bitrate_kbps.clamp(12, 64));
+                    }
+                    *aud_unavail.lock() = None;
                     *aud_slot.lock() = Some(sender);
                     let mut snap = aud_core.snapshot.write();
                     if snap.session_id == aud_sid {
-                        snap.audio_available = true;
-                        snap.audio_status = "Opus 48kHz 实时传输中".into();
+                        apply_host_audio_snapshot(
+                            &mut snap,
+                            permitted,
+                            user_on,
+                            latest_dec.audio_paused,
+                            true,
+                            latest_dec.audio_bitrate_kbps,
+                            None,
+                        );
                     }
                 }
                 Ok(Err(AudioAvailability::DisabledNoDatagram(msg)))
                 | Ok(Err(AudioAvailability::DeviceUnavailable(msg))) => {
+                    *aud_unavail.lock() = Some(msg.clone());
                     let mut snap = aud_core.snapshot.write();
                     if snap.session_id == aud_sid {
                         snap.audio_available = false;
@@ -1016,7 +1428,6 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
         });
     }
 
-    let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<ControlFrame>(128);
     let pending_outgoing_files = Arc::new(Mutex::new(HashMap::new()));
     let pending_incoming_files = Arc::new(Mutex::new(HashMap::new()));
     let active_incoming_plans = Arc::new(Mutex::new(HashMap::new()));
@@ -1026,9 +1437,11 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
         peer_id: remote_id.clone(),
         session_epoch,
         permissions: Arc::clone(&perms_arc),
-        injector: Arc::clone(&injector_arc),
+        input_dispatcher: Arc::clone(&input_dispatcher),
         capture_handle: Arc::clone(&cap_shared),
         audio_sender: Arc::clone(&audio_sender),
+        audio_user_enabled: Arc::clone(&audio_user_enabled),
+        audio_unavailable_reason: Arc::clone(&audio_unavailable_reason),
         ctrl_tx: ctrl_tx.clone(),
         stop: Arc::clone(&stop),
         conn: conn.clone(),
@@ -1056,6 +1469,9 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
         audio_available,
         &audio_status,
     );
+
+    // Apply initial ABR decision immediately to file_limiter, snapshot, telemetry & Controller QosStatus
+    abr_applier.apply(&abr_init, initial_ps.selected_rtt_ms.unwrap_or(15.0), false);
 
     // Send DisplayList
     let disp_list_msg = pb::DisplayList {
@@ -1089,20 +1505,22 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
         }
     });
 
-    // Video TX task (Channel 0 VideoConfig + ConfigAckGate + Channel 3 hybrid TX)
-    let ack_gate = Arc::new(ConfigAckGate::new());
+    // Video TX task (Channel 0 VideoConfig + ConfigAckGate + Channel 3 tracked hybrid TX)
     let video_tx_stop2 = Arc::clone(&stop);
     let video_tx_conn2 = conn.clone();
     let video_tx_ctrl2 = ctrl_tx.clone();
     let video_tx_gate2 = Arc::clone(&ack_gate);
     let video_tx_core2 = Arc::clone(&core);
     let video_tx_abr2 = Arc::clone(&abr);
+    let video_tx_applier2 = abr_applier.clone();
+    let video_tx_path_rx = path_watcher.receiver();
     let cap_arc_opt = Some(cap_handle_box);
     let video_tx_task = tokio::spawn(async move {
         let Some(cap) = cap_arc_opt else {
             return;
         };
         let limiter = Arc::new(Semaphore::new(6));
+        let tracker = cap.short_stream_tracker();
         let mut tx_stats = VideoTxStats::default();
         let mut last_idr_retry_at = Instant::now() - Duration::from_secs(2);
         while !video_tx_stop2.load(Ordering::Relaxed) {
@@ -1132,50 +1550,62 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
                         );
                     }
                 }
-                if let Err(err) = send_encoded_frame_hybrid(
+                match send_encoded_frame_hybrid_tracked(
                     &video_tx_conn2,
                     session_epoch,
                     &frame,
                     &limiter,
+                    &tracker,
+                    cap.tx_options(),
                     &mut tx_stats,
                     Some(&video_tx_gate2),
                 )
                 .await
                 {
-                    warn!(
-                        error = %err,
-                        frame_id = frame.frame_id,
-                        is_keyframe = frame.is_keyframe,
-                        bytes = frame.data.len(),
-                        "host video frame send failed"
-                    );
-                    if frame.is_keyframe {
-                        if let Some(dec) = video_tx_abr2.lock().on_idr_send_failure(Instant::now()) {
-                            video_tx_core2
-                                .file_limiter
-                                .set_budget_kbps(dec.file_transfer_budget_kbps);
-                            cap.set_quality(
-                                dec.target_width,
-                                dec.target_height,
-                                dec.target_fps,
-                                dec.target_bitrate_kbps,
-                            );
+                    Ok(outcome) => {
+                        cap.on_tx_outcome(outcome);
+                        if outcome == VideoTxOutcome::DroppedRefChain {
                             warn!(
-                                target_w = dec.target_width,
-                                target_h = dec.target_height,
-                                target_fps = dec.target_fps,
-                                target_bitrate_kbps = dec.target_bitrate_kbps,
-                                "IDR delivery failed; ABR stepped down video profile"
+                                frame_id = frame.frame_id,
+                                is_keyframe = frame.is_keyframe,
+                                "video frame dropped on TX; entering drop_pframes_until_idr recovery"
                             );
-                            last_idr_retry_at = Instant::now();
-                        } else if last_idr_retry_at.elapsed() >= Duration::from_millis(1000) {
-                            last_idr_retry_at = Instant::now();
-                            cap.request_keyframe();
+                        }
+                    }
+                    Err(err) => {
+                        cap.notify_tx_ref_chain_broken();
+                        warn!(
+                            error = %err,
+                            frame_id = frame.frame_id,
+                            is_keyframe = frame.is_keyframe,
+                            bytes = frame.data.len(),
+                            "host video frame send failed"
+                        );
+                        if frame.is_keyframe {
+                            if let Some(dec) = video_tx_abr2.lock().on_idr_send_failure(Instant::now()) {
+                                let rtt = video_tx_path_rx
+                                    .borrow()
+                                    .selected_rtt_ms
+                                    .unwrap_or(50.0);
+                                video_tx_applier2.apply(&dec, rtt, false);
+                                warn!(
+                                    target_w = dec.target_width,
+                                    target_h = dec.target_height,
+                                    target_fps = dec.target_fps,
+                                    target_bitrate_kbps = dec.target_bitrate_kbps,
+                                    "IDR delivery failed; ABR stepped down video profile"
+                                );
+                                last_idr_retry_at = Instant::now();
+                            } else if last_idr_retry_at.elapsed() >= Duration::from_millis(1200) {
+                                last_idr_retry_at = Instant::now();
+                                cap.request_keyframe();
+                            }
                         }
                     }
                 }
 
                 let hstats = cap.stats();
+                let queue_age_ms = cap.send_queue_age_ms();
                 video_tx_core2.telemetry.record_encode_ms(frame.encode_us as f32 / 1000.0);
                 video_tx_core2.telemetry.update_with(|s| {
                     s.capture_fps = hstats.encode_fps;
@@ -1185,6 +1615,7 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
                     s.width = frame.width;
                     s.height = frame.height;
                     s.bitrate_kbps = hstats.bitrate_kbps;
+                    s.send_queue_age_ms = queue_age_ms;
                     s.frames_encoded = hstats.encoded_frames;
                     s.frames_dropped = hstats.dropped_capture_frames + hstats.dropped_encode_frames;
                 });
@@ -1198,11 +1629,6 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
     input_guard
         .lock()
         .set_topology_epoch(topology_epoch.load(Ordering::Relaxed));
-    let input_reporter = InputFailureReporter::new(
-        Arc::clone(&core),
-        ctrl_tx.clone(),
-        session_epoch,
-    );
     let clipboard_mgr = Arc::new(ClipboardSyncManager::default());
     clipboard_mgr.seed_initial_sequence();
 
@@ -1210,11 +1636,16 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
     let ctrl_read_stop = Arc::clone(&stop);
     let ctrl_read_core = Arc::clone(&core);
     let ctrl_read_perms = Arc::clone(&perms_arc);
-    let ctrl_read_inj = Arc::clone(&injector_arc);
+    let ctrl_read_disp_in = Arc::clone(&input_dispatcher);
     let ctrl_read_guard = Arc::clone(&input_guard);
     let ctrl_read_gate = Arc::clone(&ack_gate);
     let ctrl_read_cap = Arc::clone(&cap_shared);
     let ctrl_read_abr = Arc::clone(&abr);
+    let ctrl_read_applier = abr_applier.clone();
+    let ctrl_read_audio = Arc::clone(&audio_sender);
+    let ctrl_read_audio_user = Arc::clone(&audio_user_enabled);
+    let ctrl_read_audio_unavail = Arc::clone(&audio_unavailable_reason);
+    let ctrl_read_path_rx = path_watcher.receiver();
     let ctrl_read_disps = Arc::clone(&displays_arc);
     let ctrl_read_act_disp = Arc::clone(&active_display_id_arc);
     let ctrl_read_topo = Arc::clone(&topology_epoch);
@@ -1228,6 +1659,8 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
     let ctrl_read_session_id = session_id.clone();
 
     let ctrl_read_task = tokio::spawn(async move {
+        let mut last_pli_at = Instant::now() - Duration::from_secs(5);
+        let mut last_acked_config_id = 0u32;
         while !ctrl_read_stop.load(Ordering::Relaxed) {
             let cf = match read_control_frame(&mut ctrl_recv, |_, _, _, ep| {
                 if ep != session_epoch {
@@ -1251,7 +1684,9 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
                 MessageType::VideoConfigAck => {
                     if let Ok(ack) = cf.decode_proto::<pb::VideoConfigAck>() {
                         ctrl_read_gate.on_ack(ack.config_id, ack.accepted);
-                        if ack.accepted {
+                        if ack.accepted && ack.config_id != last_acked_config_id {
+                            last_acked_config_id = ack.config_id;
+                            last_pli_at = Instant::now();
                             if let Some(cap) = ctrl_read_cap.lock().as_ref() {
                                 cap.request_keyframe();
                             }
@@ -1259,11 +1694,28 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
                     }
                 }
                 MessageType::RequestKeyframe => {
-                    if let Some(cap) = ctrl_read_cap.lock().as_ref() {
-                        cap.request_keyframe();
+                    if authorize_action(&perms_now, SecurityAction::ViewDesktop).is_err() {
+                        continue;
+                    }
+                    // RTT-aware PLI cooldown on Host to prevent keyframe storm under packet loss
+                    let rtt_ms = ctrl_read_path_rx
+                        .borrow()
+                        .selected_rtt_ms
+                        .unwrap_or(50.0);
+                    let cooldown =
+                        Duration::from_millis((rtt_ms * 2.0).clamp(800.0, 3000.0) as u64);
+                    if last_pli_at.elapsed() >= cooldown {
+                        if let Some(cap) = ctrl_read_cap.lock().as_ref() {
+                            if cap.request_keyframe_rate_limited(cooldown) {
+                                last_pli_at = Instant::now();
+                            }
+                        }
                     }
                 }
                 MessageType::SetQuality => {
+                    if authorize_action(&perms_now, SecurityAction::ViewDesktop).is_err() {
+                        continue;
+                    }
                     if let Ok(q) = cf.decode_proto::<pb::SetQuality>() {
                         let (disp_w, disp_h) = {
                             let active_num = ctrl_read_act_disp.load(Ordering::Relaxed);
@@ -1272,7 +1724,7 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
                                 .iter()
                                 .find(|d| d.numeric_id == active_num)
                                 .or_else(|| dlist.first())
-                                .map(|d| (d.width.clamp(640, 3840), d.height.clamp(360, 2160)))
+                                .map(|d| (d.width.clamp(320, 3840), d.height.clamp(240, 2160)))
                                 .unwrap_or((1920, 1080))
                         };
                         // `0` width/height means "Native" (host active display resolution, capped at 4K)
@@ -1287,27 +1739,100 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
                             disp_h
                         };
                         let fps = if q.target_fps > 0 {
-                            q.target_fps.clamp(15, 240)
+                            q.target_fps.clamp(MIN_VIDEO_FPS, MAX_VIDEO_FPS)
                         } else {
                             60
                         };
                         let br = if q.max_bitrate_kbps > 0 {
-                            q.max_bitrate_kbps.clamp(400, 100_000)
+                            q.max_bitrate_kbps
+                                .clamp(MIN_VIDEO_BITRATE_KBPS, MAX_VIDEO_BITRATE_KBPS)
                         } else {
                             12_000
                         };
+                        let policy = if q.degradation_policy.trim().is_empty() {
+                            if br <= 300 {
+                                DegradationPolicy::ControlFirst
+                            } else if br <= 600 {
+                                DegradationPolicy::LowBandwidth
+                            } else {
+                                ctrl_read_core.config.read().video.degradation_policy
+                            }
+                        } else {
+                            DegradationPolicy::from_str_opt(&q.degradation_policy)
+                        };
+                        let min_br = (q.min_bitrate_kbps > 0)
+                            .then_some(q.min_bitrate_kbps.clamp(MIN_VIDEO_BITRATE_KBPS, br));
+                        let min_fps = (q.min_fps > 0)
+                            .then_some(q.min_fps.clamp(MIN_VIDEO_FPS, fps));
+
                         // Update ABR controller FIRST so subsequent ReceiverReport ticks never revert user settings!
-                        let dec = ctrl_read_abr
-                            .lock()
-                            .apply_user_override(w, h, fps, br, q.adaptive);
-                        if let Some(cap) = ctrl_read_cap.lock().as_ref() {
-                            cap.set_quality(
-                                dec.target_width,
-                                dec.target_height,
-                                dec.target_fps,
-                                dec.target_bitrate_kbps,
+                        let dec = ctrl_read_abr.lock().apply_user_override_with_policy(
+                            w, h, fps, br, q.adaptive, policy, min_br, min_fps,
+                        );
+                        {
+                            let mut snap = ctrl_read_core.snapshot.write();
+                            snap.degradation_policy = policy.as_str().to_string();
+                            snap.adaptive_bitrate = q.adaptive;
+                        }
+                        let rtt = ctrl_read_path_rx
+                            .borrow()
+                            .selected_rtt_ms
+                            .unwrap_or(20.0);
+                        ctrl_read_applier.apply(&dec, rtt, true);
+                    }
+                }
+                MessageType::AudioControl => {
+                    if authorize_action(&perms_now, SecurityAction::ReceiveAudio).is_err() {
+                        let _ = ctrl_read_core.storage.append_security_audit(
+                            "audio_control_rejected",
+                            &ctrl_read_remote,
+                            "peer sent AudioControl without receive_audio permission",
+                        );
+                        continue;
+                    }
+                    if let Ok(ac) = cf.decode_proto::<pb::AudioControl>() {
+                        let desired_on = ac.enabled && !ac.muted;
+                        ctrl_read_audio_user.store(desired_on, Ordering::Relaxed);
+                        let latest_dec = ctrl_read_applier.latest_decision();
+                        let abr_cap_kbps = latest_dec.audio_bitrate_kbps.clamp(12, 64);
+                        let effective_audio_kbps = if latest_dec.audio_paused {
+                            0
+                        } else if ac.target_bitrate_kbps > 0 {
+                            // Peer may request a lower bitrate, but can NEVER bypass ABR's ceiling or 12..=64 kbps.
+                            ac.target_bitrate_kbps.clamp(12, abr_cap_kbps)
+                        } else {
+                            abr_cap_kbps
+                        };
+                        let has_sender = {
+                            let g = ctrl_read_audio.lock();
+                            if let Some(audio) = g.as_ref() {
+                                audio.set_enabled(desired_on);
+                                if !latest_dec.audio_paused && effective_audio_kbps > 0 {
+                                    audio.set_bitrate_kbps(effective_audio_kbps);
+                                }
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        let unavailable = ctrl_read_audio_unavail.lock().clone();
+                        {
+                            let mut snap = ctrl_read_core.snapshot.write();
+                            apply_host_audio_snapshot(
+                                &mut snap,
+                                true,
+                                desired_on,
+                                latest_dec.audio_paused,
+                                has_sender,
+                                effective_audio_kbps,
+                                unavailable.as_deref(),
                             );
                         }
+                        let mut qos_dec = latest_dec;
+                        if !qos_dec.audio_paused && effective_audio_kbps > 0 {
+                            qos_dec.audio_bitrate_kbps = effective_audio_kbps;
+                        }
+                        ctrl_read_applier.emit_qos_status(&qos_dec, true);
                     }
                 }
                 MessageType::DisplaySwitch => {
@@ -1329,10 +1854,11 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
                             ctrl_read_act_disp.store(disp.numeric_id, Ordering::Relaxed);
                             let new_topo = ctrl_read_topo.fetch_add(1, Ordering::Relaxed) + 1;
                             ctrl_read_guard.lock().set_topology_epoch(new_topo);
+                            ctrl_read_disp_in.set_topology_epoch(new_topo);
                             if let Some(cap) = ctrl_read_cap.lock().as_ref() {
                                 cap.switch_display(disp.id.clone());
                             }
-                            let _ = ctrl_read_inj.lock().release_all_inputs();
+                            ctrl_read_disp_in.release_all_sync();
                             let dl = pb::DisplayList {
                                 displays: ctrl_read_disps.read().iter().map(display_to_proto).collect(),
                                 active_display_numeric_id: disp.numeric_id,
@@ -1367,53 +1893,96 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
                     }
                 }
                 MessageType::ReceiverReport => {
+                    if authorize_action(&perms_now, SecurityAction::ViewDesktop).is_err() {
+                        continue;
+                    }
                     if let Ok(rep) = cf.decode_proto::<pb::ReceiverReport>() {
-                        let net_snap = ctrl_read_core.network.get_metrics(&ctrl_read_conn);
+                        // Use selected-path windowed TX metrics on Host (downlink direction) rather than Controller uplink loss!
+                        let net_snap = ctrl_read_path_rx.borrow().clone();
+                        let raw_frame_loss = if rep.window_frames_received > 0
+                            || rep.window_frames_dropped > 0
+                        {
+                            rep.window_frame_loss_rate
+                        } else {
+                            rep.frame_loss_rate
+                        };
+                        let win_frame_loss = sanitize_f64_to_f32(raw_frame_loss, 0.0, 1.0, 0.0);
+                        let render_fps = sanitize_f64_to_f32(rep.render_fps, 0.0, 480.0, 0.0);
+                        let decode_ms = sanitize_f64_to_f32(rep.decode_time_ms, 0.0, 10_000.0, 0.0);
+                        let goodput_kbps =
+                            sanitize_f64_to_f32(rep.goodput_kbps, 0.0, 1_000_000.0, 0.0);
+                        let jitter_ms = sanitize_f64_to_f32(rep.jitter_ms, 0.0, 10_000.0, 0.0);
+                        let decode_queue_depth = rep.decode_queue_depth.min(256);
+                        let stalled_ms = rep.stalled_ms.min(600_000);
+                        let send_queue_age_ms = ctrl_read_cap
+                            .lock()
+                            .as_ref()
+                            .map(|c| c.send_queue_age_ms())
+                            .filter(|v| v.is_finite())
+                            .map(|v| v.clamp(0.0, 60_000.0))
+                            .unwrap_or(0.0);
+                        let win_pkt_loss = if net_snap.window_packet_loss_rate.is_finite() {
+                            net_snap.window_packet_loss_rate.clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
                         ctrl_read_core.telemetry.update_with(|s| {
-                            s.render_fps = rep.render_fps as f32;
-                            s.decode_ms = Some(rep.decode_time_ms as f32);
-                            s.decode_queue_depth = rep.decode_queue_depth;
-                            s.frame_loss_rate = rep.frame_loss_rate as f32;
-                            s.packet_loss_rate = rep.packet_loss_rate as f32;
+                            s.render_fps = render_fps;
+                            s.decode_ms = Some(decode_ms);
+                            s.decode_queue_depth = decode_queue_depth;
+                            s.frame_loss_rate = win_frame_loss;
+                            s.packet_loss_rate = win_pkt_loss;
+                            s.send_queue_age_ms = send_queue_age_ms;
+                            s.cwnd_bytes = net_snap.cwnd_bytes;
+                            s.bandwidth_estimate_kbps = net_snap.bandwidth_estimate_kbps;
                         });
                         let snap_now = ctrl_read_core.telemetry.snapshot();
-                        let net_rtt = net_snap.selected_rtt_ms.unwrap_or(10.0);
+                        let net_rtt = net_snap
+                            .selected_rtt_ms
+                            .filter(|v| v.is_finite())
+                            .map(|v| v.clamp(0.0, 60_000.0))
+                            .unwrap_or(10.0);
+                        let rtt_baseline = snap_now
+                            .rtt_baseline_ms
+                            .filter(|v| v.is_finite())
+                            .map(|v| v.clamp(0.0, 60_000.0))
+                            .unwrap_or(net_rtt);
+                        let encode_ms = snap_now
+                            .encode_ms
+                            .filter(|v| v.is_finite())
+                            .map(|v| v.clamp(0.0, 10_000.0))
+                            .unwrap_or(2.0);
                         let obs = QosObservation {
                             rtt_ms: net_rtt,
-                            rtt_baseline_ms: snap_now.rtt_baseline_ms.unwrap_or(net_rtt),
-                            packet_loss_rate: rep.packet_loss_rate as f32,
-                            frame_loss_rate: rep.frame_loss_rate as f32,
-                            goodput_kbps: rep.goodput_kbps as f32,
-                            send_queue_age_ms: 0.0,
-                            decode_queue_depth: rep.decode_queue_depth,
-                            render_fps: rep.render_fps as f32,
+                            rtt_baseline_ms: rtt_baseline,
+                            packet_loss_rate: win_pkt_loss,
+                            frame_loss_rate: win_frame_loss,
+                            goodput_kbps,
+                            send_queue_age_ms,
+                            decode_queue_depth,
+                            render_fps,
                             path_kind: net_snap.active_path_kind,
-                            encode_ms: snap_now.encode_ms.unwrap_or(2.0),
-                            decode_ms: rep.decode_time_ms as f32,
+                            encode_ms,
+                            decode_ms,
+                            bandwidth_estimate_kbps: net_snap
+                                .bandwidth_estimate_kbps
+                                .map(|v| v as f32),
+                            congestion_events_delta: net_snap.congestion_events_delta,
+                            waiting_for_idr: rep.waiting_for_idr,
+                            stalled_ms,
+                            jitter_ms,
                         };
                         if let Some(dec) = ctrl_read_abr.lock().evaluate_at(&obs, Instant::now()) {
-                            ctrl_read_core
-                                .file_limiter
-                                .set_budget_kbps(dec.file_transfer_budget_kbps);
-                            if let Some(cap) = ctrl_read_cap.lock().as_ref() {
-                                let cur_st = cap.stats();
-                                if dec.target_width != cur_st.width
-                                    || dec.target_height != cur_st.height
-                                    || dec.target_fps != cur_st.target_fps
-                                {
-                                    cap.set_quality(
-                                        dec.target_width,
-                                        dec.target_height,
-                                        dec.target_fps,
-                                        dec.target_bitrate_kbps,
-                                    );
-                                } else {
-                                    cap.set_bitrate_kbps(dec.target_bitrate_kbps);
-                                    if dec.request_keyframe {
-                                        cap.request_keyframe();
-                                    }
-                                }
-                            }
+                            ctrl_read_applier.apply(&dec, net_rtt, false);
+                        } else if let Some(cap) = ctrl_read_cap.lock().as_ref() {
+                            // Keep pipeline RTT & TX options fresh even when ABR holds the current tier
+                            let cur_dec = ctrl_read_applier.latest_decision();
+                            cap.set_network_feedback(
+                                net_rtt,
+                                cur_dec.target_bitrate_kbps,
+                                cur_dec.max_datagram_frags_per_pframe,
+                                cur_dec.disable_still_refine,
+                            );
                         }
                     }
                 }
@@ -1598,7 +2167,7 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
                             ctrl_read_core.resume_mgr.revoke_session(&ctrl_read_session_id);
                         }
                     }
-                    let _ = ctrl_read_inj.lock().release_all_inputs();
+                    ctrl_read_disp_in.release_all_sync();
                     ctrl_read_stop.store(true, Ordering::Relaxed);
                     break;
                 }
@@ -1607,21 +2176,22 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
         }
     });
 
-    // Uni stream accept loop (Channel 1 KeyboardButton / Channel 5 Clipboard / Channel 6 FileTransfer)
+    // Uni stream accept loop (Channel 1 KeyboardButton / Channel 2 PointerMotion / Channel 5 Clipboard / Channel 6 FileTransfer)
     let uni_stop = Arc::clone(&stop);
     let uni_conn = conn.clone();
     let uni_perms = Arc::clone(&perms_arc);
-    let uni_inj = Arc::clone(&injector_arc);
+    let uni_disp_in = Arc::clone(&input_dispatcher);
     let uni_guard = Arc::clone(&input_guard);
     let uni_disps = Arc::clone(&displays_arc);
-    let uni_reporter = input_reporter.clone();
     let uni_core = Arc::clone(&core);
     let uni_clip = Arc::clone(&clipboard_mgr);
     let uni_plans = Arc::clone(&active_incoming_plans);
     let uni_remote = remote_id.clone();
 
     let uni_task = tokio::spawn(async move {
+        let mut uni_children = tokio::task::JoinSet::new();
         while !uni_stop.load(Ordering::Relaxed) {
+            while uni_children.try_join_next().is_some() {}
             let (uhdr, recv) = match uni_conn.accept_uni_with_header().await {
                 Ok(v) => v,
                 Err(_) => break,
@@ -1630,23 +2200,25 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
                 continue;
             }
             match uhdr.channel {
-                ChannelId::KeyboardButton => {
+                ChannelId::KeyboardButton | ChannelId::PointerMotion => {
+                    let is_keyboard_channel = uhdr.channel == ChannelId::KeyboardButton;
                     let perms_c = Arc::clone(&uni_perms);
-                    let inj_c = Arc::clone(&uni_inj);
+                    let disp_in_c = Arc::clone(&uni_disp_in);
                     let guard_c = Arc::clone(&uni_guard);
                     let disps_c = Arc::clone(&uni_disps);
-                    let rep_c = uni_reporter.clone();
+                    let core_c = Arc::clone(&uni_core);
                     let stop_c = Arc::clone(&uni_stop);
-                    tokio::spawn(async move {
+                    uni_children.spawn(async move {
                         handle_input_stream(
                             recv,
                             session_epoch,
+                            is_keyboard_channel,
                             stop_c,
                             perms_c,
-                            inj_c,
+                            disp_in_c,
                             guard_c,
                             disps_c,
-                            rep_c,
+                            core_c,
                         )
                         .await;
                     });
@@ -1662,7 +2234,7 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
                     let clip_c = Arc::clone(&uni_clip);
                     let core_c = Arc::clone(&uni_core);
                     let rem_c = uni_remote.clone();
-                    tokio::spawn(async move {
+                    uni_children.spawn(async move {
                         let mut r = recv;
                         if let Err(e) = clip_c
                             .apply_incoming_stream_dynamic(&mut r, &perms_now, max_b)
@@ -1682,7 +2254,7 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
                     let stop_c = Arc::clone(&uni_stop);
                     let rem_c = uni_remote.clone();
                     let perms_now = *uni_perms.read();
-                    tokio::spawn(async move {
+                    uni_children.spawn(async move {
                         if !perms_now.file_upload {
                             return;
                         }
@@ -1752,10 +2324,10 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
     let dg_stop = Arc::clone(&stop);
     let dg_conn = conn.clone();
     let dg_perms = Arc::clone(&perms_arc);
-    let dg_inj = Arc::clone(&injector_arc);
+    let dg_disp_in = Arc::clone(&input_dispatcher);
     let dg_guard = Arc::clone(&input_guard);
     let dg_disps = Arc::clone(&displays_arc);
-    let dg_reporter = input_reporter.clone();
+    let dg_core = Arc::clone(&core);
     let dg_task = tokio::spawn(async move {
         let mut last_drop_log = Instant::now() - Duration::from_secs(10);
         let mut dropped_perm_or_guard = 0u64;
@@ -1803,34 +2375,40 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
                     .or_else(|| list.first())
                     .cloned()
             };
+            if !pkt.x_norm.is_finite() || !pkt.y_norm.is_finite() {
+                continue;
+            }
             if let Some(disp) = disp_opt {
-                if let Err(err) = dg_inj
-                    .lock()
-                    .move_mouse_abs(&disp, pkt.x_norm, pkt.y_norm)
-                {
-                    dg_reporter.report("move_mouse_abs_dg", &err);
-                }
+                dg_core.file_limiter.notify_realtime_activity();
+                dg_disp_in.enqueue_mouse_abs(
+                    disp,
+                    pkt.x_norm.clamp(0.0, 1.0),
+                    pkt.y_norm.clamp(0.0, 1.0),
+                );
             }
         }
     });
 
-    // Clipboard local poll & metrics/path watcher loop
+    // Metrics & Path Watcher loop (NEVER blocks on clipboard I/O; drives ABR immediately on Direct <-> Relay!)
     let poll_stop = Arc::clone(&stop);
     let poll_core = Arc::clone(&core);
-    let poll_conn = conn.clone();
-    let poll_perms = Arc::clone(&perms_arc);
-    let poll_clip = Arc::clone(&clipboard_mgr);
-    let poll_ctrl_tx = ctrl_tx.clone();
+    let poll_abr = Arc::clone(&abr);
+    let poll_applier = abr_applier.clone();
+    let poll_cap = Arc::clone(&cap_shared);
     let poll_watcher = path_watcher;
     let poll_task = tokio::spawn(async move {
-        let mut last_path = PathKind::Unknown;
-        let mut last_clip_at = Instant::now();
+        let mut last_path = initial_path;
         while !poll_stop.load(Ordering::Relaxed) {
-            tokio::time::sleep(Duration::from_millis(350)).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
             if poll_stop.load(Ordering::Relaxed) {
                 break;
             }
             let ps = poll_watcher.latest();
+            let queue_age_ms = poll_cap
+                .lock()
+                .as_ref()
+                .map(|c| c.send_queue_age_ms())
+                .unwrap_or(0.0);
             poll_core.telemetry.set_path(
                 ps.active_path_kind,
                 ps.selected_remote_addr.clone(),
@@ -1842,46 +2420,78 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
             poll_core.telemetry.update_with(|s| {
                 s.connected = true;
                 s.relay_traffic_ratio = ps.relay_traffic_ratio;
+                s.cwnd_bytes = ps.cwnd_bytes;
+                s.bandwidth_estimate_kbps = ps.bandwidth_estimate_kbps;
+                s.packet_loss_rate = ps.window_packet_loss_rate;
+                s.send_queue_age_ms = queue_age_ms;
             });
             if ps.active_path_kind != last_path {
                 last_path = ps.active_path_kind;
+                if let Some(dec) = poll_abr
+                    .lock()
+                    .on_path_changed_at(ps.active_path_kind, Instant::now())
+                {
+                    poll_applier.apply(&dec, ps.selected_rtt_ms.unwrap_or(50.0), false);
+                }
                 poll_core.emit(SessionEvent::PathUpdated(ps));
             }
+        }
+    });
 
-            if last_clip_at.elapsed() >= Duration::from_millis(450) {
-                last_clip_at = Instant::now();
-                let perms_now = *poll_perms.read();
-                let max_b = poll_core
-                    .config
-                    .read()
-                    .clipboard
-                    .max_text_bytes
-                    .min(MAX_CLIPBOARD_BYTES);
-                if let Ok(Some(ch)) = poll_clip.poll_local_change(&perms_now, max_b) {
-                    let update = pb::ClipboardUpdate {
-                        transfer_id: ch.transfer_id,
-                        mime: "text/plain; charset=utf-8".into(),
-                        byte_length: ch.utf8_bytes.len() as u64,
-                        blake3_hash: ch.blake3_hash.to_vec(),
-                    };
-                    if let Ok(cf) = ControlFrame::from_proto(
-                        MessageType::ClipboardUpdate,
-                        ch.transfer_id,
-                        session_epoch,
-                        &update,
-                    ) {
-                        if poll_ctrl_tx.send(cf).await.is_ok() {
-                            if let Ok(mut uni) = poll_conn.raw().open_uni().await {
-                                let _ = rd_protocol::write_clipboard_stream(
-                                    &mut uni,
-                                    session_epoch,
-                                    ch.transfer_id,
-                                    &ch.utf8_bytes,
-                                    max_b,
-                                )
-                                .await;
-                                let _ = uni.finish();
-                            }
+    // Dedicated Asynchronous Host Clipboard Sync Task (isolated from path/ABR watcher & paced!)
+    let clip_stop = Arc::clone(&stop);
+    let clip_core = Arc::clone(&core);
+    let clip_conn = conn.clone();
+    let clip_perms = Arc::clone(&perms_arc);
+    let clip_mgr_tx = Arc::clone(&clipboard_mgr);
+    let clip_ctrl_tx = ctrl_tx.clone();
+    let clip_applier = abr_applier.clone();
+    let clip_task = tokio::spawn(async move {
+        let mut last_skip_notice = Instant::now() - Duration::from_secs(30);
+        while !clip_stop.load(Ordering::Relaxed) {
+            tokio::time::sleep(Duration::from_millis(450)).await;
+            if clip_stop.load(Ordering::Relaxed) {
+                break;
+            }
+            let perms_now = *clip_perms.read();
+            let max_b = clip_core
+                .config
+                .read()
+                .clipboard
+                .max_text_bytes
+                .min(MAX_CLIPBOARD_BYTES);
+            if let Ok(Some(ch)) = clip_mgr_tx.poll_local_change(&perms_now, max_b) {
+                let latest_dec = clip_applier.latest_decision();
+                let est_bw = clip_core
+                    .telemetry
+                    .snapshot()
+                    .bandwidth_estimate_kbps
+                    .unwrap_or(latest_dec.target_bitrate_kbps.max(300));
+                let policy = ClipboardTransferPolicy::for_bandwidth_kbps(
+                    est_bw,
+                    max_b,
+                    latest_dec.degraded || latest_dec.clipboard_throttled,
+                );
+                match build_clipboard_update_frame(session_epoch, &ch, &policy) {
+                    Ok(cf) => {
+                        if clip_ctrl_tx.send(cf).await.is_ok() {
+                            let _ = send_clipboard_stream_paced(
+                                &clip_conn,
+                                session_epoch,
+                                &ch,
+                                &policy,
+                                &clip_stop,
+                            )
+                            .await;
+                        }
+                    }
+                    Err(e) => {
+                        if last_skip_notice.elapsed() >= Duration::from_secs(10) {
+                            last_skip_notice = Instant::now();
+                            clip_core.emit(SessionEvent::Notice {
+                                level: "warn".into(),
+                                message: e.to_string(),
+                            });
                         }
                     }
                 }
@@ -1898,13 +2508,18 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
         _ = &mut uni_task => {}
     }
 
+    let path_snap = core.network.get_metrics(&conn);
     stop.store(true, Ordering::Relaxed);
-    let _ = injector_arc.lock().release_all_inputs();
+    // Close QUIC connection and remove it from `NetworkEngine::state.connections` immediately so
+    // any child stream readers exit right away instead of hanging until QUIC idle timeout.
+    core.network.disconnect(&conn, "session closed");
+    input_dispatcher.shutdown_sync();
     ctrl_read_task.abort();
     video_tx_task.abort();
     uni_task.abort();
     dg_task.abort();
     poll_task.abort();
+    clip_task.abort();
     writer_task.abort();
     if let Some(cap) = cap_shared.lock().take() {
         cap.stop();
@@ -1921,7 +2536,6 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
         *core.host_handle.lock() = None;
     }
 
-    let path_snap = core.network.get_metrics(&conn);
     let _ = core.storage.record_session_history(&SessionHistoryRow {
         id: 0,
         session_id: session_id.clone(),
@@ -2040,12 +2654,13 @@ impl InputFailureReporter {
 async fn handle_input_stream(
     mut recv: RecvStream,
     session_epoch: u32,
+    is_keyboard_channel: bool,
     stop: Arc<AtomicBool>,
     perms: Arc<RwLock<SessionPermissions>>,
-    injector: Arc<Mutex<Box<dyn InputInjector>>>,
+    dispatcher: Arc<HostInputDispatcher>,
     guard: Arc<Mutex<InputOrderGuard>>,
     displays: Arc<RwLock<Vec<DisplayInfo>>>,
-    reporter: InputFailureReporter,
+    core: Arc<SharedNodeCore>,
 ) {
     let mut last_guard_warn = Instant::now() - Duration::from_secs(10);
     while !stop.load(Ordering::Relaxed) {
@@ -2053,8 +2668,14 @@ async fn handle_input_stream(
             if ep != session_epoch {
                 return Err(RdError::Protocol("输入流会话代数不匹配".into()));
             }
-            if mt != MessageType::InputEvent && mt != MessageType::InputReset {
-                return Err(RdError::Protocol("通道 1 仅允许 InputEvent/InputReset".into()));
+            if is_keyboard_channel {
+                if mt != MessageType::InputEvent && mt != MessageType::InputReset {
+                    return Err(RdError::Protocol("输入流仅允许 InputEvent/InputReset".into()));
+                }
+            } else if mt != MessageType::InputEvent {
+                return Err(RdError::Protocol(
+                    "PointerMotion 输入流仅允许 InputEvent".into(),
+                ));
             }
             Ok(())
         })
@@ -2065,7 +2686,9 @@ async fn handle_input_stream(
         };
 
         if cf.message_type == MessageType::InputReset {
-            let _ = injector.lock().release_all_inputs();
+            if is_keyboard_channel {
+                dispatcher.release_all_sync();
+            }
             continue;
         }
         let Ok(ev) = cf.decode_proto::<pb::InputEvent>() else {
@@ -2076,34 +2699,50 @@ async fn handle_input_stream(
             continue;
         };
 
+        // Channel 2 (`PointerMotion`) is strictly restricted to pointer motion/wheel events;
+        // discrete keyboard/click/shortcut events are only accepted on Channel 1 (`KeyboardButton`).
+        if !is_keyboard_channel
+            && !matches!(
+                kind,
+                pb::input_event::Kind::MouseAbs(_)
+                    | pb::input_event::Kind::MouseRel(_)
+                    | pb::input_event::Kind::MouseWheel(_)
+            )
+        {
+            if last_guard_warn.elapsed() >= Duration::from_secs(5) {
+                last_guard_warn = Instant::now();
+                warn!("host dropped non-motion input event received on PointerMotion channel");
+            }
+            continue;
+        }
+
         match kind {
             pb::input_event::Kind::Key(k) => {
+                if k.scancode > u16::MAX as u32 {
+                    continue;
+                }
                 if authorize_action(&p, SecurityAction::ControlKeyboard).is_ok() {
-                    if let Err(err) =
-                        injector
-                            .lock()
-                            .key_event(k.scancode as u16, k.extended, k.pressed)
-                    {
-                        reporter.report("key_event", &err);
-                    }
+                    core.file_limiter.notify_realtime_activity();
+                    dispatcher.enqueue_key(k.scancode as u16, k.extended, k.pressed);
                 } else if last_guard_warn.elapsed() >= Duration::from_secs(5) {
                     last_guard_warn = Instant::now();
                     warn!("host dropped key_event: control_keyboard permission is false");
                 }
             }
             pb::input_event::Kind::UnicodeText(t) => {
+                if t.text.is_empty() || t.text.len() > 4096 {
+                    continue;
+                }
                 if authorize_action(&p, SecurityAction::ControlKeyboard).is_ok() {
-                    if let Err(err) = injector.lock().inject_unicode_text(&t.text) {
-                        reporter.report("unicode_text", &err);
-                    }
+                    core.file_limiter.notify_realtime_activity();
+                    dispatcher.enqueue_unicode_text(t.text);
                 }
             }
             pb::input_event::Kind::SystemShortcut(s) => {
                 if authorize_action(&p, SecurityAction::ControlKeyboard).is_ok() {
                     if let Some(sc) = SystemShortcut::from_u32(s.shortcut) {
-                        if let Err(err) = injector.lock().send_shortcut(sc) {
-                            reporter.report("system_shortcut", &err);
-                        }
+                        core.file_limiter.notify_realtime_activity();
+                        dispatcher.enqueue_shortcut(sc);
                     }
                 }
             }
@@ -2140,19 +2779,20 @@ async fn handle_input_stream(
                         .cloned()
                 };
                 let coords = if b.has_coords {
-                    Some((b.x_norm, b.y_norm))
+                    if !b.x_norm.is_finite() || !b.y_norm.is_finite() {
+                        continue;
+                    }
+                    Some((b.x_norm.clamp(0.0, 1.0), b.y_norm.clamp(0.0, 1.0)))
                 } else {
                     None
                 };
-                if let Err(err) =
-                    injector
-                        .lock()
-                        .mouse_button_at(disp_opt.as_ref(), coords, btn, b.pressed)
-                {
-                    reporter.report("mouse_button", &err);
-                }
+                core.file_limiter.notify_realtime_activity();
+                dispatcher.enqueue_mouse_button(disp_opt, coords, btn, b.pressed);
             }
             pb::input_event::Kind::MouseAbs(m) => {
+                if !m.x_norm.is_finite() || !m.y_norm.is_finite() {
+                    continue;
+                }
                 if authorize_action(&p, SecurityAction::ControlMouse).is_err() {
                     continue;
                 }
@@ -2170,25 +2810,35 @@ async fn handle_input_stream(
                         .cloned()
                 };
                 if let Some(disp) = disp_opt {
-                    if let Err(err) = injector.lock().move_mouse_abs(&disp, m.x_norm, m.y_norm) {
-                        reporter.report("move_mouse_abs_stream", &err);
-                    }
+                    core.file_limiter.notify_realtime_activity();
+                    dispatcher.enqueue_mouse_abs(
+                        disp,
+                        m.x_norm.clamp(0.0, 1.0),
+                        m.y_norm.clamp(0.0, 1.0),
+                    );
                 }
             }
             pb::input_event::Kind::MouseRel(m) => {
                 if authorize_action(&p, SecurityAction::ControlMouse).is_ok() {
-                    if let Err(err) = injector.lock().move_mouse_rel(m.dx, m.dy) {
-                        reporter.report("move_mouse_rel", &err);
-                    }
+                    core.file_limiter.notify_realtime_activity();
+                    dispatcher.enqueue_mouse_rel(m.dx, m.dy);
                 }
             }
             pb::input_event::Kind::MouseWheel(w) => {
                 if authorize_action(&p, SecurityAction::ControlMouse).is_ok() {
-                    if let Err(err) = injector.lock().mouse_wheel(w.dx as i16, w.dy as i16) {
-                        reporter.report("mouse_wheel", &err);
-                    }
+                    core.file_limiter.notify_realtime_activity();
+                    dispatcher.enqueue_mouse_wheel(
+                        w.dx.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                        w.dy.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                    );
                 }
             }
         }
+    }
+
+    // Safety net: if the primary reliable KeyboardButton stream breaks or resets, immediately
+    // release all held remote keys/buttons so nothing can remain stuck while reconnecting.
+    if is_keyboard_channel {
+        dispatcher.release_all_sync();
     }
 }

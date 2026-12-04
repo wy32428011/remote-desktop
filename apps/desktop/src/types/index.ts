@@ -12,6 +12,11 @@ export type NetworkMode = "lan_only" | "auto" | "private" | "direct_only";
 export type ProxyMode = "direct" | "system_env";
 export type TrustStatus = "untrusted" | "ask_each_time" | "trusted" | "blocked";
 export type VideoCodec = "auto" | "h264" | "hevc" | "av1";
+export type DegradationPolicy =
+  | "balanced"
+  | "control_first"
+  | "low_bandwidth"
+  | "clarity";
 export type SurfaceFormat = "nv12" | "bgra8";
 export type PathKind =
   | "ipv4_direct"
@@ -104,6 +109,17 @@ export interface SessionSnapshot {
   target_height?: number;
   target_fps?: number;
   target_bitrate_kbps?: number;
+  degraded?: boolean;
+  low_bandwidth_mode?: boolean;
+  audio_paused?: boolean;
+  audio_user_enabled?: boolean;
+  audio_bitrate_kbps?: number;
+  file_transfer_budget_kbps?: number;
+  effective_width?: number;
+  effective_height?: number;
+  effective_fps?: number;
+  effective_bitrate_kbps?: number;
+  degradation_policy?: DegradationPolicy | string;
   native_viewport_open: boolean;
   fit_mode: string;
   cas_sharpening: number;
@@ -131,6 +147,13 @@ export interface TelemetrySnapshot {
   rtt_ms?: number | null;
   rtt_baseline_ms?: number | null;
   rtt_p95_ms?: number | null;
+  app_rtt_ms?: number | null;
+  cwnd_bytes?: number;
+  bandwidth_estimate_kbps?: number | null;
+  degraded?: boolean;
+  low_bandwidth_mode?: boolean;
+  audio_paused?: boolean;
+  file_transfer_budget_kbps?: number | null;
   capture_fps: number;
   encode_fps: number;
   rx_fps?: number;
@@ -315,6 +338,7 @@ export interface AppConfig {
     width: number;
     height: number;
     fps: number;
+    initial_fps?: number;
     initial_bitrate_kbps: number;
     max_bitrate_kbps: number;
     adaptive_bitrate: boolean;
@@ -324,6 +348,7 @@ export interface AppConfig {
     gop_seconds: number;
     capture_queue_size: number;
     video_queue_size: number;
+    degradation_policy?: DegradationPolicy;
     relay_profile: {
       initial_width: number;
       initial_height: number;
@@ -432,6 +457,7 @@ export interface ConnectOptions {
   target_fps?: number | null;
   target_bitrate_kbps?: number | null;
   adaptive_bitrate?: boolean | null;
+  degradation_policy?: DegradationPolicy | string | null;
   cas_sharpening: number;
   headless_viewport: boolean;
 }

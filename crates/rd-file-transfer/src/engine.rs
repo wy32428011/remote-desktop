@@ -6,13 +6,59 @@ use serde::{Deserialize, Serialize};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
-use tokio::io::{AsyncRead, AsyncReadExt};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::limiter::TransferRateLimiter;
 use crate::sandbox::{make_part_path, resolve_safe_receive_path};
 
-pub const FILE_CHUNK_SIZE: usize = 64 * 1024; // 64 KiB fixed spec chunk size
+pub const FILE_CHUNK_SIZE: usize = 64 * 1024; // 64 KiB maximum chunk size
+pub const PROGRESS_THROTTLE_INTERVAL: Duration = Duration::from_millis(150);
+
+/// Throttles intermediate `TransferProgress` callbacks to prevent flooding Tauri/UI event channels,
+/// while always emitting the initial update and the final `completed` update.
+#[derive(Debug, Clone)]
+pub struct ProgressThrottler {
+    min_interval: Duration,
+    last_emit: Option<Instant>,
+}
+
+impl Default for ProgressThrottler {
+    fn default() -> Self {
+        Self::new(PROGRESS_THROTTLE_INTERVAL)
+    }
+}
+
+impl ProgressThrottler {
+    pub fn new(min_interval: Duration) -> Self {
+        Self {
+            min_interval,
+            last_emit: None,
+        }
+    }
+
+    pub fn should_emit(&mut self, completed: bool) -> bool {
+        self.should_emit_at(Instant::now(), completed)
+    }
+
+    pub fn should_emit_at(&mut self, now: Instant, completed: bool) -> bool {
+        if completed {
+            self.last_emit = Some(now);
+            return true;
+        }
+        match self.last_emit {
+            None => {
+                self.last_emit = Some(now);
+                true
+            }
+            Some(prev) if now.saturating_duration_since(prev) >= self.min_interval => {
+                self.last_emit = Some(now);
+                true
+            }
+            Some(_) => false,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TransferProgress {
@@ -152,11 +198,11 @@ pub fn prepare_incoming_receive(
     })
 }
 
-/// Sends file bytes starting at `start_offset` over a dedicated channel 6 uni stream in 64KiB chunks.
+/// Writes file bytes starting at `start_offset` to `writer` using dynamic budget-aware chunk sizing
+/// (4 KiB / 16 KiB / 64 KiB) and throttled progress callbacks (>= 150 ms or terminal completion).
 #[allow(clippy::too_many_arguments)]
-pub async fn send_file_stream<F>(
-    conn: &PeerConnection,
-    session_epoch: u32,
+pub async fn write_file_stream_to<W, F>(
+    writer: &mut W,
     source_path: &Path,
     transfer_id: u64,
     start_offset: u64,
@@ -166,6 +212,7 @@ pub async fn send_file_stream<F>(
     mut on_progress: F,
 ) -> Result<()>
 where
+    W: AsyncWrite + Unpin,
     F: FnMut(TransferProgress),
 {
     if start_offset > total_bytes {
@@ -182,22 +229,39 @@ where
     file.seek(SeekFrom::Start(start_offset))
         .map_err(|e| RdError::FileTransfer(format!("定位发送文件续传偏移失败: {e}")))?;
 
-    let mut send = conn
-        .open_channel_uni(ChannelId::FileTransfer, session_epoch)
-        .await?;
-    send.write_all(&transfer_id.to_be_bytes())
+    writer
+        .write_all(&transfer_id.to_be_bytes())
         .await
         .map_err(|e| RdError::Network(format!("写入文件传输 ID 失败: {e}")))?;
-    send.write_all(&start_offset.to_be_bytes())
+    writer
+        .write_all(&start_offset.to_be_bytes())
         .await
         .map_err(|e| RdError::Network(format!("写入文件起始偏移失败: {e}")))?;
 
     let mut sent_total = start_offset;
     let start_ts = Instant::now();
+    let mut throttler = ProgressThrottler::default();
     let mut buf = vec![0u8; FILE_CHUNK_SIZE];
 
+    if sent_total >= total_bytes {
+        on_progress(TransferProgress {
+            transfer_id,
+            file_name,
+            transferred_bytes: sent_total,
+            total_bytes,
+            rate_bytes_per_sec: 0,
+            completed: true,
+            resumed_from: start_offset,
+        });
+        return Ok(());
+    }
+
     while sent_total < total_bytes {
-        let to_read = ((total_bytes - sent_total) as usize).min(FILE_CHUNK_SIZE);
+        if cancel.load(Ordering::Relaxed) {
+            return Err(RdError::Cancelled("文件传输已取消".into()));
+        }
+        let dynamic_chunk = limiter.recommended_chunk_size().clamp(1024, FILE_CHUNK_SIZE);
+        let to_read = ((total_bytes - sent_total) as usize).min(dynamic_chunk);
         let n = file
             .read(&mut buf[..to_read])
             .map_err(|e| RdError::FileTransfer(format!("读取发送文件分块失败: {e}")))?;
@@ -206,23 +270,64 @@ where
         }
 
         limiter.wait_for_chunk(n, cancel).await?;
-        send.write_all(&buf[..n])
+        writer
+            .write_all(&buf[..n])
             .await
             .map_err(|e| RdError::Network(format!("发送文件分块失败: {e}")))?;
         sent_total += n as u64;
 
-        let elapsed = start_ts.elapsed().as_secs_f64().max(0.001);
-        let rate = ((sent_total - start_offset) as f64 / elapsed) as u64;
-        on_progress(TransferProgress {
-            transfer_id,
-            file_name: file_name.clone(),
-            transferred_bytes: sent_total,
-            total_bytes,
-            rate_bytes_per_sec: rate,
-            completed: sent_total >= total_bytes,
-            resumed_from: start_offset,
-        });
+        let completed = sent_total >= total_bytes;
+        if throttler.should_emit(completed) {
+            let elapsed = start_ts.elapsed().as_secs_f64().max(0.001);
+            let rate = ((sent_total - start_offset) as f64 / elapsed) as u64;
+            on_progress(TransferProgress {
+                transfer_id,
+                file_name: file_name.clone(),
+                transferred_bytes: sent_total,
+                total_bytes,
+                rate_bytes_per_sec: rate,
+                completed,
+                resumed_from: start_offset,
+            });
+        }
     }
+    Ok(())
+}
+
+/// Sends file bytes starting at `start_offset` over a dedicated channel 6 uni stream
+/// using dynamic budget-aware chunks (4 KiB on low bandwidth, up to 64 KiB on high bandwidth).
+#[allow(clippy::too_many_arguments)]
+pub async fn send_file_stream<F>(
+    conn: &PeerConnection,
+    session_epoch: u32,
+    source_path: &Path,
+    transfer_id: u64,
+    start_offset: u64,
+    total_bytes: u64,
+    limiter: &TransferRateLimiter,
+    cancel: &AtomicBool,
+    on_progress: F,
+) -> Result<()>
+where
+    F: FnMut(TransferProgress),
+{
+    if start_offset > total_bytes {
+        return Err(RdError::FileTransfer("续传偏移量超出文件总长度".into()));
+    }
+    let mut send = conn
+        .open_channel_uni(ChannelId::FileTransfer, session_epoch)
+        .await?;
+    write_file_stream_to(
+        &mut send,
+        source_path,
+        transfer_id,
+        start_offset,
+        total_bytes,
+        limiter,
+        cancel,
+        on_progress,
+    )
+    .await?;
 
     send.finish()
         .map_err(|e| RdError::Network(format!("结束文件发送流失败: {e}")))?;
@@ -280,6 +385,7 @@ where
     let mut received_total = plan.resume_offset;
     let start_ts = Instant::now();
     let mut last_persist = Instant::now();
+    let mut throttler = ProgressThrottler::default();
     let mut buf = vec![0u8; FILE_CHUNK_SIZE];
     let hash_hex = hex::encode(plan.expected_hash);
 
@@ -313,17 +419,19 @@ where
             .map_err(|e| RdError::FileTransfer(format!("写入 .rdpart 失败: {e}")))?;
         received_total += n as u64;
 
-        let elapsed = start_ts.elapsed().as_secs_f64().max(0.001);
-        let rate = ((received_total - plan.resume_offset) as f64 / elapsed) as u64;
-        on_progress(TransferProgress {
-            transfer_id: plan.transfer_id,
-            file_name: plan.file_name.clone(),
-            transferred_bytes: received_total,
-            total_bytes: plan.total_bytes,
-            rate_bytes_per_sec: rate,
-            completed: false,
-            resumed_from: plan.resume_offset,
-        });
+        if throttler.should_emit(false) {
+            let elapsed = start_ts.elapsed().as_secs_f64().max(0.001);
+            let rate = ((received_total - plan.resume_offset) as f64 / elapsed) as u64;
+            on_progress(TransferProgress {
+                transfer_id: plan.transfer_id,
+                file_name: plan.file_name.clone(),
+                transferred_bytes: received_total,
+                total_bytes: plan.total_bytes,
+                rate_bytes_per_sec: rate,
+                completed: false,
+                resumed_from: plan.resume_offset,
+            });
+        }
 
         if last_persist.elapsed().as_millis() >= 300 {
             last_persist = Instant::now();

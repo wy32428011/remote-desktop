@@ -321,12 +321,32 @@ async fn switch_display(
 #[tauri::command]
 fn set_quality_preset(
     state: State<'_, AppState>,
-    preset_id: String,
-    adaptive: bool,
+    preset_id: Option<String>,
+    preset: Option<String>,
+    adaptive: Option<bool>,
+    session_id: Option<String>,
 ) -> Result<(), String> {
+    let _ = session_id;
+    let resolved = preset_id
+        .or(preset)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "缺少画质预设标识 (preset_id / preset)".to_string())?;
     state
         .node
-        .set_quality_preset(&preset_id, adaptive)
+        .set_quality_preset(&resolved, adaptive.unwrap_or(true))
+        .map_err(map_err)
+}
+
+#[tauri::command]
+fn set_session_audio_enabled(
+    state: State<'_, AppState>,
+    enabled: bool,
+    session_id: Option<String>,
+) -> Result<(), String> {
+    let _ = session_id;
+    state
+        .node
+        .set_session_audio_enabled(enabled)
         .map_err(map_err)
 }
 
@@ -341,10 +361,11 @@ fn set_video_params(
     adaptive: bool,
     resolution_mode: Option<String>,
     quality_level: Option<String>,
+    degradation_policy: Option<String>,
 ) -> Result<(), String> {
     state
         .node
-        .set_video_params(
+        .set_video_params_with_policy(
             max_width,
             max_height,
             target_fps,
@@ -353,6 +374,7 @@ fn set_video_params(
             resolution_mode.as_deref(),
             quality_level.as_deref(),
             None,
+            degradation_policy.as_deref(),
         )
         .map_err(map_err)
 }
@@ -711,12 +733,21 @@ pub fn run() {
                 }
             });
 
-            // Event forwarder
+            // Event forwarder (recovers cleanly from broadcast::RecvError::Lagged instead of terminating)
             let app_ev = app.handle().clone();
             let mut rx = node.subscribe_events();
             tauri::async_runtime::spawn(async move {
-                while let Ok(ev) = rx.recv().await {
-                    let _ = app_ev.emit("session:event", ev);
+                loop {
+                    match rx.recv().await {
+                        Ok(ev) => {
+                            let _ = app_ev.emit("session:event", ev);
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                            warn!(skipped, "session:event broadcast receiver lagged; continuing");
+                            continue;
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
                 }
             });
 
@@ -768,6 +799,7 @@ pub fn run() {
             emergency_stop,
             switch_display,
             set_quality_preset,
+            set_session_audio_enabled,
             set_video_params,
             set_viewport_options,
             focus_native_viewport,

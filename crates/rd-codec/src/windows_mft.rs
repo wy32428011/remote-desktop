@@ -62,7 +62,10 @@ use windows::Win32::System::Variant::{VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0
 
 use crate::hlsl_csc::HlslBt709Converter;
 use crate::nv12::bgra_to_nv12_scaled;
-use crate::{EncodeRequest, EncodedFrame, EncoderConfig, VideoEncoder};
+use crate::{
+    EncodeRequest, EncodedFrame, EncoderConfig, VideoEncoder, LOW_BITRATE_CBR_THRESHOLD_KBPS,
+    MAX_VIDEO_BITRATE_KBPS, MIN_VIDEO_BITRATE_KBPS, STILL_REFINE_MIN_BITRATE_KBPS,
+};
 
 const MF_VIDEO_FORMAT_AV1_GUID: GUID = GUID::from_u128(0x31305641_0000_0010_8000_00aa00389b71);
 
@@ -371,6 +374,13 @@ impl CpuStagingFallback {
     }
 }
 
+struct PendingMftOutput {
+    data: Vec<u8>,
+    clean_point: bool,
+    capture_ts_us: u64,
+    still_refine: bool,
+}
+
 struct MftBackend {
     name: String,
     codec: VideoCodec,
@@ -383,7 +393,10 @@ struct MftBackend {
     mft_provides_samples: bool,
     output_buf_size: u32,
     sample_index: u64,
-    pending_outputs: VecDeque<(Vec<u8>, bool)>,
+    last_input_ts_us: Option<u64>,
+    current_pts_100ns: i64,
+    in_flight_meta: VecDeque<(u64, bool)>,
+    pending_outputs: VecDeque<PendingMftOutput>,
 }
 unsafe impl Send for MftBackend {}
 
@@ -400,6 +413,7 @@ pub struct MfVideoEncoder {
     mf_started: bool,
     allow_hw: bool,
     allow_d3d_zero_copy: bool,
+    still_refine_enabled: bool,
     consecutive_empty_outputs: u32,
     last_capture_ts_us: u64,
     last_was_still_refine: bool,
@@ -610,6 +624,19 @@ fn read_friendly_name(activate: &IMFActivate) -> String {
     "MediaFoundation Video MFT".to_string()
 }
 
+const MIN_VFR_FRAME_DURATION_US: u64 = 10_000;
+const MAX_VFR_FRAME_DURATION_US: u64 = 1_000_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MftRateControlParams {
+    bitrate_kbps: u32,
+    bitrate_bps: u32,
+    max_bps: u32,
+    vbv_buf_bytes: u32,
+    quality: u32,
+    use_strict_cbr: bool,
+}
+
 fn compute_encoder_quality(bitrate_bps: u32) -> u32 {
     let kbps = bitrate_bps / 1000;
     if kbps >= 22_000 {
@@ -619,36 +646,87 @@ fn compute_encoder_quality(bitrate_bps: u32) -> u32 {
     } else if kbps >= 6_000 {
         90
     } else if kbps >= 3_000 {
-        86
+        85
+    } else if kbps >= LOW_BITRATE_CBR_THRESHOLD_KBPS {
+        78
+    } else if kbps >= 800 {
+        68
+    } else if kbps >= 400 {
+        58
+    } else if kbps >= 200 {
+        48
     } else {
-        82
+        42
     }
 }
 
-fn apply_codec_api_settings(
-    api: &ICodecAPI,
-    fps: u32,
-    bitrate_bps: u32,
-    gop_seconds: u32,
-    low_latency: bool,
-    is_hw: bool,
-) {
-    let max_bps = if is_hw {
-        bitrate_bps
-            .saturating_mul(2)
-            .max(bitrate_bps.saturating_add(3_000_000))
-            .min(120_000_000)
+fn compute_rate_control_params(bitrate_kbps: u32, is_hw: bool) -> MftRateControlParams {
+    let clamped_kbps = bitrate_kbps.clamp(MIN_VIDEO_BITRATE_KBPS, MAX_VIDEO_BITRATE_KBPS);
+    let bitrate_bps = clamped_kbps.saturating_mul(1000);
+    let use_strict_cbr = !is_hw || clamped_kbps < LOW_BITRATE_CBR_THRESHOLD_KBPS;
+    let max_bps = if use_strict_cbr {
+        ((bitrate_bps as u64 * 11) / 10).min(120_000_000) as u32
     } else {
-        bitrate_bps
+        ((bitrate_bps as u64 * 5) / 4).min(120_000_000) as u32
     };
-    let vbv_buf_bytes = (bitrate_bps / 3).max(256_000);
-    let quality_vs_speed = if is_hw { 78 } else { 35 };
-    let quality_val = compute_encoder_quality(bitrate_bps);
-    let gop_frames = (fps * gop_seconds.clamp(1, 10)).max(30);
+    let vbv_buf_bytes = (bitrate_bps / 16).clamp(16_000, 512_000);
+    let quality = compute_encoder_quality(bitrate_bps);
+    MftRateControlParams {
+        bitrate_kbps: clamped_kbps,
+        bitrate_bps,
+        max_bps,
+        vbv_buf_bytes,
+        quality,
+        use_strict_cbr,
+    }
+}
+
+fn compute_still_refine_params(
+    bitrate_kbps: u32,
+    is_hw: bool,
+    still_refine_enabled: bool,
+) -> Option<MftRateControlParams> {
+    if !still_refine_enabled || bitrate_kbps < STILL_REFINE_MIN_BITRATE_KBPS {
+        return None;
+    }
+    let base = compute_rate_control_params(bitrate_kbps, is_hw);
+    let refine_mean = ((base.bitrate_bps as u64 * 115) / 100).min(80_000_000) as u32;
+    let refine_max = ((base.bitrate_bps as u64 * 125) / 100).min(120_000_000) as u32;
+    let refine_vbv = (refine_mean / 16).clamp(16_000, 512_000);
+    let refine_quality = (base.quality + 4).min(95);
+    Some(MftRateControlParams {
+        bitrate_kbps: refine_mean / 1000,
+        bitrate_bps: refine_mean,
+        max_bps: refine_max,
+        vbv_buf_bytes: refine_vbv,
+        quality: refine_quality,
+        use_strict_cbr: base.use_strict_cbr,
+    })
+}
+
+fn compute_vfr_sample_timing(
+    prev_capture_ts_us: Option<u64>,
+    capture_ts_us: u64,
+    target_fps: u32,
+    current_pts_100ns: i64,
+) -> (i64, i64, i64) {
+    let fallback_us = (1_000_000u64 / target_fps.clamp(1, 240) as u64)
+        .clamp(MIN_VFR_FRAME_DURATION_US, MAX_VFR_FRAME_DURATION_US);
+    let dur_us = match prev_capture_ts_us {
+        Some(prev) if capture_ts_us > prev => {
+            (capture_ts_us - prev).clamp(MIN_VFR_FRAME_DURATION_US, MAX_VFR_FRAME_DURATION_US)
+        }
+        _ => fallback_us,
+    };
+    let dur_100ns = (dur_us as i64).saturating_mul(10);
+    let ts_100ns = current_pts_100ns;
+    let next_pts_100ns = current_pts_100ns.saturating_add(dur_100ns);
+    (ts_100ns, dur_100ns, next_pts_100ns)
+}
+
+fn apply_rate_control_to_api(api: &ICodecAPI, rc: MftRateControlParams) {
     unsafe {
-        let _ = api.SetValue(&CODECAPI_AVLowLatencyMode, &variant_bool(low_latency));
-        let _ = api.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &variant_u32(quality_vs_speed));
-        let rc_ok = if is_hw {
+        let rc_ok = if !rc.use_strict_cbr {
             api.SetValue(
                 &CODECAPI_AVEncCommonRateControlMode,
                 &variant_u32(eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32),
@@ -663,10 +741,30 @@ fn apply_codec_api_settings(
                 &variant_u32(eAVEncCommonRateControlMode_CBR.0 as u32),
             );
         }
-        let _ = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &variant_u32(bitrate_bps));
-        let _ = api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &variant_u32(max_bps));
-        let _ = api.SetValue(&CODECAPI_AVEncCommonBufferSize, &variant_u32(vbv_buf_bytes));
-        let _ = api.SetValue(&CODECAPI_AVEncCommonQuality, &variant_u32(quality_val));
+        let _ = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &variant_u32(rc.bitrate_bps));
+        let _ = api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &variant_u32(rc.max_bps));
+        let _ = api.SetValue(&CODECAPI_AVEncCommonBufferSize, &variant_u32(rc.vbv_buf_bytes));
+        let _ = api.SetValue(&CODECAPI_AVEncCommonQuality, &variant_u32(rc.quality));
+    }
+}
+
+fn apply_codec_api_settings(
+    api: &ICodecAPI,
+    fps: u32,
+    bitrate_bps: u32,
+    gop_seconds: u32,
+    low_latency: bool,
+    is_hw: bool,
+) {
+    let rc = compute_rate_control_params(bitrate_bps / 1000, is_hw);
+    let quality_vs_speed = if is_hw { 78 } else { 35 };
+    let gop_frames = fps.saturating_mul(gop_seconds.clamp(1, 120)).max(30);
+    unsafe {
+        let _ = api.SetValue(&CODECAPI_AVLowLatencyMode, &variant_bool(low_latency));
+        let _ = api.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &variant_u32(quality_vs_speed));
+    }
+    apply_rate_control_to_api(api, rc);
+    unsafe {
         // B frames = 0 per spec section 6.5
         let _ = api.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &variant_u32(0));
         let _ = api.SetValue(&CODECAPI_AVEncMPVGOPSize, &variant_u32(gop_frames));
@@ -712,7 +810,8 @@ fn configure_mft_instance(
     let w = config.width & !1;
     let h = config.height & !1;
     let req_fps = config.target_fps.max(1);
-    let req_bitrate_bps = config.bitrate_kbps.max(200) * 1000;
+    let req_bitrate_bps =
+        config.bitrate_kbps.clamp(MIN_VIDEO_BITRATE_KBPS, MAX_VIDEO_BITRATE_KBPS) * 1000;
 
     let attrs = unsafe { transform.GetAttributes()? };
     let is_async = unsafe { attrs.GetUINT32(&MF_TRANSFORM_ASYNC).unwrap_or(0) } != 0;
@@ -865,6 +964,9 @@ fn configure_mft_instance(
         mft_provides_samples,
         output_buf_size,
         sample_index: 0,
+        last_input_ts_us: None,
+        current_pts_100ns: 0,
+        in_flight_meta: VecDeque::with_capacity(8),
         pending_outputs: VecDeque::new(),
     })
 }
@@ -1023,6 +1125,9 @@ impl MfVideoEncoder {
 
         let mut effective = config;
         effective.codec = backend.codec;
+        effective.bitrate_kbps = effective
+            .bitrate_kbps
+            .clamp(MIN_VIDEO_BITRATE_KBPS, MAX_VIDEO_BITRATE_KBPS);
         Ok(Self {
             config: effective,
             backend: Some(backend),
@@ -1036,6 +1141,7 @@ impl MfVideoEncoder {
             mf_started: true,
             allow_hw: config.allow_hardware,
             allow_d3d_zero_copy: true,
+            still_refine_enabled: true,
             consecutive_empty_outputs: 0,
             last_capture_ts_us: 0,
             last_was_still_refine: false,
@@ -1266,7 +1372,55 @@ impl MfVideoEncoder {
         Ok(None)
     }
 
-    fn process_sample(&mut self, sample: &IMFSample) -> anyhow::Result<Option<(Vec<u8>, bool)>> {
+    fn enqueue_decoded_output(&mut self, chunk: Vec<u8>, clean_point: bool) {
+        let fallback_ts = self.last_capture_ts_us;
+        let (capture_ts_us, still_refine) = self
+            .backend_mut()
+            .in_flight_meta
+            .pop_front()
+            .unwrap_or((fallback_ts, false));
+        self.backend_mut().pending_outputs.push_back(PendingMftOutput {
+            data: chunk,
+            clean_point,
+            capture_ts_us,
+            still_refine,
+        });
+    }
+
+    fn poll_pending_nonblocking(&mut self) -> anyhow::Result<()> {
+        if let Some(ev_gen) = self.backend().event_gen.clone() {
+            for _ in 0..8 {
+                match poll_event_no_wait(&ev_gen)? {
+                    Some((ev_type, _)) if ev_type == METransformNeedInput.0 as u32 => {
+                        self.backend_mut().need_input_count += 1;
+                    }
+                    Some((ev_type, _)) if ev_type == METransformHaveOutput.0 as u32 => {
+                        if let Some((chunk, cp)) = self.read_output_sample()? {
+                            if !chunk.is_empty() {
+                                self.enqueue_decoded_output(chunk, cp);
+                            }
+                        }
+                    }
+                    Some(_) => {}
+                    None => break,
+                }
+            }
+        } else {
+            while let Some((chunk, cp)) = self.read_output_sample()? {
+                if !chunk.is_empty() {
+                    self.enqueue_decoded_output(chunk, cp);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn process_sample(
+        &mut self,
+        sample: &IMFSample,
+        capture_ts_us: u64,
+        still_refine: bool,
+    ) -> anyhow::Result<Option<PendingMftOutput>> {
         if let Some(ev_gen) = self.backend().event_gen.clone() {
             if self.backend().need_input_count == 0 {
                 let wait_start = Instant::now();
@@ -1279,7 +1433,7 @@ impl MfVideoEncoder {
                         Some((ev_type, _)) if ev_type == METransformHaveOutput.0 as u32 => {
                             if let Some((chunk, cp)) = self.read_output_sample()? {
                                 if !chunk.is_empty() {
-                                    self.backend_mut().pending_outputs.push_back((chunk, cp));
+                                    self.enqueue_decoded_output(chunk, cp);
                                 }
                             }
                         }
@@ -1295,6 +1449,9 @@ impl MfVideoEncoder {
             }
             self.backend_mut().need_input_count -= 1;
             unsafe { self.backend().transform.ProcessInput(0, sample, 0)?; }
+            self.backend_mut()
+                .in_flight_meta
+                .push_back((capture_ts_us, still_refine));
 
             let output_wait_start = Instant::now();
             let overall_deadline = output_wait_start + Duration::from_millis(150);
@@ -1305,7 +1462,7 @@ impl MfVideoEncoder {
                     Some((ev_type, _)) if ev_type == METransformHaveOutput.0 as u32 => {
                         if let Some((chunk, cp)) = self.read_output_sample()? {
                             if !chunk.is_empty() {
-                                self.backend_mut().pending_outputs.push_back((chunk, cp));
+                                self.enqueue_decoded_output(chunk, cp);
                                 return Ok(self.backend_mut().pending_outputs.pop_front());
                             }
                         }
@@ -1338,9 +1495,12 @@ impl MfVideoEncoder {
             }
         } else {
             unsafe { self.backend().transform.ProcessInput(0, sample, 0)?; }
+            self.backend_mut()
+                .in_flight_meta
+                .push_back((capture_ts_us, still_refine));
             while let Some((chunk, cp)) = self.read_output_sample()? {
                 if !chunk.is_empty() {
-                    self.backend_mut().pending_outputs.push_back((chunk, cp));
+                    self.enqueue_decoded_output(chunk, cp);
                 }
             }
             Ok(self.backend_mut().pending_outputs.pop_front())
@@ -1409,34 +1569,23 @@ impl MfVideoEncoder {
         let dst_h = (self.config.height & !1).max(2);
         self.last_capture_ts_us = frame.timestamp_us;
 
+        let is_hw = self.is_hardware();
+        let refine_params = if req.still_refine {
+            compute_still_refine_params(self.config.bitrate_kbps, is_hw, self.still_refine_enabled)
+        } else {
+            None
+        };
+        let effective_still_refine = refine_params.is_some();
+
         if let Some(api) = self.backend().codec_api.clone() {
-            let bitrate_bps = self.config.bitrate_kbps.max(200) * 1000;
-            if req.still_refine {
-                // Temporarily boost BOTH MeanBitRate + MaxBitRate + Quality on the single static-screen
-                // refinement frame so NVENC/QSV drops QP and renders 1px text razor-sharp.
-                let refine_mean = ((bitrate_bps as u64 * 7) / 4)
-                    .max(bitrate_bps as u64 + 4_000_000)
-                    .min(80_000_000) as u32;
-                let refine_max = ((bitrate_bps as u64 * 5) / 2)
-                    .max(refine_mean as u64 + 4_000_000)
-                    .min(120_000_000) as u32;
-                unsafe {
-                    let _ = api.SetValue(&CODECAPI_AVEncCommonQuality, &variant_u32(98));
-                    let _ = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &variant_u32(refine_mean));
-                    let _ = api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &variant_u32(refine_max));
-                }
+            if let Some(refine_rc) = refine_params {
+                // Bounded proportional boost (<=1.25x within VBV) on static-screen refinement
+                // strictly gated above STILL_REFINE_MIN_BITRATE_KBPS so narrow links never spike.
+                apply_rate_control_to_api(&api, refine_rc);
                 self.last_was_still_refine = true;
             } else if self.last_was_still_refine {
-                let normal_max = bitrate_bps
-                    .saturating_mul(2)
-                    .max(bitrate_bps.saturating_add(3_000_000))
-                    .min(120_000_000);
-                let normal_q = compute_encoder_quality(bitrate_bps);
-                unsafe {
-                    let _ = api.SetValue(&CODECAPI_AVEncCommonQuality, &variant_u32(normal_q));
-                    let _ = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &variant_u32(bitrate_bps));
-                    let _ = api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &variant_u32(normal_max));
-                }
+                let normal_rc = compute_rate_control_params(self.config.bitrate_kbps, is_hw);
+                apply_rate_control_to_api(&api, normal_rc);
                 self.last_was_still_refine = false;
             }
             // Always honor force_keyframe even when still_refine is set, so static-screen IDR requests never get dropped.
@@ -1447,10 +1596,18 @@ impl MfVideoEncoder {
             }
         }
 
-        let fps = self.config.target_fps.max(1) as i64;
-        let dur_100ns = 10_000_000i64 / fps;
-        let ts_100ns = self.backend().sample_index as i64 * dur_100ns;
-        self.backend_mut().sample_index += 1;
+        let (ts_100ns, dur_100ns, next_pts_100ns) = compute_vfr_sample_timing(
+            self.backend().last_input_ts_us,
+            frame.timestamp_us,
+            self.config.target_fps,
+            self.backend().current_pts_100ns,
+        );
+        {
+            let backend = self.backend_mut();
+            backend.last_input_ts_us = Some(frame.timestamp_us);
+            backend.current_pts_100ns = next_pts_100ns;
+            backend.sample_index += 1;
+        }
 
         let sample = match &frame.surface {
             FrameSurface::GpuD3D11 { texture, device, context } => {
@@ -1605,15 +1762,17 @@ impl MfVideoEncoder {
             }
         };
 
-        let Some((raw_bytes, clean_point)) = self.process_sample(&sample)? else {
+        let Some(out) =
+            self.process_sample(&sample, frame.timestamp_us, effective_still_refine)?
+        else {
             return Ok(None);
         };
         Ok(Some(self.wrap_encoded(
-            &raw_bytes,
-            clean_point,
-            frame.timestamp_us,
+            &out.data,
+            out.clean_point,
+            out.capture_ts_us,
             start.elapsed().as_micros() as u32,
-            req.still_refine,
+            out.still_refine,
         )))
     }
 }
@@ -1640,27 +1799,37 @@ impl VideoEncoder for MfVideoEncoder {
     }
 
     fn set_bitrate(&mut self, bitrate_kbps: u32) -> Result<()> {
-        self.config.bitrate_kbps = bitrate_kbps;
-        let bitrate_bps = bitrate_kbps.max(200) * 1000;
-        let max_bps = bitrate_bps
-            .saturating_mul(2)
-            .max(bitrate_bps.saturating_add(3_000_000))
-            .min(120_000_000);
-        let vbv = (bitrate_bps / 3).max(256_000);
-        let quality = compute_encoder_quality(bitrate_bps);
+        let is_hw = self.is_hardware();
+        let rc = compute_rate_control_params(bitrate_kbps, is_hw);
+        self.config.bitrate_kbps = rc.bitrate_kbps;
         if let Some(api) = self.backend().codec_api.clone() {
-            unsafe {
-                let _ = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &variant_u32(bitrate_bps));
-                let _ = api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &variant_u32(max_bps));
-                let _ = api.SetValue(&CODECAPI_AVEncCommonBufferSize, &variant_u32(vbv));
-                let _ = api.SetValue(&CODECAPI_AVEncCommonQuality, &variant_u32(quality));
-            }
+            apply_rate_control_to_api(&api, rc);
         }
         self.last_was_still_refine = false;
         Ok(())
     }
 
-    fn reconfigure(&mut self, config: EncoderConfig) -> Result<()> {
+    fn set_still_refine_enabled(&mut self, enabled: bool) {
+        self.still_refine_enabled = enabled;
+        if !enabled && self.last_was_still_refine {
+            let is_hw = self.is_hardware();
+            let rc = compute_rate_control_params(self.config.bitrate_kbps, is_hw);
+            if let Some(api) = self.backend().codec_api.clone() {
+                apply_rate_control_to_api(&api, rc);
+            }
+            self.last_was_still_refine = false;
+        }
+    }
+
+    fn still_refine_enabled(&self) -> bool {
+        self.still_refine_enabled
+    }
+
+    fn reconfigure(&mut self, mut config: EncoderConfig) -> Result<()> {
+        config.bitrate_kbps = config
+            .bitrate_kbps
+            .clamp(MIN_VIDEO_BITRATE_KBPS, MAX_VIDEO_BITRATE_KBPS);
+        config.target_fps = config.target_fps.max(1);
         if config == self.config {
             return Ok(());
         }
@@ -1673,6 +1842,7 @@ impl VideoEncoder for MfVideoEncoder {
             None
         };
         self.config = config;
+        self.last_was_still_refine = false;
         self.hlsl_converter = None;
         self.gpu_converter = None;
         self.cpu_bgra_upload = None;
@@ -1719,9 +1889,17 @@ impl VideoEncoder for MfVideoEncoder {
     }
 
     fn drain_pending(&mut self) -> Result<Option<EncodedFrame>> {
-        if let Some((raw, clean_point)) = self.backend_mut().pending_outputs.pop_front() {
-            let ts = self.last_capture_ts_us;
-            return Ok(Some(self.wrap_encoded(&raw, clean_point, ts, 0, false)));
+        if self.backend().pending_outputs.is_empty() {
+            let _ = self.poll_pending_nonblocking();
+        }
+        if let Some(out) = self.backend_mut().pending_outputs.pop_front() {
+            return Ok(Some(self.wrap_encoded(
+                &out.data,
+                out.clean_point,
+                out.capture_ts_us,
+                0,
+                out.still_refine,
+            )));
         }
         Ok(None)
     }
@@ -1885,5 +2063,131 @@ mod tests {
         }
         assert!(phase3_ok, "Phase 3 recreated GPU D3D11 device after unlock should encode cleanly");
         dxgi2.stop();
+    }
+
+    #[test]
+    fn low_bitrate_rate_control_enforces_strict_cbr_tight_vbv_and_no_additive_spike() {
+        // Below 80 kbps clamps to 80 kbps
+        let rc_floor = compute_rate_control_params(50, true);
+        assert_eq!(rc_floor.bitrate_kbps, MIN_VIDEO_BITRATE_KBPS);
+        assert_eq!(rc_floor.bitrate_bps, 80_000);
+        assert!(rc_floor.use_strict_cbr);
+        assert_eq!(rc_floor.max_bps, 88_000);
+        assert_eq!(rc_floor.vbv_buf_bytes, 16_000);
+        assert!((40..=70).contains(&rc_floor.quality));
+
+        // 300 kbps HW & SW must both use strict CBR with 1.1x max and tight VBV (never +3 Mbps / 256 KB)
+        for is_hw in [true, false] {
+            let rc = compute_rate_control_params(300, is_hw);
+            assert!(rc.use_strict_cbr);
+            assert_eq!(rc.bitrate_bps, 300_000);
+            assert_eq!(rc.max_bps, 330_000);
+            assert_eq!(rc.vbv_buf_bytes, 18_750);
+            assert!((40..=70).contains(&rc.quality));
+        }
+
+        // 1499 kbps still strict CBR; 1500 kbps HW switches to PeakConstrainedVBR with <=1.25x cap
+        let rc_1499 = compute_rate_control_params(1_499, true);
+        assert!(rc_1499.use_strict_cbr);
+        assert!((40..=70).contains(&rc_1499.quality));
+
+        let rc_4000_hw = compute_rate_control_params(4_000, true);
+        assert!(!rc_4000_hw.use_strict_cbr);
+        assert_eq!(rc_4000_hw.max_bps, 5_000_000);
+        assert_eq!(rc_4000_hw.vbv_buf_bytes, 250_000);
+
+        let rc_4000_sw = compute_rate_control_params(4_000, false);
+        assert!(rc_4000_sw.use_strict_cbr);
+        assert_eq!(rc_4000_sw.max_bps, 4_400_000);
+
+        // Default GOP must be 30s
+        let cfg = EncoderConfig::new(VideoCodec::H264, 640, 360, 10, 150);
+        assert_eq!(cfg.gop_seconds, 30);
+        assert_eq!(cfg.bitrate_kbps, 150);
+    }
+
+    #[test]
+    fn still_refine_disabled_below_threshold_and_bounded_above() {
+        assert!(compute_still_refine_params(300, true, true).is_none());
+        assert!(compute_still_refine_params(2_499, true, true).is_none());
+        assert!(compute_still_refine_params(6_000, true, false).is_none());
+
+        let high = compute_still_refine_params(4_000, true, true).expect("allowed at 4000kbps");
+        assert!(high.bitrate_bps <= 4_000_000 * 5 / 4);
+        assert!(high.max_bps <= 4_000_000 * 5 / 4);
+        assert!(high.vbv_buf_bytes <= 512_000);
+    }
+
+    #[test]
+    fn vfr_sample_timing_clamps_real_deltas_and_preserves_monotonic_pts() {
+        let (ts0, dur0, pts1) = compute_vfr_sample_timing(None, 1_000_000, 10, 0);
+        assert_eq!(ts0, 0);
+        assert_eq!(dur0, 1_000_000); // 100ms at 10fps in 100ns units
+        assert_eq!(pts1, 1_000_000);
+
+        // 250ms real delta -> 250ms (2_500_000 100ns)
+        let (ts1, dur1, pts2) = compute_vfr_sample_timing(Some(1_000_000), 1_250_000, 60, pts1);
+        assert_eq!(ts1, 1_000_000);
+        assert_eq!(dur1, 2_500_000);
+        assert_eq!(pts2, 3_500_000);
+
+        // Very short delta (2ms) clamps to 10ms (100_000 100ns)
+        let (ts2, dur2, pts3) = compute_vfr_sample_timing(Some(1_250_000), 1_252_000, 60, pts2);
+        assert_eq!(ts2, pts2);
+        assert_eq!(dur2, 100_000);
+
+        // Huge static pause (5s) clamps to 1000ms (10_000_000 100ns)
+        let (ts3, dur3, pts4) = compute_vfr_sample_timing(Some(1_252_000), 6_252_000, 60, pts3);
+        assert_eq!(ts3, pts3);
+        assert_eq!(dur3, 10_000_000);
+
+        // Non-monotonic / repeated timestamp falls back to target_fps duration while keeping PTS monotonic
+        let (ts4, dur4, pts5) = compute_vfr_sample_timing(Some(6_252_000), 6_252_000, 20, pts4);
+        assert_eq!(ts4, pts4);
+        assert_eq!(dur4, 500_000); // 50ms at 20fps
+        assert!(pts5 > ts4);
+    }
+
+    #[test]
+    fn low_bitrate_150kbps_encode_suppresses_still_refine_and_honors_set_bitrate() {
+        let mut cap = create_capture_backend("synthetic", None).unwrap();
+        cap.initialize().unwrap();
+        let cfg = EncoderConfig::new(VideoCodec::H264, 640, 360, 10, 150);
+        let mut enc = MfVideoEncoder::new(cfg).expect("low-bitrate H264 encoder init");
+
+        let mut got_kf = false;
+        let mut saw_still_flag = false;
+        for i in 0..12 {
+            let mut f = cap.capture_frame().unwrap().unwrap();
+            f.timestamp_us = (i as u64 + 1) * 100_000; // 10fps VFR timestamps
+            if i == 6 {
+                enc.set_bitrate(100).expect("set_bitrate(100)");
+                assert_eq!(enc.config().bitrate_kbps, 100);
+            }
+            if let Some(pkt) = enc
+                .encode_ex(
+                    &f,
+                    EncodeRequest {
+                        force_keyframe: i == 0,
+                        still_refine: i == 5,
+                    },
+                )
+                .unwrap()
+            {
+                if pkt.is_keyframe {
+                    got_kf = true;
+                }
+                if (pkt.flags & VIDEO_FLAG_STILL_REFINE) != 0 {
+                    saw_still_flag = true;
+                }
+            }
+        }
+        assert!(got_kf, "150kbps low-bitrate encoder must produce keyframe");
+        assert!(
+            !saw_still_flag,
+            "still_refine must be suppressed below STILL_REFINE_MIN_BITRATE_KBPS"
+        );
+        // Draining any pending outputs must not error
+        while enc.drain_pending().unwrap().is_some() {}
     }
 }
