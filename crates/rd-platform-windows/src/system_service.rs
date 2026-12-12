@@ -150,13 +150,65 @@ pub fn extract_exe_from_service_cmdline(cmdline: &str) -> String {
         .to_string()
 }
 
+/// Selects the target interactive Windows session ID (never Session 0) for `--session-helper`.
+///
+/// `enumerated` contains `(session_id, wts_connect_state)` pairs where `0 == WTSActive`
+/// and `1 == WTSConnected`.
+///
+/// Priority:
+/// 1. Any non-zero session currently in `WTSActive (0)` ( preferring `console_sid` if multiple match).
+/// 2. `console_sid` when valid (`!= 0 && != u32::MAX`) and not known to be down/listening.
+/// 3. Any non-zero session in `WTSConnected (1)` (e.g. freshly created Winlogon greeting session).
+pub fn select_target_session_id(console_sid: u32, enumerated: &[(u32, i32)]) -> Option<u32> {
+    const WTS_ACTIVE: i32 = 0;
+    const WTS_CONNECTED: i32 = 1;
+    const WTS_LISTEN: i32 = 6;
+    const WTS_DOWN: i32 = 8;
+    const WTS_INIT: i32 = 9;
+
+    let valid_console = console_sid != 0 && console_sid != u32::MAX;
+
+    if valid_console
+        && enumerated
+            .iter()
+            .any(|&(sid, st)| sid == console_sid && st == WTS_ACTIVE)
+    {
+        return Some(console_sid);
+    }
+
+    if let Some(&(active_sid, _)) = enumerated
+        .iter()
+        .find(|&&(sid, st)| sid != 0 && sid != u32::MAX && st == WTS_ACTIVE)
+    {
+        return Some(active_sid);
+    }
+
+    if valid_console {
+        let unusable = enumerated.iter().any(|&(sid, st)| {
+            sid == console_sid && matches!(st, WTS_LISTEN | WTS_DOWN | WTS_INIT)
+        });
+        if !unusable {
+            return Some(console_sid);
+        }
+    }
+
+    if let Some(&(connected_sid, _)) = enumerated
+        .iter()
+        .find(|&&(sid, st)| sid != 0 && sid != u32::MAX && st == WTS_CONNECTED)
+    {
+        return Some(connected_sid);
+    }
+
+    None
+}
+
 #[cfg(target_os = "windows")]
 mod win_impl {
     use super::*;
     use std::ffi::c_void;
     use std::mem::size_of;
     use std::path::Path;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
     use std::sync::Mutex as StdMutex;
     use std::time::{Duration, Instant};
     use tracing::{debug, info, warn};
@@ -184,6 +236,11 @@ mod win_impl {
         FILE_FLAG_OVERLAPPED, FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
     };
     use windows::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
+    use windows::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
     use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
     use windows::Win32::System::Memory::{
         CreateFileMappingW, MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, FILE_MAP_READ,
@@ -200,7 +257,8 @@ mod win_impl {
         REG_VALUE_TYPE,
     };
     use windows::Win32::System::RemoteDesktop::{
-        ProcessIdToSessionId, WTSGetActiveConsoleSessionId,
+        ProcessIdToSessionId, WTSEnumerateSessionsW, WTSFreeMemory, WTSGetActiveConsoleSessionId,
+        WTS_CURRENT_SERVER_HANDLE, WTS_SESSION_INFOW,
     };
     use windows::Win32::System::Services::{
         ChangeServiceConfig2W, ChangeServiceConfigW, CloseServiceHandle, ControlService,
@@ -287,6 +345,7 @@ mod win_impl {
 
     struct OwnedHandle(HANDLE);
     unsafe impl Send for OwnedHandle {}
+    unsafe impl Sync for OwnedHandle {}
     impl OwnedHandle {
         fn new(h: HANDLE) -> Option<Self> {
             if h.is_invalid() || h.0.is_null() {
@@ -853,15 +912,15 @@ mod win_impl {
     {
         let expected_exe_norm = normalize_windows_exe_path(&current_exe_validated()?);
         let my_session_id = current_session_id();
-        let stop_ev = OwnedHandle(
+        let stop_ev = Arc::new(OwnedHandle(
             unsafe { CreateEventW(None, true, false, PCWSTR::null()) }
                 .map_err(|e| anyhow!("CreateEventW(stop) 失败: {e}"))?,
-        );
-        let stop_ev_raw = stop_ev.raw().0 as usize;
+        ));
 
         // Watch stop flag & parent service PID so the helper never lingers as an orphan.
         let stop_watcher = Arc::clone(&stop);
-        let _watchdog = std::thread::Builder::new()
+        let stop_ev_watchdog = Arc::clone(&stop_ev);
+        let watchdog = std::thread::Builder::new()
             .name("rd-helper-watchdog".into())
             .spawn(move || {
                 let parent_handle = parent_pid.and_then(|ppid| {
@@ -882,9 +941,10 @@ mod win_impl {
                     }
                 }
                 unsafe {
-                    let _ = SetEvent(HANDLE(stop_ev_raw as *mut c_void));
+                    let _ = SetEvent(stop_ev_watchdog.raw());
                 }
-            });
+            })
+            .ok();
 
         // Pipe DACL: Full Access for SYSTEM + Administrators, Read/Write for Interactive Users (IU).
         // `PIPE_REJECT_REMOTE_CLIENTS` blocks all remote SMB access at the kernel boundary.
@@ -1029,6 +1089,7 @@ mod win_impl {
             let active_c = Arc::clone(&active_clients);
             let factory_c = Arc::clone(&factory);
             let stop_c = Arc::clone(&stop);
+            let conn_stop_ev = Arc::clone(&stop_ev);
             let _ = std::thread::Builder::new()
                 .name(format!("rd-helper-conn-{client_pid}"))
                 .spawn(move || {
@@ -1040,13 +1101,12 @@ mod win_impl {
                             return;
                         }
                     };
-                    let conn_stop_ev = HANDLE(stop_ev_raw as *mut c_void);
                     let mut handler = (factory_c)(id);
                     while !stop_c.load(Ordering::Relaxed) {
                         let req: HelperRequest = match read_framed_json(
                             _client_pipe.raw(),
                             io_ev.raw(),
-                            conn_stop_ev,
+                            conn_stop_ev.raw(),
                             60_000,
                         ) {
                             Ok(r) => r,
@@ -1057,7 +1117,7 @@ mod win_impl {
                             _client_pipe.raw(),
                             &resp,
                             io_ev.raw(),
-                            conn_stop_ev,
+                            conn_stop_ev.raw(),
                             5_000,
                         )
                         .is_err()
@@ -1074,6 +1134,18 @@ mod win_impl {
                     }
                     active_c.fetch_sub(1, Ordering::Relaxed);
                 });
+        }
+
+        stop.store(true, Ordering::Release);
+        unsafe {
+            let _ = SetEvent(stop_ev.raw());
+        }
+        if let Some(w) = watchdog {
+            let _ = w.join();
+        }
+        let drain_deadline = Instant::now() + Duration::from_millis(1500);
+        while active_clients.load(Ordering::Relaxed) > 0 && Instant::now() < drain_deadline {
+            std::thread::sleep(Duration::from_millis(20));
         }
 
         Ok(())
@@ -1153,41 +1225,65 @@ mod win_impl {
     }
 
     /// Requests the Session 0 `LocalSystem` Windows Service to execute `SendSAS(FALSE)` (Ctrl+Alt+Del).
+    /// Uses overlapped Named Pipe I/O with strict bounded timeouts so a busy or stopping service never deadlocks.
     pub fn request_service_send_sas() -> Result<()> {
         let pipe_w = to_wide_null(SAS_PIPE_NAME);
-        let handle = unsafe {
-            CreateFileW(
-                PCWSTR(pipe_w.as_ptr()),
-                (GENERIC_READ | GENERIC_WRITE).0,
-                FILE_SHARE_NONE,
-                None,
-                OPEN_EXISTING,
-                FILE_FLAGS_AND_ATTRIBUTES(0),
-                None,
-            )
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        let pipe_handle = loop {
+            let res = unsafe {
+                CreateFileW(
+                    PCWSTR(pipe_w.as_ptr()),
+                    (GENERIC_READ | GENERIC_WRITE).0,
+                    FILE_SHARE_NONE,
+                    None,
+                    OPEN_EXISTING,
+                    FILE_FLAG_OVERLAPPED,
+                    None,
+                )
+            };
+            match res {
+                Ok(h) if !h.is_invalid() => break Some(OwnedHandle(h)),
+                _ => {
+                    let err = unsafe { GetLastError() };
+                    if err == ERROR_PIPE_BUSY {
+                        let rem = deadline
+                            .saturating_duration_since(Instant::now())
+                            .as_millis()
+                            .min(200) as u32;
+                        if rem > 0 {
+                            let _ = unsafe { WaitNamedPipeW(PCWSTR(pipe_w.as_ptr()), rem) };
+                            continue;
+                        }
+                    }
+                    break None;
+                }
+            }
         };
-        match handle {
-            Ok(h) if !h.is_invalid() => {
-                let guard = OwnedHandle(h);
-                let mut written = 0u32;
-                let req = [1u8];
-                unsafe {
-                    WriteFile(guard.raw(), Some(&req), Some(&mut written), None)
-                        .map_err(|e| anyhow!("发送 SAS 指令失败: {e}"))?;
-                }
-                let mut ack = [0u8; 1];
-                let mut read = 0u32;
-                let _ = unsafe { ReadFile(guard.raw(), Some(&mut ack), Some(&mut read), None) };
-                if read == 1 && ack[0] == 1 {
-                    Ok(())
-                } else {
-                    Err(anyhow!("Session 0 服务执行 SendSAS 失败"))
-                }
+
+        if let Some(guard) = pipe_handle {
+            let io_ev = OwnedHandle(
+                unsafe { CreateEventW(None, true, false, PCWSTR::null()) }
+                    .map_err(|e| anyhow!("CreateEventW(sas_io) 失败: {e}"))?,
+            );
+            let stop_ev = OwnedHandle(
+                unsafe { CreateEventW(None, true, false, PCWSTR::null()) }
+                    .map_err(|e| anyhow!("CreateEventW(sas_stop) 失败: {e}"))?,
+            );
+            let req = [1u8];
+            write_all_overlapped(guard.raw(), &req, io_ev.raw(), stop_ev.raw(), 2000)
+                .context("发送 SAS 指令超时或失败")?;
+            let mut ack = [0u8; 1];
+            read_exact_overlapped(guard.raw(), &mut ack, io_ev.raw(), stop_ev.raw(), 2500)
+                .context("等待 Session 0 SAS 响应超时")?;
+            let _ = FILE_FLAGS_AND_ATTRIBUTES(0);
+            if ack[0] == 1 {
+                Ok(())
+            } else {
+                Err(anyhow!("Session 0 服务执行 SendSAS 失败"))
             }
-            _ => {
-                // Fallback: try direct SendSAS(FALSE) if running directly as SYSTEM
-                invoke_send_sas_direct(false)
-            }
+        } else {
+            // Fallback: try direct SendSAS(FALSE) if running directly as SYSTEM
+            invoke_send_sas_direct(false)
         }
     }
 
@@ -1591,6 +1687,50 @@ mod win_impl {
     unsafe impl Send for ServiceRuntimeState {}
 
     static SERVICE_STATE: StdMutex<Option<ServiceRuntimeState>> = StdMutex::new(None);
+    static LAST_SESSION_CHANGE_EVENT: AtomicU32 = AtomicU32::new(0);
+
+    fn create_kill_on_close_job() -> Option<OwnedHandle> {
+        unsafe {
+            let job = CreateJobObjectW(None, PCWSTR::null()).ok()?;
+            let guard = OwnedHandle::new(job)?;
+            let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            SetInformationJobObject(
+                guard.raw(),
+                JobObjectExtendedLimitInformation,
+                &info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION as *const c_void,
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+            .ok()?;
+            Some(guard)
+        }
+    }
+
+    fn resolve_active_interactive_session_id() -> Option<u32> {
+        let console_sid = unsafe { WTSGetActiveConsoleSessionId() };
+        let mut enumerated = Vec::new();
+        unsafe {
+            let mut p_info: *mut WTS_SESSION_INFOW = std::ptr::null_mut();
+            let mut count: u32 = 0;
+            if WTSEnumerateSessionsW(
+                Some(WTS_CURRENT_SERVER_HANDLE),
+                0,
+                1,
+                &mut p_info,
+                &mut count,
+            )
+            .is_ok()
+                && !p_info.is_null()
+            {
+                let slice = std::slice::from_raw_parts(p_info, count as usize);
+                for item in slice {
+                    enumerated.push((item.SessionId, item.State.0));
+                }
+                WTSFreeMemory(p_info as *mut c_void);
+            }
+        }
+        select_target_session_id(console_sid, &enumerated)
+    }
 
     fn report_service_status(handle: SERVICE_STATUS_HANDLE, current_state: u32, wait_hint_ms: u32) {
         let accepted = if current_state == SERVICE_START_PENDING.0 {
@@ -1616,7 +1756,7 @@ mod win_impl {
 
     unsafe extern "system" fn service_ctrl_handler(
         control: u32,
-        _event_type: u32,
+        event_type: u32,
         _event_data: *mut c_void,
         _context: *mut c_void,
     ) -> u32 {
@@ -1631,6 +1771,7 @@ mod win_impl {
                 0
             }
             SERVICE_CONTROL_SESSIONCHANGE => {
+                LAST_SESSION_CHANGE_EVENT.store(event_type, Ordering::Release);
                 if let Ok(guard) = SERVICE_STATE.lock() {
                     if let Some(st) = guard.as_ref() {
                         let _ = SetEvent(HANDLE(st.session_change_event as *mut c_void));
@@ -1732,7 +1873,7 @@ mod win_impl {
         Ok(OwnedHandle(pi.hProcess))
     }
 
-    fn run_sas_pipe_loop(stop_ev_raw: usize, stop_flag: Arc<AtomicBool>) {
+    fn run_sas_pipe_loop(stop_ev: Arc<OwnedHandle>, stop_flag: Arc<AtomicBool>) {
         // Strictly LocalSystem-only DACL so only our own SYSTEM session helper can trigger SendSAS.
         let Ok(sd) = SecurityDescriptorGuard::from_sddl("D:(A;;GA;;;SY)") else {
             return;
@@ -1742,8 +1883,10 @@ mod win_impl {
         else {
             return;
         };
+        let expected_exe_norm = current_exe_validated()
+            .map(|p| normalize_windows_exe_path(&p))
+            .unwrap_or_default();
         let pipe_w = to_wide_null(SAS_PIPE_NAME);
-        let stop_ev = HANDLE(stop_ev_raw as *mut c_void);
 
         while !stop_flag.load(Ordering::Relaxed) {
             let sa = sd.as_attributes();
@@ -1778,7 +1921,7 @@ mod win_impl {
                     if err == ERROR_PIPE_CONNECTED {
                         true
                     } else if err == ERROR_IO_PENDING {
-                        let handles = [conn_ev.raw(), stop_ev];
+                        let handles = [conn_ev.raw(), stop_ev.raw()];
                         let w = unsafe { WaitForMultipleObjects(&handles, false, u32::MAX) };
                         if w == WAIT_OBJECT_0 {
                             let mut dummy = 0u32;
@@ -1796,9 +1939,34 @@ mod win_impl {
                 continue;
             }
 
+            // Verify caller process matches our own executable binary before executing SendSAS.
+            let mut caller_authorized = false;
+            let mut client_pid = 0u32;
+            if unsafe { GetNamedPipeClientProcessId(pipe_guard.raw(), &mut client_pid) }.is_ok()
+                && client_pid != 0
+            {
+                if let Ok((client_exe, _)) = query_process_exe_and_sid(client_pid) {
+                    caller_authorized = !expected_exe_norm.is_empty()
+                        && normalize_windows_exe_path(&client_exe) == expected_exe_norm;
+                }
+            }
+            if !caller_authorized {
+                warn!(client_pid, "rejected unauthorized client on SAS pipe");
+                unsafe {
+                    let _ = DisconnectNamedPipe(pipe_guard.raw());
+                }
+                continue;
+            }
+
             let mut req = [0u8; 1];
-            if read_exact_overlapped(pipe_guard.raw(), &mut req, conn_ev.raw(), stop_ev, 1000)
-                .is_ok()
+            if read_exact_overlapped(
+                pipe_guard.raw(),
+                &mut req,
+                conn_ev.raw(),
+                stop_ev.raw(),
+                1000,
+            )
+            .is_ok()
                 && req[0] == 1
             {
                 let ok = invoke_send_sas_direct(false).is_ok();
@@ -1807,7 +1975,7 @@ mod win_impl {
                     pipe_guard.raw(),
                     &resp,
                     conn_ev.raw(),
-                    stop_ev,
+                    stop_ev.raw(),
                     1000,
                 );
                 unsafe {
@@ -1816,6 +1984,15 @@ mod win_impl {
             }
             unsafe {
                 let _ = DisconnectNamedPipe(pipe_guard.raw());
+            }
+        }
+    }
+
+    fn terminate_and_reap_child(child_proc: OwnedHandle) {
+        unsafe {
+            if WaitForSingleObject(child_proc.raw(), 0) != WAIT_OBJECT_0 {
+                let _ = TerminateProcess(child_proc.raw(), 0);
+                let _ = WaitForSingleObject(child_proc.raw(), 2500);
             }
         }
     }
@@ -1832,7 +2009,10 @@ mod win_impl {
 
         report_service_status(status_handle, SERVICE_START_PENDING.0, 3000);
 
-        let Ok(stop_ev) = CreateEventW(None, true, false, PCWSTR::null()).map(OwnedHandle) else {
+        let Ok(stop_ev) = CreateEventW(None, true, false, PCWSTR::null())
+            .map(OwnedHandle)
+            .map(Arc::new)
+        else {
             report_service_status(status_handle, SERVICE_STOPPED.0, 0);
             return;
         };
@@ -1852,59 +2032,97 @@ mod win_impl {
         }
 
         ensure_software_sas_policy();
+        let child_job = create_kill_on_close_job();
         let stop_flag = Arc::new(AtomicBool::new(false));
         let sas_stop = Arc::clone(&stop_flag);
+        let sas_stop_ev = Arc::clone(&stop_ev);
         let sas_thread = std::thread::Builder::new()
             .name("rd-svc-sas".into())
-            .spawn(move || run_sas_pipe_loop(stop_ev_raw, sas_stop))
+            .spawn(move || run_sas_pipe_loop(sas_stop_ev, sas_stop))
             .ok();
 
         report_service_status(status_handle, SERVICE_RUNNING.0, 0);
 
-        let mut active_child: Option<(u32, OwnedHandle)> = None;
+        let mut active_child: Option<(u32, OwnedHandle, Instant)> = None;
+        let mut consecutive_failures: u32 = 0;
 
         loop {
             if WaitForSingleObject(stop_ev.raw(), 0) == WAIT_OBJECT_0 {
                 break;
             }
 
-            let console_sid = WTSGetActiveConsoleSessionId();
-            let valid_sid = console_sid != u32::MAX && console_sid != 0;
+            let session_evt = LAST_SESSION_CHANGE_EVENT.swap(0, Ordering::AcqRel);
+            if session_evt != 0 {
+                debug!(
+                    wts_event = session_evt,
+                    "Session 0 service received SERVICE_CONTROL_SESSIONCHANGE"
+                );
+            }
 
-            // Check if current child exited or console session changed.
-            let need_respawn = match &active_child {
-                None => valid_sid,
-                Some((child_sid, child_proc)) => {
+            let target_sid = resolve_active_interactive_session_id();
+
+            // Check if current child exited or target interactive session changed (boot login screen, logoff, RDP switch).
+            let need_respawn = match (&active_child, target_sid) {
+                (None, Some(_)) => true,
+                (None, None) => false,
+                (Some((_, child_proc, spawned_at)), Some(desired_sid)) => {
                     let exited = WaitForSingleObject(child_proc.raw(), 0) == WAIT_OBJECT_0;
-                    exited || !valid_sid || *child_sid != console_sid
+                    if !exited && spawned_at.elapsed() >= Duration::from_secs(3) {
+                        consecutive_failures = 0;
+                    }
+                    exited || active_child.as_ref().is_some_and(|(sid, _, _)| *sid != desired_sid)
                 }
+                (Some(_), None) => true,
             };
 
             if need_respawn {
-                if let Some((_, old_proc)) = active_child.take() {
-                    if WaitForSingleObject(old_proc.raw(), 0) != WAIT_OBJECT_0 {
-                        let _ = TerminateProcess(old_proc.raw(), 0);
-                        let _ = WaitForSingleObject(old_proc.raw(), 2000);
-                    }
+                if let Some((old_sid, old_proc, _)) = active_child.take() {
+                    info!(
+                        old_session = old_sid,
+                        next_session = ?target_sid,
+                        "reaping previous session helper before session transition/respawn"
+                    );
+                    terminate_and_reap_child(old_proc);
                 }
-                if valid_sid {
-                    match spawn_session_helper_in_session(console_sid) {
+
+                if let Some(sid) = target_sid {
+                    match spawn_session_helper_in_session(sid) {
                         Ok(proc_h) => {
-                            active_child = Some((console_sid, proc_h));
+                            if let Some(ref job) = child_job {
+                                let _ = AssignProcessToJobObject(job.raw(), proc_h.raw());
+                            }
+                            info!(session = sid, "spawned SYSTEM session helper in active session");
+                            active_child = Some((sid, proc_h, Instant::now()));
                         }
                         Err(e) => {
-                            debug!(error = %e, session = console_sid, "failed to spawn session helper");
+                            consecutive_failures = consecutive_failures.saturating_add(1);
+                            if consecutive_failures <= 3 || consecutive_failures.is_multiple_of(20) {
+                                warn!(
+                                    error = %e,
+                                    session = sid,
+                                    failures = consecutive_failures,
+                                    "failed to spawn session helper; will retry with backoff"
+                                );
+                            }
                         }
                     }
                 }
             }
 
-            let wait_res = if let Some((_, ref child_proc)) = active_child {
+            let idle_wait_ms = if active_child.is_some() {
+                1500
+            } else if consecutive_failures == 0 {
+                1000
+            } else {
+                (300u32.saturating_mul(1u32 << consecutive_failures.min(3))).min(2000)
+            };
+
+            let wait_res = if let Some((_, ref child_proc, _)) = active_child {
                 let handles = [stop_ev.raw(), session_ev.raw(), child_proc.raw()];
-                WaitForMultipleObjects(&handles, false, 1500)
+                WaitForMultipleObjects(&handles, false, idle_wait_ms)
             } else {
                 let handles = [stop_ev.raw(), session_ev.raw()];
-                WaitForMultipleObjects(&handles, false, 1000)
+                WaitForMultipleObjects(&handles, false, idle_wait_ms)
             };
 
             if wait_res == WAIT_OBJECT_0 {
@@ -1912,19 +2130,22 @@ mod win_impl {
             }
             if active_child
                 .as_ref()
-                .is_some_and(|(_, p)| WaitForSingleObject(p.raw(), 0) == WAIT_OBJECT_0)
+                .is_some_and(|(_, p, _)| WaitForSingleObject(p.raw(), 0) == WAIT_OBJECT_0)
             {
-                // Brief restart backoff to avoid tight spin loops if helper exits immediately.
-                let _ = WaitForSingleObject(stop_ev.raw(), 500);
+                consecutive_failures = consecutive_failures.saturating_add(1);
+                let backoff_ms =
+                    (250u32.saturating_mul(1u32 << consecutive_failures.min(3))).min(1500);
+                let handles = [stop_ev.raw(), session_ev.raw()];
+                let _ = WaitForMultipleObjects(&handles, false, backoff_ms);
             }
         }
 
         stop_flag.store(true, Ordering::Release);
         let _ = SetEvent(stop_ev.raw());
-        if let Some((_, child_proc)) = active_child.take() {
-            let _ = TerminateProcess(child_proc.raw(), 0);
-            let _ = WaitForSingleObject(child_proc.raw(), 2000);
+        if let Some((_, child_proc, _)) = active_child.take() {
+            terminate_and_reap_child(child_proc);
         }
+        drop(child_job);
         if let Some(h) = sas_thread {
             let _ = h.join();
         }
@@ -2077,6 +2298,32 @@ mod tests {
         let st = query_system_service_status();
         assert_eq!(st.service_name, SYSTEM_SERVICE_NAME);
         assert!(!st.message.is_empty());
+    }
+
+    #[test]
+    fn selects_interactive_session_across_boot_logoff_and_rdp_transitions() {
+        // 1. Fresh boot waiting at Winlogon screen (Session 1 WTSConnected, Session 0 services)
+        assert_eq!(
+            select_target_session_id(1, &[(0, 4), (1, 1), (65536, 6)]),
+            Some(1)
+        );
+        // 2. Logoff transition window where console_sid is transiently 0xFFFF_FFFF and no active session yet
+        assert_eq!(
+            select_target_session_id(u32::MAX, &[(0, 4), (65536, 6)]),
+            None
+        );
+        // 3. Logoff recreated Session 2 at login screen while console_sid transiently lags
+        assert_eq!(
+            select_target_session_id(u32::MAX, &[(0, 4), (2, 1), (65536, 6)]),
+            Some(2)
+        );
+        // 4. RDP session 3 is WTSActive (0) while physical console session 1 is WTSDisconnected (4)
+        assert_eq!(
+            select_target_session_id(1, &[(0, 4), (1, 4), (3, 0), (65536, 6)]),
+            Some(3)
+        );
+        // 5. Never selects Session 0 even if erroneously reported
+        assert_eq!(select_target_session_id(0, &[(0, 0)]), None);
     }
 
     #[cfg(target_os = "windows")]

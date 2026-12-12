@@ -2,6 +2,7 @@ import { create } from "zustand";
 import { api } from "../services/tauri";
 import type {
   AppConfig,
+  AutostartStatus,
   CapabilityManifest,
   DeviceIdentity,
   DiagnosticsSummary,
@@ -13,6 +14,7 @@ import type {
   NavTab,
   PendingAuthPrompt,
   PendingFileOfferPrompt,
+  PowerAwakeStatus,
   QualityProfileRow,
   RelayConfigRow,
   SecurityAuditRow,
@@ -44,6 +46,9 @@ interface AppStore {
   hasHostPassword: boolean;
   isElevated: boolean;
   systemService: SystemServiceStatus | null;
+  autostart: AutostartStatus | null;
+  powerAwake: PowerAwakeStatus | null;
+  closeToBackgroundActive: boolean;
   qualityProfiles: QualityProfileRow[];
   relayConfigs: RelayConfigRow[];
   lanPeers: LanPeer[];
@@ -77,6 +82,9 @@ interface AppStore {
   setActiveInvite: (inv: InviteIssueResponse | null) => void;
   loadBootstrap: () => Promise<void>;
   refreshSystemServiceStatus: () => Promise<SystemServiceStatus | null>;
+  refreshGuardStates: () => Promise<void>;
+  toggleAutostart: (enabled: boolean) => Promise<boolean>;
+  togglePreventSleepUnattended: (enabled: boolean) => Promise<boolean>;
   refreshDevices: () => Promise<void>;
   refreshHistoryAndAudit: () => Promise<void>;
   refreshTransfers: () => Promise<void>;
@@ -103,6 +111,9 @@ export const useAppStore = create<AppStore>((set, get) => ({
   hasHostPassword: false,
   isElevated: false,
   systemService: null,
+  autostart: null,
+  powerAwake: null,
+  closeToBackgroundActive: false,
   qualityProfiles: [],
   relayConfigs: [],
   lanPeers: [],
@@ -193,6 +204,9 @@ export const useAppStore = create<AppStore>((set, get) => ({
         hasHostPassword: boot.has_host_password,
         isElevated: boot.is_elevated,
         systemService: boot.system_service,
+        autostart: boot.autostart ?? null,
+        powerAwake: boot.power_awake ?? null,
+        closeToBackgroundActive: Boolean(boot.close_to_background_active),
         qualityProfiles: boot.quality_profiles,
         relayConfigs: boot.relay_configs,
       });
@@ -208,6 +222,55 @@ export const useAppStore = create<AppStore>((set, get) => ({
       return systemService;
     } catch {
       return null;
+    }
+  },
+
+  refreshGuardStates: async () => {
+    try {
+      const [autostart, powerAwake, systemService] = await Promise.all([
+        api.getAutostartStatus(),
+        api.getPowerAwakeStatus(),
+        api.getSystemServiceStatus(),
+      ]);
+      set({ autostart, powerAwake, systemService });
+    } catch {
+      // Ignore transient query failure
+    }
+  },
+
+  toggleAutostart: async (enabled) => {
+    try {
+      const autostart = await api.setAutostartEnabled(enabled);
+      set({ autostart });
+      await get().loadBootstrap();
+      get().pushToast(
+        "success",
+        autostart.enabled
+          ? "已开启开机自启（Windows 登录时以 --minimized 静默后台启动）"
+          : "已关闭 Windows 开机自动启动"
+      );
+      return true;
+    } catch (e) {
+      get().pushToast("error", `更新开机自启失败: ${String(e)}`);
+      return false;
+    }
+  },
+
+  togglePreventSleepUnattended: async (enabled) => {
+    try {
+      const powerAwake = await api.setPreventSleepUnattended(enabled);
+      set({ powerAwake });
+      await get().loadBootstrap();
+      get().pushToast(
+        "success",
+        enabled
+          ? "已开启无人值守防休眠保护（阻止系统空闲睡眠导致网卡断电掉线）"
+          : "已关闭无人值守防休眠保护（遵循系统默认睡眠策略）"
+      );
+      return true;
+    } catch (e) {
+      get().pushToast("error", `切换防休眠策略失败: ${String(e)}`);
+      return false;
     }
   },
 
@@ -268,6 +331,9 @@ export const useAppStore = create<AppStore>((set, get) => ({
         securityAudit,
         hasHostPassword: boot.has_host_password,
         systemService: boot.system_service,
+        autostart: boot.autostart ?? null,
+        powerAwake: boot.power_awake ?? null,
+        closeToBackgroundActive: Boolean(boot.close_to_background_active),
       });
     } catch (e) {
       get().pushToast("error", `刷新安全信息失败: ${String(e)}`);

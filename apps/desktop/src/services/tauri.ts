@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
   AppConfig,
+  AutostartStatus,
   BootstrapState,
   ConnectionInvite,
   ConnectOptions,
@@ -10,6 +11,7 @@ import type {
   InviteIssueResponse,
   InviteSummary,
   LanPeer,
+  PowerAwakeStatus,
   SecurityAuditRow,
   SessionHistoryRow,
   SessionPermissions,
@@ -23,6 +25,14 @@ import type {
 export const api = {
   getBootstrapState: () => invoke<BootstrapState>("get_bootstrap_state"),
   relaunchAsAdmin: () => invoke<void>("relaunch_as_admin"),
+  getAutostartStatus: () => invoke<AutostartStatus>("get_autostart_status"),
+  setAutostartEnabled: (enabled: boolean) =>
+    invoke<AutostartStatus>("set_autostart_enabled", { enabled }),
+  getPowerAwakeStatus: () => invoke<PowerAwakeStatus>("get_power_awake_status"),
+  setPreventSleepUnattended: (enabled: boolean) =>
+    invoke<PowerAwakeStatus>("set_prevent_sleep_unattended", { enabled }),
+  hideToBackground: () => invoke<void>("hide_to_background"),
+  quitApplication: () => invoke<void>("quit_application"),
   getSystemServiceStatus: () => invoke<SystemServiceStatus>("get_system_service_status"),
   installSystemService: () => invoke<SystemServiceStatus>("install_system_service"),
   uninstallSystemService: () => invoke<SystemServiceStatus>("uninstall_system_service"),

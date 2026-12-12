@@ -1,11 +1,14 @@
-import React from "react";
+import React, { useState } from "react";
 import {
   Activity,
   ArrowUpCircle,
+  EyeOff,
   FolderSync,
   History,
   Home,
+  LogOut,
   MonitorDot,
+  MoonStar,
   Network,
   Radio,
   Settings,
@@ -31,11 +34,17 @@ export const Sidebar: React.FC = () => {
   const tab = useAppStore((s) => s.tab);
   const setTab = useAppStore((s) => s.setTab);
   const identity = useAppStore((s) => s.identity);
+  const config = useAppStore((s) => s.config);
+  const hasHostPassword = useAppStore((s) => s.hasHostPassword);
+  const powerAwake = useAppStore((s) => s.powerAwake);
   const session = useAppStore((s) => s.session);
   const telemetry = useAppStore((s) => s.telemetry);
   const updateState = useAppStore((s) => s.updateState);
   const setUpdateModalOpen = useAppStore((s) => s.setUpdateModalOpen);
   const pushToast = useAppStore((s) => s.pushToast);
+  const [confirmQuit, setConfirmQuit] = useState(false);
+
+  const unattendedActive = Boolean(config?.security.unattended_access && hasHostPassword);
 
   const hasAvailableUpdate = Boolean(updateState?.available);
   const isUpdating =
@@ -47,6 +56,9 @@ export const Sidebar: React.FC = () => {
     session?.state === "active" ||
     session?.state === "degraded" ||
     session?.state === "reconnecting";
+
+  const isConnecting =
+    session?.state === "connecting" || session?.state === "authenticating";
 
   const isDegradedOrReconnecting = Boolean(
     session?.state === "degraded" ||
@@ -74,6 +86,31 @@ export const Sidebar: React.FC = () => {
       pushToast("warn", "已触发紧急停止并释放所有远端输入");
     } catch (e) {
       pushToast("error", String(e));
+    }
+  };
+
+  const handleHideToBackground = async () => {
+    try {
+      await api.hideToBackground();
+    } catch (e) {
+      pushToast("error", `隐藏至后台失败: ${String(e)}`);
+    }
+  };
+
+  const handleQuitApplication = async () => {
+    if ((unattendedActive || isActive) && !confirmQuit) {
+      setConfirmQuit(true);
+      pushToast(
+        "warn",
+        "当前已开启无人值守或正在会话中，再次点击「确认退出」将彻底终止后台远程连接服务"
+      );
+      setTimeout(() => setConfirmQuit(false), 4000);
+      return;
+    }
+    try {
+      await api.quitApplication();
+    } catch (e) {
+      pushToast("error", `退出失败: ${String(e)}`);
     }
   };
 
@@ -162,10 +199,21 @@ export const Sidebar: React.FC = () => {
 
         <div className="rounded-lg bg-slate-900/80 border border-slate-800 px-3 py-2.5 space-y-1.5">
           <div className="flex items-center justify-between text-[11px]">
-            <span className="text-slate-500">节点身份</span>
+            <span className="text-slate-500 flex items-center gap-1">
+              <span>节点身份</span>
+              {powerAwake?.active && (
+                <span
+                  title={powerAwake.reason}
+                  className="inline-flex items-center gap-0.5 text-[10px] text-cyan-300"
+                >
+                  <MoonStar className="w-3 h-3" />
+                  防休眠
+                </span>
+              )}
+            </span>
             <span className="flex items-center gap-1 text-emerald-400">
               <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
-              在线
+              {unattendedActive ? "值守在线" : "在线"}
             </span>
           </div>
           <div className="font-mono text-xs text-slate-200 truncate" title={identity?.endpoint_id}>
@@ -174,22 +222,56 @@ export const Sidebar: React.FC = () => {
           <div className="pt-0.5 flex items-center justify-between gap-2">
             <span
               className={`inline-flex items-center px-2 py-0.5 rounded text-[10px] font-medium border truncate ${
-                isDegradedOrReconnecting
-                  ? "bg-amber-500/15 text-amber-200 border-amber-500/40"
-                  : pathBadgeColor
+                session?.state === "reconnecting"
+                  ? "bg-amber-500/20 text-amber-200 border-amber-400/50 animate-pulse"
+                  : isConnecting
+                    ? "bg-cyan-500/15 text-cyan-200 border-cyan-400/40 animate-pulse"
+                    : isDegradedOrReconnecting
+                      ? "bg-amber-500/15 text-amber-200 border-amber-500/40"
+                      : pathBadgeColor
               }`}
             >
-              {telemetry?.connected
-                ? isDegradedOrReconnecting
-                  ? `${telemetry.path_label} · 弱网保护`
-                  : telemetry.path_label
-                : "空闲待命"}
+              {session?.state === "reconnecting"
+                ? "断线自动重连中..."
+                : isConnecting
+                  ? "正在握手认证..."
+                  : telemetry?.connected
+                    ? isDegradedOrReconnecting
+                      ? `${telemetry.path_label} · 弱网保护`
+                      : telemetry.path_label
+                    : unattendedActive
+                      ? "无人值守待命"
+                      : "空闲待命"}
             </span>
             {telemetry?.connected && telemetry.rtt_ms != null && (
               <span className="font-mono text-[11px] text-cyan-300">
                 {telemetry.rtt_ms.toFixed(1)}ms
               </span>
             )}
+          </div>
+          <div className="pt-1.5 border-t border-slate-800/80 flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={handleHideToBackground}
+              title="隐藏主窗口到后台托盘持续待命（双击应用图标或点托盘可再次唤醒）"
+              className="flex-1 px-2 py-1 rounded bg-slate-800/90 hover:bg-slate-700/90 border border-slate-700/70 text-[11px] text-slate-300 flex items-center justify-center gap-1 cursor-pointer"
+            >
+              <EyeOff className="w-3 h-3 text-cyan-400" />
+              <span>后台待命</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleQuitApplication}
+              title="释放所有会话输入与防休眠守卫并彻底退出进程"
+              className={`flex-1 px-2 py-1 rounded border text-[11px] flex items-center justify-center gap-1 cursor-pointer ${
+                confirmQuit
+                  ? "bg-rose-500 hover:bg-rose-400 border-rose-400 text-white font-semibold"
+                  : "bg-slate-800/90 hover:bg-rose-950/60 border-slate-700/70 hover:border-rose-500/40 text-slate-300 hover:text-rose-200"
+              }`}
+            >
+              <LogOut className="w-3 h-3" />
+              <span>{confirmQuit ? "确认退出" : "完全退出"}</span>
+            </button>
           </div>
         </div>
       </div>

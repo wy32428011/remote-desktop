@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   Eye,
@@ -11,6 +11,7 @@ import {
   Sparkles,
   Trash2,
 } from "lucide-react";
+import { UnattendedReadinessCard } from "../components/UnattendedReadinessCard";
 import { api } from "../services/tauri";
 import { useAppStore } from "../stores/appStore";
 
@@ -37,6 +38,19 @@ export const SecurityPage: React.FC = () => {
   const [confirmResetKey, setConfirmResetKey] = useState(false);
   const [resettingKey, setResettingKey] = useState(false);
   const [auditFilter, setAuditFilter] = useState("");
+  const [highlightPasswordBox, setHighlightPasswordBox] = useState(false);
+  const passwordInputRef = useRef<HTMLInputElement | null>(null);
+
+  const focusPasswordPrompt = () => {
+    setHighlightPasswordBox(true);
+    passwordInputRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
+    setTimeout(() => {
+      passwordInputRef.current?.focus();
+    }, 120);
+    setTimeout(() => {
+      setHighlightPasswordBox(false);
+    }, 3200);
+  };
 
   const unattendedEnabled = Boolean(config?.security.unattended_access && hasHostPassword);
   const requireTrustedDevice = Boolean(config?.security.unattended_require_trusted_device);
@@ -80,7 +94,8 @@ export const SecurityPage: React.FC = () => {
   const handleUpdateUnattended = async (nextEnabled: boolean, nextRequireTrusted: boolean) => {
     if (!config) return;
     if (nextEnabled && !hasHostPassword) {
-      pushToast("warn", "开启无人值守访问前，请先设置本机 Argon2id 连接密码");
+      pushToast("warn", "已拦截：开启无人值守访问前，必须先设置本机 Argon2id 固定连接密码（≥6位）");
+      focusPasswordPrompt();
       return;
     }
     setBusyUnattended(true);
@@ -248,6 +263,9 @@ export const SecurityPage: React.FC = () => {
         </span>
       </div>
 
+      {/* 无人值守全天候 6 项就绪度总览与快捷控制 */}
+      <UnattendedReadinessCard onRequestFocusPassword={focusPasswordPrompt} />
+
       {/* Windows 系统权限服务（锁屏 / 登录密码 / UAC 安全桌面） */}
       <div className="console-card rounded-xl p-5 space-y-3 border border-slate-800">
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -327,7 +345,7 @@ export const SecurityPage: React.FC = () => {
           </div>
           <button
             type="button"
-            disabled={busyUnattended || (!unattendedEnabled && !hasHostPassword)}
+            disabled={busyUnattended}
             onClick={() => handleUpdateUnattended(!unattendedEnabled, requireTrustedDevice)}
             className={`px-4 py-2 rounded-lg text-xs font-semibold border transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
               unattendedEnabled
@@ -372,7 +390,13 @@ export const SecurityPage: React.FC = () => {
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-        <div className="console-card rounded-xl p-5 space-y-4">
+        <div
+          className={`console-card rounded-xl p-5 space-y-4 transition-all ${
+            highlightPasswordBox
+              ? "ring-2 ring-amber-400/80 border-amber-400/60 shadow-[0_0_24px_rgba(251,191,36,0.2)]"
+              : ""
+          }`}
+        >
           <div className="flex items-center justify-between">
             <h2 className="text-sm font-semibold text-slate-100 flex items-center gap-2">
               <KeyRound className="w-4 h-4 text-cyan-400" />
@@ -392,6 +416,7 @@ export const SecurityPage: React.FC = () => {
           <form onSubmit={handleSetPassword} className="space-y-3">
             <div className="relative">
               <input
+                ref={passwordInputRef}
                 type={showPassword ? "text" : "password"}
                 value={newPassword}
                 onChange={(e) => setNewPassword(e.target.value)}

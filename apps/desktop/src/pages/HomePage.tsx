@@ -16,6 +16,7 @@ import {
   Zap,
 } from "lucide-react";
 import { QrCodeSvg } from "../components/QrCodeSvg";
+import { UnattendedReadinessCard } from "../components/UnattendedReadinessCard";
 import { api } from "../services/tauri";
 import { useAppStore } from "../stores/appStore";
 import type { ConnectOptions, DegradationPolicy } from "../types";
@@ -230,27 +231,35 @@ export const HomePage: React.FC = () => {
         </div>
         {(session?.state === "active" ||
           session?.state === "degraded" ||
-          session?.state === "reconnecting") && (
+          session?.state === "reconnecting" ||
+          session?.state === "connecting" ||
+          session?.state === "authenticating") && (
           <button
             onClick={() => setTab("session")}
             className={`px-3.5 py-2 rounded-lg border text-xs font-medium flex items-center gap-2 cursor-pointer ${
               session.state === "degraded" || session.state === "reconnecting"
                 ? "bg-amber-500/15 hover:bg-amber-500/25 border-amber-500/40 text-amber-200"
-                : "bg-emerald-500/15 hover:bg-emerald-500/25 border-emerald-500/40 text-emerald-200"
+                : session.state === "connecting" || session.state === "authenticating"
+                  ? "bg-cyan-500/15 hover:bg-cyan-500/25 border-cyan-500/40 text-cyan-200"
+                  : "bg-emerald-500/15 hover:bg-emerald-500/25 border-emerald-500/40 text-emerald-200"
             }`}
           >
             <Wifi
               className={`w-4 h-4 ${
                 session.state === "degraded" || session.state === "reconnecting"
-                  ? "text-amber-400"
-                  : "text-emerald-400"
+                  ? "text-amber-400 animate-pulse"
+                  : session.state === "connecting" || session.state === "authenticating"
+                    ? "text-cyan-400 animate-pulse"
+                    : "text-emerald-400"
               }`}
             />
             {session.state === "degraded"
               ? "返回当前会话（弱网保护中）"
               : session.state === "reconnecting"
-                ? "返回当前会话（重连中）"
-                : "返回当前会话控制台"}
+                ? "返回当前会话（断线自动重连中...）"
+                : session.state === "connecting" || session.state === "authenticating"
+                  ? "查看连接握手进度..."
+                  : "返回当前会话控制台"}
           </button>
         )}
       </div>
@@ -355,6 +364,8 @@ export const HomePage: React.FC = () => {
                 </div>
               </div>
             ))}
+
+          {bootstrapped && <UnattendedReadinessCard compact />}
 
           {activeInvite && (
             <div className="rounded-xl bg-cyan-950/20 border border-cyan-500/30 p-3.5 space-y-3">

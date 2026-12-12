@@ -308,6 +308,9 @@ export interface AppConfig {
     language: string;
     auto_start: boolean;
     minimize_to_tray: boolean;
+    close_to_background?: boolean;
+    prevent_sleep_when_unattended?: boolean;
+    wake_display_on_connect?: boolean;
     auto_check_updates: boolean;
     skipped_update_version: string;
   };
@@ -472,6 +475,23 @@ export interface SystemServiceStatus {
   message: string;
 }
 
+export interface AutostartStatus {
+  enabled: boolean;
+  command?: string | null;
+  exe_matches_current: boolean;
+  minimized_arg_present: boolean;
+  registry_value_name: string;
+}
+
+export interface PowerAwakeStatus {
+  active: boolean;
+  keep_system_awake: boolean;
+  keep_display_awake: boolean;
+  away_mode_active: boolean;
+  execution_flags: number;
+  reason: string;
+}
+
 export interface BootstrapState {
   identity?: DeviceIdentity | null;
   displays: DisplayInfo[];
@@ -482,6 +502,9 @@ export interface BootstrapState {
   has_host_password: boolean;
   is_elevated: boolean;
   system_service: SystemServiceStatus;
+  autostart?: AutostartStatus;
+  power_awake?: PowerAwakeStatus;
+  close_to_background_active?: boolean;
   quality_profiles: QualityProfileRow[];
   relay_configs: RelayConfigRow[];
 }
