@@ -1095,6 +1095,9 @@ pub async fn run_controller_session(
 
                 attempt = attempt.saturating_add(1);
                 sup_core.snapshot.write().reconnect_attempt = attempt;
+                // Trigger immediate NIC topology health inspection so Wi-Fi/wired switches or
+                // offline->online recoveries rebind sockets right away without waiting for the 3s timer.
+                let _ = sup_core.network.check_health_once().await;
 
                 let rem_dial = deadline
                     .saturating_duration_since(Instant::now())
@@ -1213,6 +1216,9 @@ pub async fn run_controller_session(
                             }
                         }
                     } else {
+                        if attempt >= 2 {
+                            let _ = sup_core.network.notify_network_change().await;
+                        }
                         continue;
                     }
                 }
@@ -1351,6 +1357,8 @@ pub async fn run_controller_session(
                             }
                         }
                     }
+                } else if attempt >= 2 {
+                    let _ = sup_core.network.notify_network_change().await;
                 }
             }
 
@@ -2074,6 +2082,42 @@ async fn drive_single_controller_connection(
             .await
         }
 
+        async fn flush_abs_move_before_discrete(
+            in_conn: &PeerConnection,
+            kb_send: &mut SendStream,
+            session_epoch: u32,
+            m: crate::input_queue::PendingAbsMove,
+        ) -> bool {
+            let msg = pb::InputEvent {
+                pointer_seq: m.pointer_seq,
+                topology_epoch: m.topology_epoch,
+                display_numeric_id: m.display_numeric_id,
+                kind: Some(pb::input_event::Kind::MouseAbs(pb::MouseAbsoluteMove {
+                    x_norm: m.x_norm,
+                    y_norm: m.y_norm,
+                })),
+            };
+            let Ok(cf) = ControlFrame::from_proto(
+                MessageType::InputEvent,
+                m.pointer_seq,
+                session_epoch,
+                &msg,
+            ) else {
+                return true;
+            };
+            // Send pre-action cursor sync on the SAME `KeyboardButton` stream right ahead of the
+            // discrete key/click so QUIC FIFO ordering guarantees the cursor lands before the
+            // action executes and is never discarded by `InputOrderGuard` click barrier ordering.
+            send_reliable_input_frame(
+                in_conn,
+                kb_send,
+                ChannelId::KeyboardButton,
+                session_epoch,
+                &cf,
+            )
+            .await
+        }
+
         async fn send_pointer_event(
             in_conn: &PeerConnection,
             ptr_send: &mut Option<SendStream>,
@@ -2126,11 +2170,22 @@ async fn drive_single_controller_connection(
             // If coalesced motion is already waiting and the pacing window elapsed, flush immediately
             // ONLY if no high-priority discrete event is ready (biased check via try_recv first).
             if let Ok(ev) = rx_guard.reliable_rx.try_recv() {
-                // Flush latest pending abs position right before a reliable key/click if needed
-                if matches!(ev, ViewportInputEvent::Key { .. } | ViewportInputEvent::MouseButton { .. }) {
+                // Flush latest pending abs position on the same reliable stream right before a discrete action
+                if matches!(
+                    ev,
+                    ViewportInputEvent::Key { .. }
+                        | ViewportInputEvent::MouseButton { .. }
+                        | ViewportInputEvent::UnicodeText(_)
+                ) {
                     if let Some(m) = rx_guard.take_pending_abs() {
                         last_motion_sent = Instant::now();
-                        let _ = flush_abs_move(&in_conn, &mut ptr_send, &mut kb_send, session_epoch, &ps, m).await;
+                        let _ = flush_abs_move_before_discrete(
+                            &in_conn,
+                            &mut kb_send,
+                            session_epoch,
+                            m,
+                        )
+                        .await;
                     }
                 }
                 fallback_seq += 1;
@@ -2269,10 +2324,21 @@ async fn drive_single_controller_connection(
 
             if let Some(maybe_ev) = ev_opt {
                 let Some(ev) = maybe_ev else { break };
-                if matches!(ev, ViewportInputEvent::Key { .. } | ViewportInputEvent::MouseButton { .. }) {
+                if matches!(
+                    ev,
+                    ViewportInputEvent::Key { .. }
+                        | ViewportInputEvent::MouseButton { .. }
+                        | ViewportInputEvent::UnicodeText(_)
+                ) {
                     if let Some(m) = rx_guard.take_pending_abs() {
                         last_motion_sent = Instant::now();
-                        let _ = flush_abs_move(&in_conn, &mut ptr_send, &mut kb_send, session_epoch, &ps, m).await;
+                        let _ = flush_abs_move_before_discrete(
+                            &in_conn,
+                            &mut kb_send,
+                            session_epoch,
+                            m,
+                        )
+                        .await;
                     }
                 }
                 fallback_seq += 1;

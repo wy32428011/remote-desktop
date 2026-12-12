@@ -580,7 +580,10 @@ export const SessionPage: React.FC = () => {
             <RefreshCw className="w-4 h-4 text-amber-400 animate-spin shrink-0 mt-0.5" />
             <div className="space-y-1">
               <div className="font-semibold text-amber-100 flex flex-wrap items-center gap-2">
-                <span>网络闪断自动重连中（已持续 {reconnectElapsedSec}s）</span>
+                <span>
+                  网络闪断自动重连中（已持续 {reconnectElapsedSec}s
+                  {session?.reconnect_attempt ? ` · 第 ${session.reconnect_attempt} 次重拨` : ""}）
+                </span>
                 <span className="px-2 py-0.5 rounded bg-amber-500/20 border border-amber-400/40 font-mono text-[10px] text-amber-200">
                   Epoch #{session?.session_epoch ?? 0} · 原生渲染视窗保持开启
                 </span>

@@ -311,7 +311,17 @@ impl HostInputDispatcher {
                             }
                         }
                         if let Some(cmd) = g.priority.pop_front() {
-                            (Some(cmd), None, None, None, false)
+                            let pre_abs = if matches!(
+                                cmd,
+                                HostPriorityCmd::Key { .. }
+                                    | HostPriorityCmd::MouseButton { .. }
+                                    | HostPriorityCmd::UnicodeText(_)
+                            ) {
+                                g.latest_abs_move.take()
+                            } else {
+                                None
+                            };
+                            (Some(cmd), pre_abs, None, None, false)
                         } else if g.stop {
                             (None, None, None, None, true)
                         } else {
@@ -342,6 +352,11 @@ impl HostInputDispatcher {
                     };
 
                     if let Some(cmd) = prio_opt {
+                        if let Some((disp, x_norm, y_norm)) = abs_opt {
+                            if let Err(err) = injector.move_mouse_abs(&disp, x_norm, y_norm) {
+                                (on_error)("move_mouse_abs", &err);
+                            }
+                        }
                         match cmd {
                             HostPriorityCmd::Key {
                                 scancode,

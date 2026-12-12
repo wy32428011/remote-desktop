@@ -9,7 +9,7 @@
 - **QUIC 缓冲与保活参数**（定义于 [endpoint.rs](file:///f:/远程桌面/crates/rd-network/src/endpoint.rs)）：
   - **收紧发送缓冲防弱网膨胀**：`datagram_send_buffer_size = 64 KiB`（避免默认 1 MiB 在 200 kbps 链路积压数十秒过期帧并抢占控制流）、`datagram_receive_buffer_size = 256 KiB`、`send_window = 512 KiB`、`stream_receive_window = 512 KiB`、`receive_window = 4 MiB`。
   - **原子 Datagram 准入**：发送多片视频帧前必须校验 `datagram_send_buffer_space() >= total_bytes`，空间不足时整帧原子丢弃，绝不拆散前帧或半帧入队（[datagram.rs](file:///f:/远程桌面/crates/rd-network/src/datagram.rs)）。
-  - **高丢包/Relay 容错保活**：`heartbeat_interval_ms` 夹逼 `[1000, 10000]`；连接级 `max_idle_timeout = max(30s, 5 * heartbeat)`；路径级 `default_path_keep_alive_interval = min(heartbeat, 3s)`、`default_path_max_idle_timeout = 15s`（与 Iroh 1.5 的 `RELAY_PATH_MAX_IDLE_TIMEOUT = 30s` 协同，防止瞬时拥塞或 Relay 切换误断连）。
+  - **高丢包/Relay 容错保活与网络切换自愈**：`heartbeat_interval_ms` 夹逼 `[1000, 10000]`；连接级 `max_idle_timeout = max(30s, 5 * heartbeat)`；路径级 `default_path_keep_alive_interval = min(heartbeat, 3s)`、`default_path_max_idle_timeout = 12s`（与 Iroh 1.5 的 `RELAY_PATH_MAX_IDLE_TIMEOUT = 30s` 协同，加快失效路径切换并防止瞬时拥塞误断连）。`NetworkEngine` 内置 3 秒周期网卡拓扑巡检、双栈通配回退 + 动态反 TUN `AddrFilter`、已验证对端地址缓存（`PeerAddrCache`）辅助拨号与 `ResilientMdnsLookup` 退避自愈；控制端断线后保持原生渲染视窗存活并执行带抖动指数退避自动重连（`SessionResume` 令牌旋转 + `Zeroize` 回退重鉴权）。
 
 ## 2. 多路 QUIC 通道分配与流优先级（`ChannelId`）
 

@@ -124,6 +124,7 @@ export interface SessionSnapshot {
   fit_mode: string;
   cas_sharpening: number;
   view_only: boolean;
+  reconnect_attempt?: number;
   last_error?: string | null;
 }
 
@@ -461,6 +462,8 @@ export interface ConnectOptions {
   target_bitrate_kbps?: number | null;
   adaptive_bitrate?: boolean | null;
   degradation_policy?: DegradationPolicy | string | null;
+  reconnect_window_ms?: number | null;
+  max_reconnect_attempts?: number | null;
   cas_sharpening: number;
   headless_viewport: boolean;
 }

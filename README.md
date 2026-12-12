@@ -4,16 +4,20 @@
 
 ## 核心架构与特性
 
-- **Iroh + QUIC NAT 穿透与路径调度**：
-  - 复用 Iroh `ALPN = remote-desktop/1`，支持局域网 mDNS 发现、IPv4/IPv6 双栈、P2P UDP 打洞直连与官方/私有自建 Relay 自动降级。
+- **Iroh + QUIC NAT 穿透与网络自愈调度**：
+  - 复用 Iroh `ALPN = remote-desktop/1`，支持局域网 mDNS 自愈发现、IPv4/IPv6 双栈、P2P UDP 打洞直连与官方/私有自建 Relay 自动降级，内置最近验证对端地址缓存（`PeerAddrCache`）与 3s 网卡切换热重绑巡检。
   - 支持 `auto` / `lan_only` / `private` / `direct_only` 四种网络隔离模式并受 `EffectivePolicy` 严格约束。
 - **全链路 GPU 媒体与原生视窗（零 IPC 视频帧）**：
-  - 被控端优先使用 DXGI Desktop Duplication（含 WGC 回退），经过 GPU HLSL BT.709 色彩转换与 Media Foundation 硬件 MFT（H.264 / HEVC / AV1）编码。
-  - 混合视频传送：IDR 关键帧走高优先级单向短 QUIC 流；P 帧通过 QUIC Datagram 分片发送，当处于 Relay 路径时自动回退至短流并具备参考链缺口检测与 IDR 恢复能力。
-  - 控制端通过独立 Win32 原生窗口（D3D11VA 零拷贝解码 + HLSL BT.709 还原 + FidelityFX CAS 锐化 + Waitable Flip-Discard SwapChain + Raw Input）渲染画面，视频帧全程不经过 WebView2 / JSON / Base64 / Tauri IPC。
+  - 被控端优先使用 DXGI Desktop Duplication（含 WGC 回退及锁屏/UAC 安全桌面 `SYSTEM` 共享内存无缝切换与首帧保底），经过 GPU HLSL BT.709 色彩转换与 Media Foundation 硬件 MFT（H.264 / HEVC / AV1）编码。
+  - 混合视频传送：IDR 关键帧走高优先级单向短 QUIC 流；P 帧通过 QUIC Datagram 分片发送，当处于 Relay 路径时自动回退至短流并具备参考链缺口检测与 IDR 防风暴重催必达保障。
+  - 控制端通过独立 Win32 原生窗口（D3D11VA 零拷贝解码 + HLSL BT.709 还原 + FidelityFX CAS 锐化 + Waitable Flip-Discard SwapChain + Letterbox 黑边防误触精准坐标映射）渲染画面，视频帧全程不经过 WebView2 / JSON / Base64 / Tauri IPC。
+- **断线无感自动重连与全天候无人值守守护**：
+  - **默认关闭无人值守访问**；仅在用户显式开启且配置 Argon2id 固定连接密码时生效，支持双向心跳看门狗摘除静默僵尸会话及**先鉴权后抢占**（防未授权 DoS 挤占，抢占时 100% 逆序释放旧会话键鼠状态 `ReleaseAllInputs`）。
+  - 控制端意外断网自动转入 `Reconnecting` 指数退避重连，全程保持原生渲染视窗存活，优先以旋转 `ResumeToken` 快速恢复，过期时自动通过 `Zeroize` 内存凭证重鉴权并请求 IDR 无缝恢复操控。
+  - 支持 Windows 防休眠断网守卫（`PowerAwakeGuard`）、登录静默开机自启（`--minimized`）、关闭主窗口后台托盘驻留及纯 Rust 无头被控端 CLI 模式（`--headless-host`）。
 - **强安全基线与细粒度会话控制**：
   - 禁用业务级 0-RTT；完成 TLS/QUIC 握手与 `EndpointId` 验证后再行鉴权。
-  - 默认关闭无人值守访问，提供一次性高熵连接邀请（含二维码）、Argon2id 连接口令（DPAPI 存储私钥）、9 项实时可撤回权限裁剪与紧急停止机制，并在断连/失焦时自动释放所有远程按键输入（`ReleaseAllInputs`）。
+  - 提供一次性高熵连接邀请（含二维码）、Argon2id 连接口令（DPAPI 存储私钥）、9 项实时可撤回权限裁剪与紧急停止机制，并在断连/失焦/抢占时自动逆序释放所有远程按键输入（`ReleaseAllInputs`）。
 - **多通道辅助能力**：
   - WASAPI + Opus 低延迟系统音频流；
   - 1 MiB 限额 + BLAKE3 防回环剪贴板文本同步；
@@ -78,6 +82,30 @@ cargo run -p rd-desktop
 cargo build --release -p rd-desktop --features custom-protocol
 ```
 
+## 无人值守守护模式与 CLI 启动参数
+
+`rd-desktop.exe` 默认关闭无人值守访问（`security.unattended_access = false`）。在桌面端「主页 / 安全中心」设置本机 Argon2id 固定连接密码（≥6 位）并显式开启无人值守开关后，支持以下全天候守护运行方式：
+
+```powershell
+# 1. 查看完整 CLI 参数帮助
+rd-desktop.exe --help
+
+# 2. 纯 Rust 无头被控端守护模式（不加载 WebView2/GUI，适合服务器与工控机常驻监听，按 Ctrl+C 优雅释放输入与网络退出）
+rd-desktop.exe --headless-host
+rd-desktop.exe --headless-host --data-dir "C:\ProgramData\RemoteDesktopHost"
+
+# 3. 桌面端静默后台启动（隐藏主窗口驻留系统托盘，再次运行应用图标或左键点击托盘即可唤醒主控制台）
+rd-desktop.exe --minimized
+
+# 4. 锁屏 / UAC 安全桌面系统权限服务管理（需管理员权限，支持 Winlogon 画面采集、密码输入与 Ctrl+Alt+Del SAS）
+rd-desktop.exe --install-service
+rd-desktop.exe --uninstall-service
+```
+
+- **开机自动启动**：在客户端开启「开机自动启动」后，自动向 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 写入带双引号的 `"<当前程序路径>" --minimized`。
+- **防休眠掉线守卫（`PowerAwakeGuard`）**：无人值守待命期间通过专用守护线程维持 `SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_AWAYMODE_REQUIRED)` 防止系统空闲睡眠断网（允许物理显示器正常息屏节能）；远程会话连入期间自动按配置保持/唤醒屏幕，关闭无人值守且无活跃会话时立即恢复系统默认电源策略。
+- **后台驻留与断线无感重连**：开启有效无人值守或存在活跃会话时，点击主窗口关闭按钮会自动转入后台托盘待命防误关；网络闪断或网卡切换时，控制端保持原生 D3D11 视窗不关闭并自动指数退避重连恢复，被控端支持双向心跳看门狗清理僵尸连接与已认证新连接安全抢占。
+
 ## 性能基准工具运行（Release 模式）
 
 ```powershell
@@ -107,7 +135,7 @@ docker compose up -d
 
 ## 延伸技术文档
 
-- [系统架构设计 (docs/architecture.md)](docs/architecture.md)
+- [系统总体技术设计方案 (DESIGN.md)](DESIGN.md)
 - [传输与会话协议规范 (docs/protocol.md)](docs/protocol.md)
 - [安全基线与权责边界 (docs/security.md)](docs/security.md)
 - [性能目标与实机基线数据 (docs/performance-baseline.md)](docs/performance-baseline.md)
