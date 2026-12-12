@@ -25,7 +25,7 @@ use rd_protocol::{
     MAX_CLIPBOARD_BYTES, PROTOCOL_VERSION,
 };
 use rd_qos::{AbrController, AbrDecision, QosObservation};
-use rd_security::{authorize_action, SecurityAction};
+use rd_security::{authorize_action, PasswordGuard, SecurityAction};
 use rd_storage::{SessionHistoryRow, TrustedDeviceRow};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -34,6 +34,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Semaphore};
 use tracing::{info, warn};
+use rd_security::zeroize::{Zeroize, Zeroizing};
 
 use crate::events::SessionEvent;
 use crate::input_queue::{HostInputDispatcher, DEFAULT_STUCK_INPUT_WATCHDOG_IDLE};
@@ -238,7 +239,8 @@ impl ActiveHostHandle {
     }
 
     pub fn emergency_stop(&self, core: &SharedNodeCore, reason: &str) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
+        self.input_dispatcher.release_all_sync();
         self.input_dispatcher.shutdown_sync();
         if let Some(cap) = self.capture_handle.lock().take() {
             cap.stop();
@@ -503,6 +505,177 @@ fn build_host_displays(capture_backend: &str) -> Vec<DisplayInfo> {
     }
 }
 
+const MAX_PENDING_AUTH_PROMPTS: usize = 4;
+
+async fn verify_host_password_async(password: &str, stored_hash: Option<String>) -> bool {
+    if password.is_empty() || password.len() > rd_security::password::MAX_PASSWORD_BYTES {
+        return false;
+    }
+    let Some(hash) = stored_hash.filter(|h| PasswordGuard::is_valid_phc_hash(h)) else {
+        return false;
+    };
+    let secret = Zeroizing::new(password.to_string());
+    tokio::task::spawn_blocking(move || PasswordGuard::verify_password(&secret, &hash))
+        .await
+        .unwrap_or(false)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn await_interactive_approval(
+    core: &SharedNodeCore,
+    conn: &PeerConnection,
+    ctrl_send: &mut SendStream,
+    req_frame_id: u64,
+    remote_id: &str,
+    client_hello: &pb::ClientHello,
+    auth_method: &str,
+    requested_preset: &str,
+    requested_perms: SessionPermissions,
+    host_policy_max: &SessionPermissions,
+) -> Option<SessionPermissions> {
+    let auto_test = *core.auto_approve_for_test.read();
+    if let Some(test_perms) = auto_test {
+        let mut granted = requested_perms
+            .clamp_to(&test_perms)
+            .clamp_to(host_policy_max);
+        granted.unattended = false;
+        return Some(granted);
+    }
+
+    let req_id = crate::wire::random_hex_id();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let overloaded = {
+        let mut pending = core.pending_auth.lock();
+        if pending.len() >= MAX_PENDING_AUTH_PROMPTS {
+            true
+        } else {
+            pending.insert(req_id.clone(), tx);
+            false
+        }
+    };
+    if overloaded {
+        send_auth_error(
+            ctrl_send,
+            req_frame_id,
+            0,
+            "被控端当前待确认连接请求过多，请稍后重试",
+            3000,
+        )
+        .await;
+        close_host_conn(core, conn, 13, "too many pending prompts");
+        return None;
+    }
+
+    let mut prompt_perms = requested_perms.clamp_to(host_policy_max);
+    prompt_perms.unattended = false;
+    core.emit(SessionEvent::AuthPromptRequested(PendingAuthPrompt {
+        request_id: req_id.clone(),
+        peer_endpoint_id: remote_id.to_string(),
+        peer_device_name: client_hello.device_name.clone(),
+        peer_platform: client_hello.platform.clone(),
+        auth_method: auth_method.to_string(),
+        requested_preset: requested_preset.to_string(),
+        requested_permissions: prompt_perms,
+        created_at_unix_ms: unix_ms(),
+    }));
+    let decision = tokio::time::timeout(Duration::from_secs(45), rx).await;
+    core.pending_auth.lock().remove(&req_id);
+    match decision {
+        Ok(Ok(AuthDecision::Approve(approved))) => {
+            let mut granted = approved.clamp_to(host_policy_max);
+            granted.unattended = false;
+            Some(granted)
+        }
+        Ok(Ok(AuthDecision::Reject(reason))) => {
+            let _ = core
+                .storage
+                .append_security_audit("interactive_rejected", remote_id, &reason);
+            send_auth_error(ctrl_send, req_frame_id, 0, reason, 0).await;
+            close_host_conn(core, conn, 13, "rejected by host");
+            None
+        }
+        _ => {
+            send_auth_error(ctrl_send, req_frame_id, 0, "等待被控端确认超时", 0).await;
+            close_host_conn(core, conn, 13, "approval timeout");
+            None
+        }
+    }
+}
+
+async fn preempt_existing_host_session(
+    core: &SharedNodeCore,
+    new_session_id: &str,
+    new_session_epoch: u32,
+    new_remote_id: &str,
+) {
+    let _guard = core.host_takeover_lock.lock().await;
+    preempt_existing_host_session_locked(core, new_session_id, new_session_epoch, new_remote_id)
+        .await;
+}
+
+async fn preempt_existing_host_session_locked(
+    core: &SharedNodeCore,
+    new_session_id: &str,
+    new_session_epoch: u32,
+    new_remote_id: &str,
+) {
+    let prev_opt = core.host_handle.lock().take();
+    if let Some(prev) = prev_opt {
+        let same_session_resume =
+            prev.session_id == new_session_id && prev.peer_id == new_remote_id;
+        prev.stop.store(true, Ordering::Release);
+        // Immediately release all held keys/buttons on the superseded/zombie session!
+        prev.input_dispatcher.release_all_sync();
+        prev.input_dispatcher.shutdown_sync();
+
+        if !same_session_resume {
+            // Preempting a distinct older session: revoke its resume token and notify it with
+            // `revoke_resume: true` so the superseded controller does not enter a reconnect ping-pong loop!
+            core.resume_mgr.revoke_session(&prev.session_id);
+            if prev.conn.raw().close_reason().is_none() {
+                if let Ok(stop_cf) = ControlFrame::from_proto(
+                    MessageType::SessionStop,
+                    0,
+                    prev.session_epoch,
+                    &pb::SessionStop {
+                        session_id: prev.session_id.clone(),
+                        reason: "当前被控端已被新的已认证连接抢占接管".into(),
+                        revoke_resume: true,
+                    },
+                ) {
+                    let _ = prev.ctrl_tx.try_send(stop_cf);
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            }
+            let _ = core.storage.append_security_audit(
+                "session_preempted",
+                new_remote_id,
+                &format!(
+                    "old_session={},old_peer={},old_epoch={},new_session={new_session_id},new_epoch={new_session_epoch}",
+                    prev.session_id, prev.peer_id, prev.session_epoch
+                ),
+            );
+        }
+
+        if let Some(cap) = prev.capture_handle.lock().take() {
+            cap.stop();
+        }
+        if let Some(aud) = prev.audio_sender.lock().take() {
+            aud.stop();
+        }
+        close_host_conn(
+            core,
+            &prev.conn,
+            31,
+            if same_session_resume {
+                "superseded by session resume"
+            } else {
+                "preempted by authenticated session"
+            },
+        );
+    }
+}
+
 async fn send_auth_error(
     send: &mut SendStream,
     req_id: u64,
@@ -598,13 +771,16 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
         return;
     };
     if client_hello.protocol_version != PROTOCOL_VERSION as u32
-        || (!client_hello.client_endpoint_id.is_empty()
-            && client_hello.client_endpoint_id != remote_id)
+        || client_hello.client_endpoint_id.is_empty()
+        || client_hello.client_endpoint_id != remote_id
+        || client_hello.device_name.len() > 256
+        || client_hello.platform.len() > 64
+        || client_hello.role.len() > 32
     {
         let _ = core.storage.append_security_audit(
             "identity_mismatch",
             &remote_id,
-            "ClientHello endpoint_id mismatch or unsupported version",
+            "ClientHello endpoint_id mismatch, invalid bounds, or unsupported version",
         );
         close_host_conn(&core, &conn, 6, "identity mismatch");
         return;
@@ -638,7 +814,7 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
         .local_password_hash
         .read()
         .as_deref()
-        .is_some_and(|s| !s.is_empty());
+        .is_some_and(PasswordGuard::is_valid_phc_hash);
     let unattended_active = cfg_snap.security.unattended_access && has_host_pwd;
 
     let host_hello = pb::HostHello {
@@ -709,12 +885,45 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
         }
     };
 
-    let Ok(auth_req) = auth_frame.decode_proto::<pb::AuthRequest>() else {
+    let Ok(mut auth_req) = auth_frame.decode_proto::<pb::AuthRequest>() else {
         close_host_conn(&core, &conn, 8, "invalid auth request");
         return;
     };
 
+    // Strict length & boundary validation on every AuthRequest field before processing
+    let malformed_auth = auth_req.auth_method.len() > 32
+        || auth_req.invite_id.len() > 128
+        || auth_req.invite_token.len() > 256
+        || auth_req.password.len() > rd_security::password::MAX_PASSWORD_BYTES
+        || auth_req.resume_token.len() > 256
+        || auth_req.previous_session_id.len() > 128
+        || auth_req.requested_preset.len() > 64;
+    if malformed_auth {
+        auth_req.password.zeroize();
+        auth_req.invite_token.zeroize();
+        auth_req.resume_token.zeroize();
+        let retry_ms = core.rate_limiter.record_failure(&remote_id);
+        let _ = core.storage.append_security_audit(
+            "malformed_auth_request",
+            &remote_id,
+            "AuthRequest field exceeded security length boundary",
+        );
+        send_auth_error(
+            &mut ctrl_send,
+            auth_frame.request_id,
+            0,
+            "认证请求字段长度超出安全限制",
+            retry_ms,
+        )
+        .await;
+        close_host_conn(&core, &conn, 8, "auth field bounds exceeded");
+        return;
+    }
+
     if let Err(retry_ms) = core.rate_limiter.check_allowed(&remote_id) {
+        auth_req.password.zeroize();
+        auth_req.invite_token.zeroize();
+        auth_req.resume_token.zeroize();
         let _ = core.storage.append_security_audit(
             "auth_rate_limited",
             &remote_id,
@@ -752,16 +961,21 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
     };
 
     let mut session_id = crate::wire::random_hex_id();
-    let mut granted_perms: SessionPermissions;
+    let granted_perms: SessionPermissions;
     let mut granted_via_unattended = false;
+    let auth_method_norm = auth_req.auth_method.trim().to_ascii_lowercase();
 
-    match auth_req.auth_method.trim().to_ascii_lowercase().as_str() {
+    match auth_method_norm.as_str() {
         "invite" => {
-            if let Err(e) = core.invites.redeem_atomic(
+            let redeem_res = core.invites.redeem_atomic(
                 &auth_req.invite_id,
                 &auth_req.invite_token,
                 &remote_id,
-            ) {
+            );
+            auth_req.password.zeroize();
+            auth_req.invite_token.zeroize();
+            auth_req.resume_token.zeroize();
+            if let Err(e) = redeem_res {
                 let retry_ms = core.rate_limiter.record_failure(&remote_id);
                 let _ = core.storage.append_security_audit(
                     "invite_rejected",
@@ -774,14 +988,16 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
                 return;
             }
             core.rate_limiter.record_success(&remote_id);
-            granted_perms = requested_perms.clamp_to(&host_policy_max);
-            granted_perms.unattended = false;
+            let mut clamped = requested_perms.clamp_to(&host_policy_max);
+            clamped.unattended = false;
+            granted_perms = clamped;
         }
         "password" => {
             let stored_hash = core.local_password_hash.read().clone();
-            let valid = stored_hash
-                .as_deref()
-                .is_some_and(|h| rd_security::PasswordGuard::verify_password(&auth_req.password, h));
+            let valid = verify_host_password_async(&auth_req.password, stored_hash).await;
+            auth_req.password.zeroize();
+            auth_req.invite_token.zeroize();
+            auth_req.resume_token.zeroize();
             if !valid {
                 let retry_ms = core.rate_limiter.record_failure(&remote_id);
                 let _ = core.storage.append_security_audit(
@@ -801,11 +1017,55 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
                 return;
             }
             core.rate_limiter.record_success(&remote_id);
-            granted_perms = requested_perms.clamp_to(&host_policy_max);
-            granted_perms.unattended = false;
+
+            // Security baseline: unattended auto-admission is ONLY allowed when `unattended_active`
+            // (or explicit `require_connection_confirmation == false`). When unattended access is OFF
+            // and confirmation is required, valid password authentication still requires host approval!
+            let trusted_ok_for_unattended = !cfg_snap.security.unattended_require_trusted_device
+                || existing_dev
+                    .as_ref()
+                    .is_some_and(|d| d.trust_level == TrustStatus::Trusted);
+            if (unattended_active && trusted_ok_for_unattended)
+                || !cfg_snap.security.require_connection_confirmation
+            {
+                let mut clamped = if let Some(dev) = existing_dev
+                    .as_ref()
+                    .filter(|d| d.trust_level == TrustStatus::Trusted)
+                {
+                    requested_perms
+                        .clamp_to(&dev.permissions)
+                        .clamp_to(&host_policy_max)
+                } else {
+                    requested_perms.clamp_to(&host_policy_max)
+                };
+                clamped.unattended = unattended_active && trusted_ok_for_unattended;
+                granted_via_unattended = clamped.unattended;
+                granted_perms = clamped;
+            } else {
+                let Some(approved) = await_interactive_approval(
+                    &core,
+                    &conn,
+                    &mut ctrl_send,
+                    auth_frame.request_id,
+                    &remote_id,
+                    &client_hello,
+                    &auth_req.auth_method,
+                    &auth_req.requested_preset,
+                    requested_perms,
+                    &host_policy_max,
+                )
+                .await
+                else {
+                    return;
+                };
+                granted_perms = approved;
+            }
         }
         "unattended" => {
             if !unattended_active {
+                auth_req.password.zeroize();
+                auth_req.invite_token.zeroize();
+                auth_req.resume_token.zeroize();
                 let _ = core.storage.append_security_audit(
                     "unattended_rejected",
                     &remote_id,
@@ -827,6 +1087,9 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
                     .as_ref()
                     .is_some_and(|d| d.trust_level == TrustStatus::Trusted)
             {
+                auth_req.password.zeroize();
+                auth_req.invite_token.zeroize();
+                auth_req.resume_token.zeroize();
                 let retry_ms = core.rate_limiter.record_failure(&remote_id);
                 let _ = core.storage.append_security_audit(
                     "unattended_untrusted_rejected",
@@ -845,9 +1108,10 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
                 return;
             }
             let stored_hash = core.local_password_hash.read().clone();
-            let valid = stored_hash
-                .as_deref()
-                .is_some_and(|h| rd_security::PasswordGuard::verify_password(&auth_req.password, h));
+            let valid = verify_host_password_async(&auth_req.password, stored_hash).await;
+            auth_req.password.zeroize();
+            auth_req.invite_token.zeroize();
+            auth_req.resume_token.zeroize();
             if !valid {
                 let retry_ms = core.rate_limiter.record_failure(&remote_id);
                 let _ = core.storage.append_security_audit(
@@ -867,7 +1131,7 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
                 return;
             }
             core.rate_limiter.record_success(&remote_id);
-            let clamped = if let Some(dev) = existing_dev
+            let mut clamped = if let Some(dev) = existing_dev
                 .as_ref()
                 .filter(|d| d.trust_level == TrustStatus::Trusted)
             {
@@ -877,8 +1141,8 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
             } else {
                 requested_perms.clamp_to(&host_policy_max)
             };
+            clamped.unattended = true;
             granted_perms = clamped;
-            granted_perms.unattended = true;
             granted_via_unattended = true;
             let _ = core.storage.append_security_audit(
                 "unattended_session_granted",
@@ -898,15 +1162,21 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
             });
         }
         "resume" => {
-            match core.resume_mgr.consume_and_rotate(
+            let resume_res = core.resume_mgr.consume_and_rotate(
                 &host_ep_id,
                 &remote_id,
                 &auth_req.previous_session_id,
                 &auth_req.resume_token,
-            ) {
-                Ok((prev_perms, _next_tok_unused, _)) => {
-                    // Notice we re-issue below with final clamped perms and fresh token if needed
-                    session_id = auth_req.previous_session_id.clone();
+            );
+            let prev_sid = auth_req.previous_session_id.clone();
+            auth_req.password.zeroize();
+            auth_req.invite_token.zeroize();
+            auth_req.resume_token.zeroize();
+            match resume_res {
+                Ok((prev_perms, next_tok_unused, _)) => {
+                    let mut unused = next_tok_unused;
+                    unused.zeroize();
+                    session_id = prev_sid;
                     core.rate_limiter.record_success(&remote_id);
                     granted_perms = prev_perms.clamp_to(&host_policy_max);
                 }
@@ -925,7 +1195,10 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
             }
         }
         "trusted" | "interactive" => {
-            let is_trusted_method = auth_req.auth_method.trim().eq_ignore_ascii_case("trusted");
+            auth_req.password.zeroize();
+            auth_req.invite_token.zeroize();
+            auth_req.resume_token.zeroize();
+            let is_trusted_method = auth_method_norm == "trusted";
             let trusted_unattended_dev = if is_trusted_method && unattended_active {
                 existing_dev
                     .as_ref()
@@ -937,10 +1210,11 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
             if let Some(dev) = trusted_unattended_dev {
                 // Explicitly trusted device with unattended permission on a host that enabled unattended access
                 core.rate_limiter.record_success(&remote_id);
-                granted_perms = requested_perms
+                let mut clamped = requested_perms
                     .clamp_to(&dev.permissions)
                     .clamp_to(&host_policy_max);
-                granted_perms.unattended = true;
+                clamped.unattended = true;
+                granted_perms = clamped;
                 granted_via_unattended = true;
                 let _ = core.storage.append_security_audit(
                     "unattended_trusted_granted",
@@ -959,60 +1233,29 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
                     ),
                 });
             } else {
-                let auto_test = *core.auto_approve_for_test.read();
-                if let Some(test_perms) = auto_test {
-                    granted_perms = requested_perms.clamp_to(&test_perms).clamp_to(&host_policy_max);
-                    granted_perms.unattended = false;
-                } else {
-                    let req_id = crate::wire::random_hex_id();
-                    let (tx, rx) = tokio::sync::oneshot::channel();
-                    core.pending_auth.lock().insert(req_id.clone(), tx);
-                    let mut prompt_perms = requested_perms.clamp_to(&host_policy_max);
-                    prompt_perms.unattended = false;
-                    core.emit(SessionEvent::AuthPromptRequested(PendingAuthPrompt {
-                        request_id: req_id.clone(),
-                        peer_endpoint_id: remote_id.clone(),
-                        peer_device_name: client_hello.device_name.clone(),
-                        peer_platform: client_hello.platform.clone(),
-                        auth_method: auth_req.auth_method.clone(),
-                        requested_preset: auth_req.requested_preset.clone(),
-                        requested_permissions: prompt_perms,
-                        created_at_unix_ms: unix_ms(),
-                    }));
-                    let decision = tokio::time::timeout(Duration::from_secs(45), rx).await;
-                    core.pending_auth.lock().remove(&req_id);
-                    match decision {
-                        Ok(Ok(AuthDecision::Approve(approved))) => {
-                            granted_perms = approved.clamp_to(&host_policy_max);
-                            granted_perms.unattended = false;
-                        }
-                        Ok(Ok(AuthDecision::Reject(reason))) => {
-                            let _ = core.storage.append_security_audit(
-                                "interactive_rejected",
-                                &remote_id,
-                                &reason,
-                            );
-                            send_auth_error(&mut ctrl_send, auth_frame.request_id, 0, reason, 0).await;
-                            close_host_conn(&core, &conn, 13, "rejected by host");
-                            return;
-                        }
-                        _ => {
-                            send_auth_error(
-                                &mut ctrl_send,
-                                auth_frame.request_id,
-                                0,
-                                "等待被控端确认超时",
-                                0,
-                            )
-                            .await;
-                            close_host_conn(&core, &conn, 13, "approval timeout");
-                            return;
-                        }
-                    }
-                }
+                let Some(approved) = await_interactive_approval(
+                    &core,
+                    &conn,
+                    &mut ctrl_send,
+                    auth_frame.request_id,
+                    &remote_id,
+                    &client_hello,
+                    &auth_req.auth_method,
+                    &auth_req.requested_preset,
+                    requested_perms,
+                    &host_policy_max,
+                )
+                .await
+                else {
+                    return;
+                };
+                granted_perms = approved;
             }
         }
         other => {
+            auth_req.password.zeroize();
+            auth_req.invite_token.zeroize();
+            auth_req.resume_token.zeroize();
             let _ = core.storage.append_security_audit(
                 "unknown_auth_method",
                 &remote_id,
@@ -1030,6 +1273,7 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
             return;
         }
     }
+    drop(auth_req);
 
     let session_epoch = core.alloc_epoch();
     let (resume_token, resume_expires_unix_ms) = if cfg_snap.network.reconnect_enabled {
@@ -1038,6 +1282,10 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
     } else {
         (String::new(), 0)
     };
+
+    // Helper closure to preempt & cleanly release any existing/half-open session ONLY AFTER
+    // the incoming connection has 100% passed cryptographic/policy authentication!
+    preempt_existing_host_session(&core, &session_id, session_epoch, &remote_id).await;
 
     // Preserve user-configured alias, favorite flag, trust level, and saved Trusted permissions
     // instead of overwriting them on subsequent sessions.
@@ -1074,7 +1322,7 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
         ),
     );
 
-    let auth_ok = pb::AuthResult {
+    let mut auth_ok = pb::AuthResult {
         accepted: true,
         session_epoch,
         session_id: session_id.clone(),
@@ -1084,12 +1332,14 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
         reason: String::new(),
         retry_after_ms: 0,
     };
-    if let Ok(cf) = ControlFrame::from_proto(
+    let auth_ok_cf = ControlFrame::from_proto(
         MessageType::AuthResult,
         auth_frame.request_id,
         session_epoch,
         &auth_ok,
-    ) {
+    );
+    auth_ok.resume_token.zeroize();
+    if let Ok(cf) = auth_ok_cf {
         if stream::send_control(&mut ctrl_send, &cf).await.is_err() {
             return;
         }
@@ -1127,6 +1377,10 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
         req_audio_enabled,
     ) = if start_frame.message_type == MessageType::SessionStart {
         if let Ok(s) = start_frame.decode_proto::<pb::SessionStart>() {
+            if !s.session_id.is_empty() && s.session_id != session_id {
+                close_host_conn(&core, &conn, 15, "session_id mismatch");
+                return;
+            }
             let audio_req = s.audio_config.as_ref().is_none_or(|a| a.enabled);
             (
                 s.preferred_display_numeric_id,
@@ -1157,6 +1411,13 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
             )
         }
     } else {
+        if let Ok(mut r) = start_frame.decode_proto::<pb::SessionResume>() {
+            r.resume_token.zeroize();
+            if !r.session_id.is_empty() && r.session_id != session_id {
+                close_host_conn(&core, &conn, 15, "resume session_id mismatch");
+                return;
+            }
+        }
         (
             active_display_num,
             0,
@@ -1223,18 +1484,10 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
         .min(codec_cap_fps.max(MIN_VIDEO_FPS))
         .clamp(MIN_VIDEO_FPS, MAX_VIDEO_FPS);
 
-    // Close any superseded host session first so input/capture cleanly resets
-    if let Some(prev) = core.host_handle.lock().take() {
-        prev.stop.store(true, Ordering::Relaxed);
-        prev.input_dispatcher.shutdown_sync();
-        if let Some(cap) = prev.capture_handle.lock().take() {
-            cap.stop();
-        }
-        if let Some(aud) = prev.audio_sender.lock().take() {
-            aud.stop();
-        }
-        close_host_conn(&core, &prev.conn, 0, "superseded");
-    }
+    // Serialize authenticated session takeover / zombie preemption so old inputs & capture
+    // are 100% released BEFORE the incoming session activates its capture & input pipeline.
+    let takeover_guard = core.host_takeover_lock.lock().await;
+    preempt_existing_host_session_locked(&core, &session_id, session_epoch, &remote_id).await;
 
     let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<ControlFrame>(128);
     let input_reporter = InputFailureReporter::new(
@@ -1320,6 +1573,7 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
         Ok(h) => Arc::new(h),
         Err(e) => {
             warn!(error = %e, "failed to start host capture/encode pipeline");
+            drop(takeover_guard);
             input_dispatcher.shutdown_sync();
             close_host_conn(&core, &conn, 16, "capture init failed");
             return;
@@ -1469,6 +1723,9 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
         audio_available,
         &audio_status,
     );
+    drop(takeover_guard);
+
+    let last_peer_activity_ms = Arc::new(AtomicU64::new(unix_ms()));
 
     // Apply initial ABR decision immediately to file_limiter, snapshot, telemetry & Controller QosStatus
     abr_applier.apply(&abr_init, initial_ps.selected_rtt_ms.unwrap_or(15.0), false);
@@ -1657,6 +1914,7 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
     let ctrl_read_in_files = Arc::clone(&pending_incoming_files);
     let ctrl_read_in_plans = Arc::clone(&active_incoming_plans);
     let ctrl_read_session_id = session_id.clone();
+    let ctrl_read_activity = Arc::clone(&last_peer_activity_ms);
 
     let ctrl_read_task = tokio::spawn(async move {
         let mut last_pli_at = Instant::now() - Duration::from_secs(5);
@@ -1674,10 +1932,11 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
             {
                 Ok(f) => f,
                 Err(_) => {
-                    ctrl_read_stop.store(true, Ordering::Relaxed);
+                    ctrl_read_stop.store(true, Ordering::Release);
                     break;
                 }
             };
+            ctrl_read_activity.store(unix_ms(), Ordering::Relaxed);
 
             let perms_now = *ctrl_read_perms.read();
             match cf.message_type {
@@ -1889,6 +2148,15 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
                             &pong,
                         ) {
                             let _ = ctrl_read_tx.send(out).await;
+                        }
+                    }
+                }
+                MessageType::Pong => {
+                    if let Ok(pong) = cf.decode_proto::<pb::Pong>() {
+                        let now_us = rd_core::monotonic_us();
+                        let rtt_ms = now_us.saturating_sub(pong.ping_timestamp_us) as f32 / 1000.0;
+                        if rtt_ms.is_finite() && rtt_ms < 10_000.0 {
+                            ctrl_read_core.telemetry.record_app_rtt_ms(rtt_ms);
                         }
                     }
                 }
@@ -2187,6 +2455,7 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
     let uni_clip = Arc::clone(&clipboard_mgr);
     let uni_plans = Arc::clone(&active_incoming_plans);
     let uni_remote = remote_id.clone();
+    let uni_activity = Arc::clone(&last_peer_activity_ms);
 
     let uni_task = tokio::spawn(async move {
         let mut uni_children = tokio::task::JoinSet::new();
@@ -2199,6 +2468,7 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
             if uhdr.session_epoch != session_epoch {
                 continue;
             }
+            uni_activity.store(unix_ms(), Ordering::Relaxed);
             match uhdr.channel {
                 ChannelId::KeyboardButton | ChannelId::PointerMotion => {
                     let is_keyboard_channel = uhdr.channel == ChannelId::KeyboardButton;
@@ -2208,6 +2478,7 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
                     let disps_c = Arc::clone(&uni_disps);
                     let core_c = Arc::clone(&uni_core);
                     let stop_c = Arc::clone(&uni_stop);
+                    let act_c = Arc::clone(&uni_activity);
                     uni_children.spawn(async move {
                         handle_input_stream(
                             recv,
@@ -2219,6 +2490,7 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
                             guard_c,
                             disps_c,
                             core_c,
+                            act_c,
                         )
                         .await;
                     });
@@ -2328,6 +2600,7 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
     let dg_guard = Arc::clone(&input_guard);
     let dg_disps = Arc::clone(&displays_arc);
     let dg_core = Arc::clone(&core);
+    let dg_activity = Arc::clone(&last_peer_activity_ms);
     let dg_task = tokio::spawn(async move {
         let mut last_drop_log = Instant::now() - Duration::from_secs(10);
         let mut dropped_perm_or_guard = 0u64;
@@ -2341,6 +2614,7 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
             if pkt.session_epoch != session_epoch {
                 continue;
             }
+            dg_activity.store(unix_ms(), Ordering::Relaxed);
             if !dg_perms.read().control_mouse {
                 dropped_perm_or_guard += 1;
                 if last_drop_log.elapsed() >= Duration::from_secs(5) {
@@ -2389,18 +2663,79 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
         }
     });
 
-    // Metrics & Path Watcher loop (NEVER blocks on clipboard I/O; drives ABR immediately on Direct <-> Relay!)
+    // Bidirectional Heartbeat Watchdog + Metrics & Path Watcher loop
     let poll_stop = Arc::clone(&stop);
     let poll_core = Arc::clone(&core);
+    let poll_conn = conn.clone();
+    let poll_ctrl_tx = ctrl_tx.clone();
+    let poll_input_disp = Arc::clone(&input_dispatcher);
+    let poll_activity = Arc::clone(&last_peer_activity_ms);
+    let poll_sid = session_id.clone();
+    let poll_remote_id = remote_id.clone();
     let poll_abr = Arc::clone(&abr);
     let poll_applier = abr_applier.clone();
     let poll_cap = Arc::clone(&cap_shared);
     let poll_watcher = path_watcher;
     let poll_task = tokio::spawn(async move {
         let mut last_path = initial_path;
+        let mut last_ping_at = Instant::now();
+        let mut host_ping_seq = 0u64;
         while !poll_stop.load(Ordering::Relaxed) {
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            let hb_cfg_ms = poll_core
+                .config
+                .read()
+                .network
+                .quic
+                .heartbeat_interval_ms
+                .clamp(250, 5_000);
+            let step_ms = (hb_cfg_ms / 3).clamp(100, 300);
+            tokio::time::sleep(Duration::from_millis(step_ms)).await;
             if poll_stop.load(Ordering::Relaxed) {
+                break;
+            }
+
+            // Bidirectional active Ping from Host -> Controller to probe half-open/dead links quickly
+            let ping_interval = Duration::from_millis(hb_cfg_ms.min(2_000));
+            if last_ping_at.elapsed() >= ping_interval {
+                last_ping_at = Instant::now();
+                host_ping_seq += 1;
+                if let Ok(cf) = ControlFrame::from_proto(
+                    MessageType::Ping,
+                    host_ping_seq,
+                    session_epoch,
+                    &pb::Ping {
+                        timestamp_us: rd_core::monotonic_us(),
+                        sequence: host_ping_seq,
+                    },
+                ) {
+                    let _ = poll_ctrl_tx.try_send(cf);
+                }
+            }
+
+            // Zombie session watchdog: immediately release held inputs & reap session on heartbeat timeout
+            let watchdog_timeout_ms = (hb_cfg_ms * 3).clamp(900, 10_000);
+            let idle_ms = unix_ms().saturating_sub(poll_activity.load(Ordering::Relaxed));
+            let quic_closed = poll_conn.raw().close_reason().is_some();
+            if quic_closed || idle_ms > watchdog_timeout_ms {
+                poll_input_disp.release_all_sync();
+                if !quic_closed {
+                    warn!(
+                        session_id = %poll_sid,
+                        remote = %poll_remote_id,
+                        idle_ms,
+                        watchdog_timeout_ms,
+                        "host heartbeat watchdog reaped dead/zombie session and released all inputs"
+                    );
+                    let _ = poll_core.storage.append_security_audit(
+                        "zombie_session_reaped",
+                        &poll_remote_id,
+                        &format!(
+                            "session={poll_sid},epoch={session_epoch},idle_ms={idle_ms},timeout_ms={watchdog_timeout_ms}"
+                        ),
+                    );
+                }
+                poll_stop.store(true, Ordering::Release);
+                close_host_conn(&poll_core, &poll_conn, 29, "host heartbeat watchdog timeout");
                 break;
             }
             let ps = poll_watcher.latest();
@@ -2506,10 +2841,12 @@ pub async fn handle_incoming_connection(core: Arc<SharedNodeCore>, conn: PeerCon
     tokio::select! {
         _ = &mut ctrl_read_task => {}
         _ = &mut uni_task => {}
+        _ = conn.closed() => {}
     }
 
     let path_snap = core.network.get_metrics(&conn);
-    stop.store(true, Ordering::Relaxed);
+    stop.store(true, Ordering::Release);
+    input_dispatcher.release_all_sync();
     // Close QUIC connection and remove it from `NetworkEngine::state.connections` immediately so
     // any child stream readers exit right away instead of hanging until QUIC idle timeout.
     core.network.disconnect(&conn, "session closed");
@@ -2661,6 +2998,7 @@ async fn handle_input_stream(
     guard: Arc<Mutex<InputOrderGuard>>,
     displays: Arc<RwLock<Vec<DisplayInfo>>>,
     core: Arc<SharedNodeCore>,
+    last_peer_activity_ms: Arc<AtomicU64>,
 ) {
     let mut last_guard_warn = Instant::now() - Duration::from_secs(10);
     while !stop.load(Ordering::Relaxed) {
@@ -2684,6 +3022,7 @@ async fn handle_input_stream(
             Ok(f) => f,
             Err(_) => break,
         };
+        last_peer_activity_ms.store(unix_ms(), Ordering::Relaxed);
 
         if cf.message_type == MessageType::InputReset {
             if is_keyboard_channel {

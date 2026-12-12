@@ -1,4 +1,5 @@
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
+use rand::Rng;
 use rd_audio::{check_datagram_audio_support, ControllerAudioPlayer};
 use rd_clipboard::{
     build_clipboard_update_frame, send_clipboard_stream_paced, ClipboardSyncManager,
@@ -31,8 +32,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 use tracing::{info, warn};
+use rd_security::zeroize::{Zeroize, Zeroizing};
 
 use crate::events::SessionEvent;
 use crate::input_queue::{adaptive_motion_interval, ControllerInputBus, ControllerInputRx};
@@ -43,12 +45,128 @@ use crate::state::{
 };
 use crate::wire::{caps_to_proto, display_from_proto, perms_from_proto, perms_to_proto};
 
+enum FallbackCredential {
+    None,
+    /// Unattended access password held only in zeroizing memory for the session's lifetime;
+    /// cleared immediately on manual disconnect, permanent auth rejection, or session teardown.
+    UnattendedPassword(Zeroizing<String>),
+    /// In-session one-time reconnect password (from `"password"` mode): consumed and zeroized
+    /// immediately upon a single fallback re-authentication if `ResumeToken` expires.
+    OneTimePassword(Zeroizing<String>),
+    /// Explicitly trusted unattended device (no password material required).
+    TrustedDevice,
+}
+
+pub(crate) struct ReconnectAuthVault {
+    resume_token: Zeroizing<String>,
+    fallback: FallbackCredential,
+}
+
+impl ReconnectAuthVault {
+    fn new(auth_method: &str, password: Zeroizing<String>, initial_resume_token: &str) -> Self {
+        let method = auth_method.trim().to_ascii_lowercase();
+        let fallback = match method.as_str() {
+            "unattended" if !password.is_empty() => FallbackCredential::UnattendedPassword(password),
+            "password" if !password.is_empty() => FallbackCredential::OneTimePassword(password),
+            "trusted" => FallbackCredential::TrustedDevice,
+            _ => FallbackCredential::None,
+        };
+        Self {
+            resume_token: Zeroizing::new(initial_resume_token.to_string()),
+            fallback,
+        }
+    }
+
+    fn resume_token_clone(&self) -> Option<Zeroizing<String>> {
+        if self.resume_token.is_empty() {
+            None
+        } else {
+            Some(self.resume_token.clone())
+        }
+    }
+
+    fn set_resume_token(&mut self, token: &str) {
+        self.resume_token.zeroize();
+        self.resume_token = Zeroizing::new(token.to_string());
+    }
+
+    fn clear_resume_token(&mut self) {
+        self.resume_token.zeroize();
+    }
+
+    fn has_fallback(&self) -> bool {
+        !matches!(self.fallback, FallbackCredential::None)
+    }
+
+    fn has_any_recovery_material(&self) -> bool {
+        !self.resume_token.is_empty() || self.has_fallback()
+    }
+
+    fn has_secret_password(&self) -> bool {
+        matches!(
+            self.fallback,
+            FallbackCredential::UnattendedPassword(ref p)
+                | FallbackCredential::OneTimePassword(ref p)
+                if !p.is_empty()
+        )
+    }
+
+    fn peek_fallback(&self) -> Option<(&'static str, Zeroizing<String>)> {
+        match &self.fallback {
+            FallbackCredential::UnattendedPassword(p) => Some(("unattended", p.clone())),
+            FallbackCredential::OneTimePassword(p) => Some(("password", p.clone())),
+            FallbackCredential::TrustedDevice => Some(("trusted", Zeroizing::new(String::new()))),
+            FallbackCredential::None => None,
+        }
+    }
+
+    fn consume_if_one_time(&mut self) {
+        if matches!(self.fallback, FallbackCredential::OneTimePassword(_)) {
+            self.fallback = FallbackCredential::None;
+        }
+    }
+
+    fn zeroize_all(&mut self) {
+        self.resume_token.zeroize();
+        self.fallback = FallbackCredential::None;
+    }
+}
+
+impl Drop for ReconnectAuthVault {
+    fn drop(&mut self) {
+        self.zeroize_all();
+    }
+}
+
+/// Computes jittered exponential backoff for automatic session reconnection:
+/// - `attempt == 0`: immediate fast reconnect (`0ms`, or server `retry_after_hint_ms` if rate-limited)
+/// - `attempt == 1`: ~500ms (±20% jitter)
+/// - `attempt == 2`: ~1000ms (±20% jitter)
+/// - `attempt == 3`: ~2000ms (±20% jitter)
+/// - `attempt == 4`: ~4000ms (±20% jitter)
+/// - `attempt >= 5`: capped at ~8000ms (±20% jitter)
+pub(crate) fn compute_reconnect_backoff(attempt: u32, retry_after_hint_ms: u32) -> Duration {
+    let hint = retry_after_hint_ms.min(15_000) as u64;
+    if attempt == 0 {
+        return Duration::from_millis(hint);
+    }
+    let shift = attempt.saturating_sub(1).min(4);
+    let base_ms = 500u64.saturating_mul(1u64 << shift).min(8_000);
+    let jitter_pct: i64 = rand::thread_rng().gen_range(-20..=20);
+    let jittered_ms = ((base_ms as i64) * (100 + jitter_pct) / 100).max(100) as u64;
+    Duration::from_millis(jittered_ms.max(hint))
+}
+
 pub struct ActiveControllerHandle {
     pub session_id: String,
+    pub current_session_id: RwLock<String>,
     pub peer_id: String,
     pub session_epoch: Arc<AtomicU32>,
     pub stop: Arc<AtomicBool>,
     pub manual_disconnect: Arc<AtomicBool>,
+    pub permanent_reject: AtomicBool,
+    pub stop_notify: Arc<Notify>,
+    pub(crate) auth_vault: Mutex<ReconnectAuthVault>,
     pub ctrl_tx: Mutex<mpsc::Sender<ControlFrame>>,
     pub input_bus: Mutex<ControllerInputBus>,
     pub media_pref: Arc<Mutex<ActiveMediaPreference>>,
@@ -124,21 +242,41 @@ pub(crate) fn apply_controller_audio_snapshot(
 }
 
 impl ActiveControllerHandle {
+    pub fn active_session_id(&self) -> String {
+        let cur = self.current_session_id.read().clone();
+        if cur.is_empty() {
+            self.session_id.clone()
+        } else {
+            cur
+        }
+    }
+
+    pub fn clear_reconnect_secrets(&self) {
+        self.auth_vault.lock().zeroize_all();
+    }
+
+    pub fn has_in_memory_fallback_secret_for_test(&self) -> bool {
+        self.auth_vault.lock().has_secret_password()
+    }
+
     pub fn send_control(&self, cf: ControlFrame) {
         let tx = self.ctrl_tx.lock().clone();
         let _ = tx.try_send(cf);
     }
 
     pub fn disconnect(&self, core: &SharedNodeCore) {
-        self.manual_disconnect.store(true, Ordering::Relaxed);
-        self.stop.store(true, Ordering::Relaxed);
+        self.manual_disconnect.store(true, Ordering::Release);
+        self.stop.store(true, Ordering::Release);
+        self.clear_reconnect_secrets();
+        self.stop_notify.notify_waiters();
         let epoch = self.session_epoch.load(Ordering::Relaxed);
+        let sid = self.active_session_id();
         if let Ok(cf) = ControlFrame::from_proto(
             MessageType::SessionStop,
             0,
             epoch,
             &pb::SessionStop {
-                session_id: self.session_id.clone(),
+                session_id: sid,
                 reason: "控制端主动断开连接".into(),
                 revoke_resume: true,
             },
@@ -413,9 +551,16 @@ pub type FrameHook = Arc<dyn Fn(&DecodedReadyFrame) + Send + Sync>;
 
 pub async fn run_controller_session(
     core: Arc<SharedNodeCore>,
-    opts: ConnectOptions,
+    mut opts: ConnectOptions,
     on_frame_for_test: Option<FrameHook>,
 ) -> Result<Arc<ActiveControllerHandle>> {
+    // Immediately move sensitive credentials out of `ConnectOptions` into `Zeroizing` memory
+    // so subsequent clones of `opts` never carry plaintext passwords or one-time invite tokens.
+    let init_password = Zeroizing::new(opts.password.clone());
+    opts.password.zeroize();
+    let mut init_invite_token = Zeroizing::new(opts.invite_token.clone());
+    opts.invite_token.zeroize();
+
     let target = parse_target(&opts)?;
     let cfg_snap = core.config.read().clone();
     let local_id = core
@@ -443,55 +588,53 @@ pub async fn run_controller_session(
 
     let manual_disconnect = Arc::new(AtomicBool::new(false));
     let stop = Arc::new(AtomicBool::new(false));
+    let stop_notify = Arc::new(Notify::new());
     let session_epoch_arc = Arc::new(AtomicU32::new(0));
     let (dummy_ctrl_tx, _) = mpsc::channel(64);
-    let (dummy_bus, _) = ControllerInputBus::new(64, None);
     let media_pref = Arc::new(Mutex::new(ActiveMediaPreference::default()));
     let low_bw_arc = Arc::new(AtomicBool::new(false));
     let degraded_arc = Arc::new(AtomicBool::new(false));
-
-    let active_handle = Arc::new(ActiveControllerHandle {
-        session_id: String::new(),
-        peer_id: opts.endpoint_id.clone(),
-        session_epoch: Arc::clone(&session_epoch_arc),
-        stop: Arc::clone(&stop),
-        manual_disconnect: Arc::clone(&manual_disconnect),
-        ctrl_tx: Mutex::new(dummy_ctrl_tx.clone()),
-        input_bus: Mutex::new(dummy_bus),
-        media_pref: Arc::clone(&media_pref),
-        low_bandwidth_mode: Arc::clone(&low_bw_arc),
-        degraded_mode: Arc::clone(&degraded_arc),
-        local_view_only: AtomicBool::new(false),
-        host_audio_muted: AtomicBool::new(false),
-        audio_unavailable_reason: Mutex::new(None),
-        viewport: Mutex::new(None),
-        audio_player: Mutex::new(None),
-        conn: Mutex::new(None),
-        pending_outgoing_files: Arc::new(Mutex::new(HashMap::new())),
-        pending_incoming_files: Arc::new(Mutex::new(HashMap::new())),
-        active_incoming_plans: Arc::new(Mutex::new(HashMap::new())),
-        received_frame_count: Arc::clone(&received_frame_count),
-        last_received_frame_id: Arc::clone(&last_rx_frame_id),
-    });
+    let pending_outgoing_files = Arc::new(Mutex::new(HashMap::new()));
+    let pending_incoming_files = Arc::new(Mutex::new(HashMap::new()));
+    let active_incoming_plans = Arc::new(Mutex::new(HashMap::new()));
 
     // 1. Establish initial connection & complete AuthResult BEFORE spawning viewport and sending SessionStart,
     // so the Win32 D3D11 viewport is live and ready before the host starts emitting VideoConfig / IDR frames.
     let first_conn = core.network.connect(target.clone()).await?;
-    let (mut ctrl_send, ctrl_recv, auth_ok, host_hello, displays) =
-        match perform_controller_auth_handshake(&core, &first_conn, &local_id, &opts, None).await {
-            Ok(v) => v,
-            Err(e) => {
+    let init_creds = HandshakeCreds::Initial {
+        auth_method: &opts.auth_method,
+        invite_id: &opts.invite_id,
+        invite_token: &init_invite_token,
+        password: &init_password,
+        requested_preset: &opts.requested_preset,
+        requested_permissions: opts.requested_permissions,
+    };
+    let (mut ctrl_send, ctrl_recv, mut auth_ok, host_hello, displays) =
+        match perform_controller_auth_handshake(&first_conn, &local_id, &opts.endpoint_id, init_creds)
+            .await
+        {
+            Ok(v) => {
+                // One-time invite token has been redeemed; scrub immediately from memory.
+                init_invite_token.zeroize();
+                v
+            }
+            Err(fail) => {
+                init_invite_token.zeroize();
                 core.network
                     .disconnect(&first_conn, "auth handshake failed");
-                return Err(e);
+                return Err(fail.err);
             }
         };
 
-    let session_id = auth_ok.session_id.clone();
+    let initial_session_id = auth_ok.session_id.clone();
     let mut epoch = auth_ok.session_epoch;
     session_epoch_arc.store(epoch, Ordering::Release);
-    let mut resume_token = auth_ok.resume_token.clone();
-    let prev_session_id = session_id.clone();
+    let auth_vault = ReconnectAuthVault::new(
+        &opts.auth_method,
+        init_password,
+        &auth_ok.resume_token,
+    );
+    auth_ok.resume_token.zeroize();
 
     let mut granted = auth_ok
         .granted_permissions
@@ -531,7 +674,6 @@ pub async fn run_controller_session(
             lim_for_input.notify_realtime_activity();
         })),
     );
-    *active_handle.input_bus.lock() = input_bus.clone();
 
     let kf_trigger = Arc::new(AtomicBool::new(false));
     let mut viewport_opt: Option<NativeViewportHandle> = None;
@@ -539,6 +681,7 @@ pub async fn run_controller_session(
         let bus_cb = input_bus.clone();
         let kf_cb = Arc::clone(&kf_trigger);
         let stop_cb = Arc::clone(&manual_disconnect);
+        let notify_cb = Arc::clone(&stop_notify);
         let title = if host_hello.device_name.is_empty() {
             format!("RemoteDesktop — {}", &opts.endpoint_id[..opts.endpoint_id.len().min(10)])
         } else {
@@ -563,7 +706,8 @@ pub async fn run_controller_session(
                 kf_cb.store(true, Ordering::Relaxed);
             }),
             Arc::new(move || {
-                stop_cb.store(true, Ordering::Relaxed);
+                stop_cb.store(true, Ordering::Release);
+                notify_cb.notify_waiters();
             }),
         ) {
             Ok(vp) => vp,
@@ -587,6 +731,7 @@ pub async fn run_controller_session(
         &resolved_video,
         &init_pref_snap,
         None,
+        false,
     )
     .await
     {
@@ -637,12 +782,16 @@ pub async fn run_controller_session(
 
     // Store mutable handle into `SharedNodeCore`
     let handle_box = Arc::new(ActiveControllerHandle {
-        session_id: session_id.clone(),
+        session_id: initial_session_id.clone(),
+        current_session_id: RwLock::new(initial_session_id.clone()),
         peer_id: opts.endpoint_id.clone(),
         session_epoch: Arc::clone(&session_epoch_arc),
         stop: Arc::clone(&stop),
         manual_disconnect: Arc::clone(&manual_disconnect),
-        ctrl_tx: Mutex::new(dummy_ctrl_tx.clone()),
+        permanent_reject: AtomicBool::new(false),
+        stop_notify: Arc::clone(&stop_notify),
+        auth_vault: Mutex::new(auth_vault),
+        ctrl_tx: Mutex::new(dummy_ctrl_tx),
         input_bus: Mutex::new(input_bus),
         media_pref: Arc::clone(&media_pref),
         low_bandwidth_mode: Arc::clone(&low_bw_arc),
@@ -653,26 +802,25 @@ pub async fn run_controller_session(
         viewport: Mutex::new(viewport_opt),
         audio_player: Mutex::new(audio_player_opt),
         conn: Mutex::new(Some(first_conn.clone())),
-        pending_outgoing_files: Arc::clone(&active_handle.pending_outgoing_files),
-        pending_incoming_files: Arc::clone(&active_handle.pending_incoming_files),
-        active_incoming_plans: Arc::clone(&active_handle.active_incoming_plans),
+        pending_outgoing_files,
+        pending_incoming_files,
+        active_incoming_plans,
         received_frame_count: Arc::clone(&received_frame_count),
         last_received_frame_id: Arc::clone(&last_rx_frame_id),
     });
     *core.controller_handle.lock() = Some(Arc::clone(&handle_box));
 
-    if will_init_audio
-    {
+    if will_init_audio {
         let aud_conn = first_conn.clone();
         let aud_handle = Arc::clone(&handle_box);
         let aud_core = Arc::clone(&core);
-        let aud_sid = session_id.clone();
         let frame_dur_ms = cfg_snap.audio.frame_duration_ms;
         tokio::spawn(async move {
             if let Err(msg) = check_datagram_audio_support(&aud_conn) {
                 *aud_handle.audio_unavailable_reason.lock() = Some(msg.clone());
+                let active_sid = aud_handle.active_session_id();
                 let mut snap = aud_core.snapshot.write();
-                if snap.session_id == aud_sid {
+                if snap.session_id == active_sid {
                     snap.audio_available = false;
                     snap.audio_status = msg.clone();
                 }
@@ -683,8 +831,9 @@ pub async fn run_controller_session(
                 });
                 return;
             }
+            let init_ep = aud_handle.session_epoch.load(Ordering::Relaxed);
             let res = tokio::task::spawn_blocking(move || {
-                ControllerAudioPlayer::start(frame_dur_ms, epoch)
+                ControllerAudioPlayer::start(frame_dur_ms, init_ep)
             })
             .await;
             match res {
@@ -693,6 +842,7 @@ pub async fn run_controller_session(
                         player.stop();
                         return;
                     }
+                    player.set_epoch(aud_handle.session_epoch.load(Ordering::Relaxed));
                     let user_enabled = aud_handle.media_pref.lock().audio_user_enabled;
                     let (permitted, paused_by_qos) = {
                         let s = aud_core.snapshot.read();
@@ -702,8 +852,9 @@ pub async fn run_controller_session(
                     player.set_muted(!permitted || !user_enabled || paused_by_qos || host_muted);
                     *aud_handle.audio_unavailable_reason.lock() = None;
                     *aud_handle.audio_player.lock() = Some(player);
+                    let active_sid = aud_handle.active_session_id();
                     let mut snap = aud_core.snapshot.write();
-                    if snap.session_id == aud_sid {
+                    if snap.session_id == active_sid {
                         apply_controller_audio_snapshot(
                             &mut snap,
                             permitted,
@@ -718,8 +869,9 @@ pub async fn run_controller_session(
                 Ok(Err(rd_audio::AudioAvailability::DeviceUnavailable(msg)))
                 | Ok(Err(rd_audio::AudioAvailability::DisabledNoDatagram(msg))) => {
                     *aud_handle.audio_unavailable_reason.lock() = Some(msg.clone());
+                    let active_sid = aud_handle.active_session_id();
                     let mut snap = aud_core.snapshot.write();
-                    if snap.session_id == aud_sid {
+                    if snap.session_id == active_sid {
                         snap.audio_available = false;
                         snap.audio_status = msg.clone();
                     }
@@ -736,7 +888,7 @@ pub async fn run_controller_session(
     core.set_session_state(
         SessionFsmState::Active,
         SessionRole::Controller,
-        &session_id,
+        &initial_session_id,
         epoch,
         &opts.endpoint_id,
         &host_hello.device_name,
@@ -747,12 +899,11 @@ pub async fn run_controller_session(
         &audio_status,
     );
 
-    // Spawn supervisor task maintaining active session + up to 30s seamless resume reconnect
+    // Spawn supervisor task maintaining active session + seamless jittered-backoff auto-reconnect
     let sup_core = Arc::clone(&core);
     let sup_handle = Arc::clone(&handle_box);
-    let sup_opts = opts.clone();
-    let sup_cfg = cfg_snap.clone();
-    let sup_local = local_id.clone();
+    let sup_opts = opts;
+    let sup_local = local_id;
     let sup_target = target;
     let sup_displays = displays;
     let sup_kf_trigger = kf_trigger;
@@ -760,6 +911,7 @@ pub async fn run_controller_session(
 
     tokio::spawn(async move {
         let input_rx_shared = Arc::new(tokio::sync::Mutex::new(input_rx));
+        let mut cur_session_id = initial_session_id;
         let mut cur_conn = first_conn;
         let mut cur_send = ctrl_send;
         let mut cur_recv = ctrl_recv;
@@ -774,13 +926,13 @@ pub async fn run_controller_session(
         loop {
             sup_core.telemetry.reset_session();
             sup_core.telemetry.update_with(|s| {
-                s.session_id = session_id.clone();
+                s.session_id = cur_session_id.clone();
                 s.session_epoch = epoch;
             });
             sup_core.set_session_state(
                 SessionFsmState::Active,
                 SessionRole::Controller,
-                &session_id,
+                &cur_session_id,
                 epoch,
                 &sup_opts.endpoint_id,
                 &cur_host_name,
@@ -819,10 +971,11 @@ pub async fn run_controller_session(
                 cur_send,
                 cur_recv,
                 epoch,
-                &session_id,
+                &cur_session_id,
                 &mut granted,
                 &mut cur_displays,
                 &mut active_disp_num,
+                sup_opts.headless_viewport,
                 Arc::clone(&input_rx_shared),
                 Arc::clone(&sup_kf_trigger),
                 Arc::clone(&clipboard_mgr),
@@ -837,23 +990,54 @@ pub async fn run_controller_session(
                 .label()
                 .to_string();
             // Always close and remove the dropped connection from `NetworkEngine::state.connections`
-            // before exiting or attempting `SessionResume` reconnect.
+            // before exiting or attempting seamless reconnect.
             sup_core.network.disconnect(&cur_conn, "connection ended");
+            *sup_handle.conn.lock() = None;
+            // Drain any stale discrete/motion events accumulated during link stall/teardown.
+            input_rx_shared.lock().await.clear_stale_events();
 
-            if sup_handle.manual_disconnect.load(Ordering::Relaxed)
-                || sup_handle.stop.load(Ordering::Relaxed)
-                || !sup_cfg.network.reconnect_enabled
-                || resume_token.is_empty()
-            {
+            let live_cfg = sup_core.config.read().clone();
+            let viewport_closed_by_user = !sup_opts.headless_viewport
+                && !sup_handle
+                    .viewport
+                    .lock()
+                    .as_ref()
+                    .is_some_and(|vp| vp.is_open());
+            if viewport_closed_by_user {
+                sup_handle.manual_disconnect.store(true, Ordering::Release);
+            }
+
+            let can_attempt_reconnect = !sup_handle.manual_disconnect.load(Ordering::Relaxed)
+                && !sup_handle.stop.load(Ordering::Relaxed)
+                && !sup_handle.permanent_reject.load(Ordering::Relaxed)
+                && live_cfg.network.reconnect_enabled
+                && sup_handle.auth_vault.lock().has_any_recovery_material();
+
+            if !can_attempt_reconnect {
                 break;
             }
 
-            // Attempt seamless reconnect within 30s window
-            info!(reason = %drop_reason, session_id = %session_id, "connection dropped; entering 30s SessionResume reconnect loop");
+            // Keep NativeViewportHandle ALIVE across reconnects and update badge for instant user visibility.
+            if let Some(vp) = sup_handle.viewport.lock().as_ref() {
+                vp.set_path_badge("断线重连中...");
+            }
+
+            let window_ms = sup_opts
+                .reconnect_window_ms
+                .unwrap_or(live_cfg.network.reconnect_window_ms)
+                .clamp(2_000, 300_000);
+            let max_attempts = sup_opts.max_reconnect_attempts.unwrap_or(32).max(1);
+            info!(
+                reason = %drop_reason,
+                session_id = %cur_session_id,
+                window_ms,
+                max_attempts,
+                "connection dropped unexpectedly; entering SessionFsmState::Reconnecting loop"
+            );
             sup_core.set_session_state(
                 SessionFsmState::Reconnecting,
                 SessionRole::Controller,
-                &session_id,
+                &cur_session_id,
                 epoch,
                 &sup_opts.endpoint_id,
                 &cur_host_name,
@@ -861,97 +1045,353 @@ pub async fn run_controller_session(
                 cur_displays.clone(),
                 active_disp_num,
                 audio_available,
-                "30s 断线重连中...",
+                "断线自动重连中...",
             );
 
-            let deadline =
-                Instant::now() + Duration::from_millis(sup_cfg.network.reconnect_window_ms.min(30_000));
-            let mut reconnected = None;
-            while Instant::now() < deadline && !sup_handle.manual_disconnect.load(Ordering::Relaxed) {
-                if let Ok(new_conn) = sup_core.network.connect(sup_target.clone()).await {
-                    if sup_handle.manual_disconnect.load(Ordering::Relaxed) {
-                        sup_core
-                            .network
-                            .disconnect(&new_conn, "manual disconnect during resume");
+            struct ReconnectedSession {
+                conn: PeerConnection,
+                send: SendStream,
+                recv: RecvStream,
+                auth: pb::AuthResult,
+                host_hello: pb::HostHello,
+                displays: Vec<DisplayInfo>,
+                is_resumed: bool,
+            }
+
+            let deadline = Instant::now() + Duration::from_millis(window_ms);
+            let mut attempt = 0u32;
+            let mut retry_after_hint_ms = 0u32;
+            let mut reconnected: Option<ReconnectedSession> = None;
+
+            while Instant::now() < deadline && attempt < max_attempts {
+                if should_abort_reconnect(&sup_handle, sup_opts.headless_viewport) {
+                    break;
+                }
+                if !sup_handle.auth_vault.lock().has_any_recovery_material() {
+                    break;
+                }
+
+                let backoff = compute_reconnect_backoff(attempt, retry_after_hint_ms);
+                retry_after_hint_ms = 0;
+                if !backoff.is_zero() {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    let wait_for = backoff.min(rem);
+                    if !wait_for.is_zero()
+                        && sleep_unless_reconnect_cancelled(
+                            wait_for,
+                            &sup_handle,
+                            sup_opts.headless_viewport,
+                        )
+                        .await
+                    {
                         break;
                     }
-                    let resume_info = (
-                        prev_session_id.as_str(),
-                        resume_token.as_str(),
-                        sup_handle.last_received_frame_id.load(Ordering::Relaxed),
-                    );
+                }
+                if Instant::now() >= deadline
+                    || should_abort_reconnect(&sup_handle, sup_opts.headless_viewport)
+                {
+                    break;
+                }
+
+                attempt = attempt.saturating_add(1);
+                sup_core.snapshot.write().reconnect_attempt = attempt;
+
+                let rem_dial = deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_secs(6))
+                    .max(Duration::from_millis(600));
+
+                // Stage A: Prioritize fast `ResumeToken` recovery if still available.
+                let maybe_resume_tok = sup_handle.auth_vault.lock().resume_token_clone();
+                if let Some(res_tok) = maybe_resume_tok {
+                    if let Ok(Ok(new_conn)) =
+                        tokio::time::timeout(rem_dial, sup_core.network.connect(sup_target.clone()))
+                            .await
+                    {
+                        if should_abort_reconnect(&sup_handle, sup_opts.headless_viewport) {
+                            sup_core
+                                .network
+                                .disconnect(&new_conn, "manual disconnect during resume");
+                            break;
+                        }
+                        let last_fid = sup_handle.last_received_frame_id.load(Ordering::Relaxed);
+                        let creds = HandshakeCreds::Resume {
+                            prev_session_id: &cur_session_id,
+                            resume_token: &res_tok,
+                        };
+                        match perform_controller_auth_handshake(
+                            &new_conn,
+                            &sup_local,
+                            &sup_opts.endpoint_id,
+                            creds,
+                        )
+                        .await
+                        {
+                            Ok((mut s, r, mut ar, hh, disps)) => {
+                                // Persist rotated resume_token immediately BEFORE `send_controller_session_start`
+                                // so a transient drop during SessionResume never loses the newly rotated token!
+                                sup_handle.auth_vault.lock().set_resume_token(&ar.resume_token);
+                                let resume_wire_tok = Zeroizing::new(ar.resume_token.clone());
+                                ar.resume_token.zeroize();
+
+                                let disp_w = disps
+                                    .iter()
+                                    .find(|d| d.numeric_id == hh.active_display_numeric_id)
+                                    .map(|d| d.width)
+                                    .unwrap_or(init_w);
+                                let disp_h = disps
+                                    .iter()
+                                    .find(|d| d.numeric_id == hh.active_display_numeric_id)
+                                    .map(|d| d.height)
+                                    .unwrap_or(init_h);
+                                let resume_resolved = resolve_connect_video_targets(
+                                    &sup_opts, disp_w, disp_h, &live_cfg,
+                                );
+                                let resume_pref = sup_handle.media_pref.lock().clone();
+                                match send_controller_session_start(
+                                    &mut s,
+                                    &ar,
+                                    &hh,
+                                    &live_cfg,
+                                    &resume_resolved,
+                                    &resume_pref,
+                                    Some((
+                                        cur_session_id.as_str(),
+                                        resume_wire_tok.as_str(),
+                                        last_fid,
+                                    )),
+                                    true,
+                                )
+                                .await
+                                {
+                                    Ok(()) => {
+                                        reconnected = Some(ReconnectedSession {
+                                            conn: new_conn,
+                                            send: s,
+                                            recv: r,
+                                            auth: ar,
+                                            host_hello: hh,
+                                            displays: disps,
+                                            is_resumed: true,
+                                        });
+                                        break;
+                                    }
+                                    Err(e) => {
+                                        warn!(error = %e, attempt, "SessionResume send_start failed");
+                                        close_controller_conn(
+                                            &sup_core,
+                                            &new_conn,
+                                            20,
+                                            "resume start failed",
+                                        );
+                                        continue;
+                                    }
+                                }
+                            }
+                            Err(fail) => {
+                                warn!(
+                                    error = %fail.err,
+                                    attempt,
+                                    rejected_by_host = fail.rejected_by_host,
+                                    "SessionResume handshake failed"
+                                );
+                                close_controller_conn(&sup_core, &new_conn, 20, "resume failed");
+                                retry_after_hint_ms = fail.retry_after_ms;
+                                if fail.rejected_by_host && fail.retry_after_ms == 0 {
+                                    // Host explicitly rejected the ResumeToken (expired, revoked, or host restarted).
+                                    sup_handle.auth_vault.lock().clear_resume_token();
+                                } else if fail.rejected_by_host
+                                    && !fail.err.to_string().contains("频繁")
+                                {
+                                    // ResumeToken rejected with backoff hint (e.g. token expired/invalid); drop stale token
+                                    // so Stage B fallback credential (if present) can re-authenticate cleanly.
+                                    sup_handle.auth_vault.lock().clear_resume_token();
+                                } else {
+                                    // Pure network/timeout failure: keep ResumeToken for next backoff attempt.
+                                    continue;
+                                }
+                            }
+                        }
+                    } else {
+                        continue;
+                    }
+                }
+
+                // Stage B: If `ResumeToken` expired or host lost in-memory state, seamlessly fall back
+                // to zeroizing in-session one-time password / unattended password / trusted auth!
+                let maybe_fallback = sup_handle.auth_vault.lock().peek_fallback();
+                let Some((fb_method, fb_password)) = maybe_fallback else {
+                    if sup_handle.auth_vault.lock().resume_token_clone().is_none() {
+                        break;
+                    }
+                    continue;
+                };
+
+                if retry_after_hint_ms > 0 {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    let cool = Duration::from_millis(retry_after_hint_ms as u64).min(rem);
+                    retry_after_hint_ms = 0;
+                    if !cool.is_zero()
+                        && sleep_unless_reconnect_cancelled(
+                            cool,
+                            &sup_handle,
+                            sup_opts.headless_viewport,
+                        )
+                        .await
+                    {
+                        break;
+                    }
+                }
+                if Instant::now() >= deadline
+                    || should_abort_reconnect(&sup_handle, sup_opts.headless_viewport)
+                {
+                    break;
+                }
+
+                let rem_dial2 = deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_secs(6))
+                    .max(Duration::from_millis(600));
+                if let Ok(Ok(new_conn)) =
+                    tokio::time::timeout(rem_dial2, sup_core.network.connect(sup_target.clone()))
+                        .await
+                {
+                    if should_abort_reconnect(&sup_handle, sup_opts.headless_viewport) {
+                        sup_core
+                            .network
+                            .disconnect(&new_conn, "manual disconnect during fallback re-auth");
+                        break;
+                    }
+                    let fb_creds = HandshakeCreds::Fallback {
+                        auth_method: fb_method,
+                        password: &fb_password,
+                        requested_preset: &sup_opts.requested_preset,
+                        requested_permissions: Some(granted),
+                    };
                     match perform_controller_auth_handshake(
-                        &sup_core,
                         &new_conn,
                         &sup_local,
-                        &sup_opts,
-                        Some(resume_info),
+                        &sup_opts.endpoint_id,
+                        fb_creds,
                     )
                     .await
                     {
-                        Ok((mut s, r, ar, hh, disps)) => {
-                            let resume_resolved =
-                                resolve_connect_video_targets(&sup_opts, init_w, init_h, &sup_cfg);
-                            let resume_pref = sup_handle.media_pref.lock().clone();
+                        Ok((mut s, r, mut ar, hh, disps)) => {
+                            {
+                                let mut vault = sup_handle.auth_vault.lock();
+                                // One-time session password is zeroized immediately after consumption!
+                                vault.consume_if_one_time();
+                                vault.set_resume_token(&ar.resume_token);
+                            }
+                            ar.resume_token.zeroize();
+
+                            let disp_w = disps
+                                .iter()
+                                .find(|d| d.numeric_id == hh.active_display_numeric_id)
+                                .map(|d| d.width)
+                                .unwrap_or(init_w);
+                            let disp_h = disps
+                                .iter()
+                                .find(|d| d.numeric_id == hh.active_display_numeric_id)
+                                .map(|d| d.height)
+                                .unwrap_or(init_h);
+                            let fb_resolved =
+                                resolve_connect_video_targets(&sup_opts, disp_w, disp_h, &live_cfg);
+                            let fb_pref = sup_handle.media_pref.lock().clone();
                             match send_controller_session_start(
                                 &mut s,
                                 &ar,
                                 &hh,
-                                &sup_cfg,
-                                &resume_resolved,
-                                &resume_pref,
-                                Some(resume_info),
+                                &live_cfg,
+                                &fb_resolved,
+                                &fb_pref,
+                                None,
+                                true,
                             )
                             .await
                             {
                                 Ok(()) => {
-                                    reconnected = Some((new_conn, s, r, ar, hh, disps));
+                                    reconnected = Some(ReconnectedSession {
+                                        conn: new_conn,
+                                        send: s,
+                                        recv: r,
+                                        auth: ar,
+                                        host_hello: hh,
+                                        displays: disps,
+                                        is_resumed: false,
+                                    });
                                     break;
                                 }
                                 Err(e) => {
-                                    warn!(error = %e, "SessionResume send_start failed");
+                                    warn!(error = %e, attempt, "fallback SessionStart send failed");
                                     close_controller_conn(
                                         &sup_core,
                                         &new_conn,
                                         20,
-                                        "resume start failed",
+                                        "fallback start failed",
                                     );
                                 }
                             }
                         }
-                        Err(e) => {
-                            warn!(error = %e, "SessionResume handshake attempt failed");
-                            close_controller_conn(&sup_core, &new_conn, 20, "resume failed");
+                        Err(fail) => {
+                            warn!(
+                                error = %fail.err,
+                                attempt,
+                                rejected_by_host = fail.rejected_by_host,
+                                "fallback re-authentication attempt failed"
+                            );
+                            close_controller_conn(&sup_core, &new_conn, 20, "fallback auth failed");
+                            retry_after_hint_ms = fail.retry_after_ms;
+                            if fail.rejected_by_host && !fail.err.to_string().contains("频繁") {
+                                // Host permanently rejected the fallback credential (wrong password,
+                                // unattended disabled, or blocked): scrub memory secrets and stop!
+                                sup_handle.permanent_reject.store(true, Ordering::Release);
+                                sup_handle.clear_reconnect_secrets();
+                                break;
+                            }
                         }
                     }
                 }
-                tokio::time::sleep(Duration::from_millis(900)).await;
             }
 
-            let Some((new_conn, new_send, new_recv, new_auth, new_hh, new_disps)) = reconnected
+            let Some(ReconnectedSession {
+                conn: new_conn,
+                send: new_send,
+                recv: new_recv,
+                auth: new_auth,
+                host_hello: new_hh,
+                displays: new_disps,
+                is_resumed,
+            }) = reconnected
             else {
                 break;
             };
 
-            // Verify monotonic epoch bump!
-            if new_auth.session_epoch <= epoch {
+            // Verify monotonic epoch bump for in-process SessionResume, or valid epoch >= 1 for fresh re-auth!
+            if (is_resumed && new_auth.session_epoch <= epoch) || new_auth.session_epoch == 0 {
                 warn!(
                     old = epoch,
                     new = new_auth.session_epoch,
-                    "host returned non-monotonic epoch on resume; aborting"
+                    is_resumed,
+                    "host returned invalid/non-monotonic epoch on reconnect; aborting"
                 );
                 close_controller_conn(&sup_core, &new_conn, 21, "non-monotonic epoch");
                 break;
             }
+            cur_session_id = new_auth.session_id.clone();
+            *sup_handle.current_session_id.write() = cur_session_id.clone();
             epoch = new_auth.session_epoch;
             sup_handle.session_epoch.store(epoch, Ordering::Release);
-            resume_token = new_auth.resume_token;
             if let Some(p) = new_auth.granted_permissions.as_ref() {
                 granted = perms_from_proto(p);
             }
             cur_host_name = new_hh.device_name;
+            active_disp_num = new_hh.active_display_numeric_id;
             cur_displays = new_disps;
             *sup_handle.conn.lock() = Some(new_conn.clone());
+
+            // Drain any inputs queued while reconnecting & reset audio jitter/sequence + viewport state
+            input_rx_shared.lock().await.clear_stale_events();
             let effective_vo =
                 sup_handle.local_view_only.load(Ordering::Relaxed) || granted.is_view_only();
             let user_audio_on = sup_handle.media_pref.lock().audio_user_enabled;
@@ -959,19 +1399,38 @@ pub async fn run_controller_session(
             let paused_by_qos = sup_core.snapshot.read().audio_paused;
             if let Some(ap) = sup_handle.audio_player.lock().as_ref() {
                 ap.set_epoch(epoch);
-                ap.set_muted(!granted.receive_audio || !user_audio_on || paused_by_qos || host_muted);
+                let dgram_ok = check_datagram_audio_support(&new_conn).is_ok();
+                ap.set_muted(
+                    !dgram_ok || !granted.receive_audio || !user_audio_on || paused_by_qos || host_muted,
+                );
             }
+            let new_path_badge = sup_core
+                .network
+                .get_metrics(&new_conn)
+                .active_path_kind
+                .label();
             if let Some(vp) = sup_handle.viewport.lock().as_ref() {
                 vp.set_view_only(effective_vo);
                 vp.clear_for_new_config(active_disp_num, 1);
+                if let Some(active_d) = cur_displays
+                    .iter()
+                    .find(|d| d.numeric_id == active_disp_num)
+                    .or_else(|| cur_displays.first())
+                {
+                    vp.set_logical_display_size(active_d.width, active_d.height);
+                }
+                vp.set_path_badge(new_path_badge);
             }
+            // Immediately request fresh IDR keyframe so video recovers with zero delay
+            sup_kf_trigger.store(true, Ordering::Release);
             cur_conn = new_conn;
             cur_send = new_send;
             cur_recv = new_recv;
         }
 
-        // Cleanup
-        sup_handle.stop.store(true, Ordering::Relaxed);
+        // Cleanup & zeroize all in-memory reconnect credentials
+        sup_handle.stop.store(true, Ordering::Release);
+        sup_handle.clear_reconnect_secrets();
         if let Some(vp) = sup_handle.viewport.lock().take() {
             vp.close();
         }
@@ -982,18 +1441,16 @@ pub async fn run_controller_session(
             sup_core.network.disconnect(&c, "session ended");
         }
         sup_core.network.disconnect(&cur_conn, "session ended");
-        if sup_core
-            .controller_handle
-            .lock()
-            .as_ref()
-            .is_some_and(|h| h.session_id == session_id)
         {
-            *sup_core.controller_handle.lock() = None;
+            let mut slot = sup_core.controller_handle.lock();
+            if slot.as_ref().is_some_and(|h| Arc::ptr_eq(h, &sup_handle)) {
+                *slot = None;
+            }
         }
 
         let _ = sup_core.storage.record_session_history(&SessionHistoryRow {
             id: 0,
-            session_id: session_id.clone(),
+            session_id: cur_session_id.clone(),
             peer_id: sup_opts.endpoint_id.clone(),
             peer_name: cur_host_name,
             direction: "outbound".into(),
@@ -1006,7 +1463,7 @@ pub async fn run_controller_session(
         sup_core.set_session_state(
             SessionFsmState::Closed,
             SessionRole::None,
-            &session_id,
+            &cur_session_id,
             epoch,
             &sup_opts.endpoint_id,
             "",
@@ -1021,19 +1478,115 @@ pub async fn run_controller_session(
     Ok(handle_box)
 }
 
+fn should_abort_reconnect(handle: &ActiveControllerHandle, headless_viewport: bool) -> bool {
+    if handle.manual_disconnect.load(Ordering::Relaxed)
+        || handle.stop.load(Ordering::Relaxed)
+        || handle.permanent_reject.load(Ordering::Relaxed)
+    {
+        return true;
+    }
+    if !headless_viewport
+        && !handle
+            .viewport
+            .lock()
+            .as_ref()
+            .is_some_and(|vp| vp.is_open())
+    {
+        handle.manual_disconnect.store(true, Ordering::Release);
+        return true;
+    }
+    false
+}
+
+/// Sleeps up to `duration`, returning `true` immediately if the user manually disconnects
+/// or closes the native viewport window during the backoff interval.
+async fn sleep_unless_reconnect_cancelled(
+    duration: Duration,
+    handle: &ActiveControllerHandle,
+    headless_viewport: bool,
+) -> bool {
+    let deadline = tokio::time::Instant::now() + duration;
+    loop {
+        if should_abort_reconnect(handle, headless_viewport) {
+            return true;
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        let step = (deadline - now).min(Duration::from_millis(100));
+        tokio::select! {
+            _ = handle.stop_notify.notified() => {
+                if should_abort_reconnect(handle, headless_viewport) {
+                    return true;
+                }
+            }
+            _ = tokio::time::sleep(step) => {}
+        }
+    }
+}
+
+enum HandshakeCreds<'a> {
+    Initial {
+        auth_method: &'a str,
+        invite_id: &'a str,
+        invite_token: &'a str,
+        password: &'a str,
+        requested_preset: &'a str,
+        requested_permissions: Option<SessionPermissions>,
+    },
+    Resume {
+        prev_session_id: &'a str,
+        resume_token: &'a str,
+    },
+    Fallback {
+        auth_method: &'a str,
+        password: &'a str,
+        requested_preset: &'a str,
+        requested_permissions: Option<SessionPermissions>,
+    },
+}
+
+struct HandshakeFailure {
+    err: RdError,
+    retry_after_ms: u32,
+    rejected_by_host: bool,
+}
+
+impl From<RdError> for HandshakeFailure {
+    fn from(err: RdError) -> Self {
+        Self {
+            err,
+            retry_after_ms: 0,
+            rejected_by_host: false,
+        }
+    }
+}
+
 async fn perform_controller_auth_handshake(
-    _core: &SharedNodeCore,
     conn: &PeerConnection,
     local_id: &rd_core::DeviceIdentity,
-    opts: &ConnectOptions,
-    resume_info: Option<(&str, &str, u64)>,
-) -> Result<(
-    SendStream,
-    RecvStream,
-    pb::AuthResult,
-    pb::HostHello,
-    Vec<DisplayInfo>,
-)> {
+    expected_host_id: &str,
+    creds: HandshakeCreds<'_>,
+) -> std::result::Result<
+    (
+        SendStream,
+        RecvStream,
+        pb::AuthResult,
+        pb::HostHello,
+        Vec<DisplayInfo>,
+    ),
+    HandshakeFailure,
+> {
+    let remote_tls_id = conn.remote_endpoint_id();
+    if !expected_host_id.is_empty() && remote_tls_id != expected_host_id {
+        return Err(HandshakeFailure {
+            err: RdError::Security("对端 TLS EndpointId 与目标主机不匹配".into()),
+            retry_after_ms: 0,
+            rejected_by_host: true,
+        });
+    }
+
     let (mut ctrl_send, mut ctrl_recv) = conn
         .open_channel_bi(ChannelId::SessionControl, 0)
         .await?;
@@ -1052,39 +1605,101 @@ async fn perform_controller_auth_handshake(
     )
     .await?;
 
-    let hh_frame = read_control_frame(&mut ctrl_recv, |_, mt, _, _| {
-        if mt != MessageType::HostHello {
-            return Err(RdError::Protocol("期望 HostHello".into()));
-        }
-        Ok(())
-    })
-    .await?;
-    let host_hello: pb::HostHello = hh_frame.decode_proto()?;
-    let displays: Vec<DisplayInfo> = host_hello.displays.iter().map(display_from_proto).collect();
-
-    let (auth_method, prev_sid, res_tok) = if let Some((sid, tok, _)) = resume_info {
-        ("resume".to_string(), sid.to_string(), tok.to_string())
-    } else {
-        (opts.auth_method.clone(), String::new(), String::new())
-    };
-    let auth_req = pb::AuthRequest {
-        auth_method,
-        invite_id: opts.invite_id.clone(),
-        invite_token: opts.invite_token.clone(),
-        password: opts.password.clone(),
-        resume_token: res_tok,
-        previous_session_id: prev_sid,
-        requested_preset: opts.requested_preset.clone(),
-        requested_permissions: opts.requested_permissions.as_ref().map(perms_to_proto),
-    };
-    stream::send_control(
-        &mut ctrl_send,
-        &ControlFrame::from_proto(MessageType::AuthRequest, 2, 0, &auth_req)?,
+    let hh_frame = tokio::time::timeout(
+        Duration::from_secs(10),
+        read_control_frame(&mut ctrl_recv, |_, mt, _, _| {
+            if mt != MessageType::HostHello {
+                return Err(RdError::Protocol("期望 HostHello".into()));
+            }
+            Ok(())
+        }),
     )
-    .await?;
+    .await
+    .map_err(|_| RdError::Timeout("等待 HostHello 超时".into()))??;
+    let host_hello: pb::HostHello = hh_frame.decode_proto()?;
+    if host_hello.protocol_version != PROTOCOL_VERSION as u32
+        || (!host_hello.host_endpoint_id.is_empty() && host_hello.host_endpoint_id != remote_tls_id)
+    {
+        return Err(HandshakeFailure {
+            err: RdError::Security("HostHello 协议版本或主机身份校验失败".into()),
+            retry_after_ms: 0,
+            rejected_by_host: true,
+        });
+    }
+    let displays: Vec<DisplayInfo> = host_hello
+        .displays
+        .iter()
+        .take(32)
+        .map(display_from_proto)
+        .collect();
+
+    let (mut auth_req, auth_timeout) = match creds {
+        HandshakeCreds::Initial {
+            auth_method,
+            invite_id,
+            invite_token,
+            password,
+            requested_preset,
+            requested_permissions,
+        } => (
+            pb::AuthRequest {
+                auth_method: auth_method.to_string(),
+                invite_id: invite_id.to_string(),
+                invite_token: invite_token.to_string(),
+                password: password.to_string(),
+                resume_token: String::new(),
+                previous_session_id: String::new(),
+                requested_preset: requested_preset.to_string(),
+                requested_permissions: requested_permissions.as_ref().map(perms_to_proto),
+            },
+            Duration::from_secs(48),
+        ),
+        HandshakeCreds::Resume {
+            prev_session_id,
+            resume_token,
+        } => (
+            pb::AuthRequest {
+                auth_method: "resume".into(),
+                invite_id: String::new(),
+                invite_token: String::new(),
+                password: String::new(),
+                resume_token: resume_token.to_string(),
+                previous_session_id: prev_session_id.to_string(),
+                requested_preset: String::new(),
+                requested_permissions: None,
+            },
+            Duration::from_secs(8),
+        ),
+        HandshakeCreds::Fallback {
+            auth_method,
+            password,
+            requested_preset,
+            requested_permissions,
+        } => (
+            pb::AuthRequest {
+                auth_method: auth_method.to_string(),
+                invite_id: String::new(),
+                invite_token: String::new(),
+                password: password.to_string(),
+                resume_token: String::new(),
+                previous_session_id: String::new(),
+                requested_preset: requested_preset.to_string(),
+                requested_permissions: requested_permissions.as_ref().map(perms_to_proto),
+            },
+            Duration::from_secs(12),
+        ),
+    };
+
+    let auth_frame_res = ControlFrame::from_proto(MessageType::AuthRequest, 2, 0, &auth_req);
+    // Immediately scrub temporary protobuf credential strings regardless of encode/send outcome
+    auth_req.password.zeroize();
+    auth_req.invite_token.zeroize();
+    auth_req.resume_token.zeroize();
+    let auth_cf = auth_frame_res?;
+    stream::send_control(&mut ctrl_send, &auth_cf).await?;
 
     let ar_frame = tokio::time::timeout(
-        Duration::from_secs(48),
+        auth_timeout,
         read_control_frame(&mut ctrl_recv, |_, mt, _, _| {
             if mt != MessageType::AuthResult {
                 return Err(RdError::Protocol("期望 AuthResult".into()));
@@ -1094,14 +1709,20 @@ async fn perform_controller_auth_handshake(
     )
     .await
     .map_err(|_| RdError::Timeout("等待对端认证结果超时".into()))??;
-    let auth_res: pb::AuthResult = ar_frame.decode_proto()?;
+    let mut auth_res: pb::AuthResult = ar_frame.decode_proto()?;
     if !auth_res.accepted {
-        return Err(RdError::Auth(auth_res.reason));
+        auth_res.resume_token.zeroize();
+        return Err(HandshakeFailure {
+            err: RdError::Auth(auth_res.reason),
+            retry_after_ms: auth_res.retry_after_ms,
+            rejected_by_host: true,
+        });
     }
 
     Ok((ctrl_send, ctrl_recv, auth_res, host_hello, displays))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn send_controller_session_start(
     ctrl_send: &mut SendStream,
     auth_res: &pb::AuthResult,
@@ -1110,19 +1731,18 @@ async fn send_controller_session_start(
     resolved: &ResolvedVideoTargets,
     active_pref: &ActiveMediaPreference,
     resume_info: Option<(&str, &str, u64)>,
+    replay_active_pref_on_fresh_start: bool,
 ) -> Result<()> {
     let epoch = auth_res.session_epoch;
     if let Some((sid, tok, last_fid)) = resume_info {
-        let msg = pb::SessionResume {
+        let mut msg = pb::SessionResume {
             session_id: sid.into(),
             resume_token: tok.into(),
             last_received_frame_id: last_fid,
         };
-        stream::send_control(
-            ctrl_send,
-            &ControlFrame::from_proto(MessageType::SessionResume, 3, epoch, &msg)?,
-        )
-        .await?;
+        let cf_res = ControlFrame::from_proto(MessageType::SessionResume, 3, epoch, &msg);
+        msg.resume_token.zeroize();
+        stream::send_control(ctrl_send, &cf_res?).await?;
 
         // Immediately replay active user video & audio preferences on SessionResume so a
         // constrained/low-bandwidth session NEVER resets back to 60fps / 6Mbps after reconnect!
@@ -1160,13 +1780,28 @@ async fn send_controller_session_start(
             .await?;
         }
     } else {
+        let (req_w, req_h, req_fps, req_br) = if replay_active_pref_on_fresh_start {
+            (
+                active_pref.max_width,
+                active_pref.max_height,
+                active_pref.target_fps,
+                active_pref.max_bitrate_kbps,
+            )
+        } else {
+            (
+                resolved.wire_width,
+                resolved.wire_height,
+                resolved.target_fps,
+                resolved.target_bitrate_kbps,
+            )
+        };
         let msg = pb::SessionStart {
             session_id: auth_res.session_id.clone(),
             preferred_display_numeric_id: host_hello.active_display_numeric_id,
-            requested_width: resolved.wire_width,
-            requested_height: resolved.wire_height,
-            requested_fps: resolved.target_fps,
-            requested_bitrate_kbps: resolved.target_bitrate_kbps,
+            requested_width: req_w,
+            requested_height: req_h,
+            requested_fps: req_fps,
+            requested_bitrate_kbps: req_br,
             prefer_view_only: auth_res
                 .granted_permissions
                 .as_ref()
@@ -1188,12 +1823,46 @@ async fn send_controller_session_start(
         )
         .await?;
 
-        // Always propagate explicit video targets, degradation policy, or ABR toggle so host ABR
-        // starts with the user's exact low-bandwidth/clarity preference on frame 1.
-        if resolved.has_explicit_override
+        if replay_active_pref_on_fresh_start {
+            let sq = pb::SetQuality {
+                preset_id: active_pref.preset_id.clone(),
+                max_width: active_pref.max_width,
+                max_height: active_pref.max_height,
+                target_fps: active_pref.target_fps,
+                max_bitrate_kbps: active_pref.max_bitrate_kbps,
+                adaptive: active_pref.adaptive,
+                degradation_policy: active_pref.degradation_policy.clone(),
+                min_bitrate_kbps: active_pref.min_bitrate_kbps,
+                min_fps: active_pref.min_fps,
+            };
+            stream::send_control(
+                ctrl_send,
+                &ControlFrame::from_proto(MessageType::SetQuality, 4, epoch, &sq)?,
+            )
+            .await?;
+
+            if !active_pref.audio_user_enabled {
+                let ac = pb::AudioControl {
+                    enabled: false,
+                    muted: true,
+                    reason: "fallback_reauth_audio_pref".into(),
+                    target_bitrate_kbps: 0,
+                    channels: 0,
+                    dtx: true,
+                    congestion_paused: false,
+                };
+                stream::send_control(
+                    ctrl_send,
+                    &ControlFrame::from_proto(MessageType::AudioControl, 5, epoch, &ac)?,
+                )
+                .await?;
+            }
+        } else if resolved.has_explicit_override
             || !resolved.adaptive
             || resolved.degradation_policy != DegradationPolicy::Balanced
         {
+            // Always propagate explicit video targets, degradation policy, or ABR toggle so host ABR
+            // starts with the user's exact low-bandwidth/clarity preference on frame 1.
             let sq = pb::SetQuality {
                 preset_id: resolved.preset_id.clone(),
                 max_width: resolved.wire_width,
@@ -1250,12 +1919,14 @@ async fn drive_single_controller_connection(
     granted: &mut SessionPermissions,
     displays: &mut Vec<DisplayInfo>,
     active_disp_num: &mut u32,
+    headless_viewport: bool,
     input_rx_shared: Arc<tokio::sync::Mutex<ControllerInputRx>>,
     kf_trigger: Arc<AtomicBool>,
     clipboard_mgr: Arc<ClipboardSyncManager>,
     on_frame_for_test: Option<FrameHook>,
 ) -> String {
     let conn_stop = Arc::new(AtomicBool::new(false));
+    let last_peer_activity_ms = Arc::new(AtomicU64::new(unix_ms()));
     let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<ControlFrame>(128);
     *handle.ctrl_tx.lock() = ctrl_tx.clone();
 
@@ -1278,13 +1949,15 @@ async fn drive_single_controller_connection(
 
     // Control Writer Task
     let cw_stop = Arc::clone(&conn_stop);
+    let cw_notify = Arc::clone(&handle.stop_notify);
     let cw_task = tokio::spawn(async move {
         while let Some(cf) = ctrl_rx.recv().await {
             if cw_stop.load(Ordering::Relaxed) {
                 break;
             }
             if stream::send_control(&mut ctrl_send, &cf).await.is_err() {
-                cw_stop.store(true, Ordering::Relaxed);
+                cw_stop.store(true, Ordering::Release);
+                cw_notify.notify_waiters();
                 break;
             }
         }
@@ -1732,6 +2405,7 @@ async fn drive_single_controller_connection(
     let dg_ctrl_tx = ctrl_tx.clone();
     let dg_handle = Arc::clone(&handle);
     let dg_dispatch = dispatch_video_frame.clone();
+    let dg_activity = Arc::clone(&last_peer_activity_ms);
     let dg_task = tokio::spawn(async move {
         while !dg_stop.load(Ordering::Relaxed) {
             let Ok(raw) = dg_conn.read_datagram().await else {
@@ -1740,6 +2414,7 @@ async fn drive_single_controller_connection(
             if raw.len() < 2 {
                 continue;
             }
+            dg_activity.store(unix_ms(), Ordering::Relaxed);
             if raw[1] == ChannelId::Audio as u8 {
                 if let Some(ap) = dg_handle.audio_player.lock().as_ref() {
                     ap.push_datagram(&raw);
@@ -1775,6 +2450,7 @@ async fn drive_single_controller_connection(
     let uni_clip = Arc::clone(&clipboard_mgr);
     let uni_handle = Arc::clone(&handle);
     let uni_perms_snap = *granted;
+    let uni_activity = Arc::clone(&last_peer_activity_ms);
     let uni_task = tokio::spawn(async move {
         let mut uni_children = tokio::task::JoinSet::new();
         while !uni_stop.load(Ordering::Relaxed) {
@@ -1786,6 +2462,7 @@ async fn drive_single_controller_connection(
             if uhdr.session_epoch != session_epoch {
                 continue;
             }
+            uni_activity.store(unix_ms(), Ordering::Relaxed);
             match uhdr.channel {
                 ChannelId::Video => {
                     let rx_p = Arc::clone(&uni_rx_pipe);
@@ -1903,21 +2580,61 @@ async fn drive_single_controller_connection(
         }
     });
 
-    // Periodic Ping / ReceiverReport / PathWatch task (NEVER blocks on clipboard I/O!)
+    // Periodic Bidirectional Heartbeat Watchdog / ReceiverReport / PathWatch task
     let tick_stop = Arc::clone(&conn_stop);
     let tick_core = Arc::clone(&core);
     let tick_handle = Arc::clone(&handle);
+    let tick_conn = conn.clone();
     let tick_ctrl = ctrl_tx.clone();
     let tick_rx_pipe = Arc::clone(&rx_pipe);
     let tick_kf = Arc::clone(&kf_trigger);
+    let tick_activity = Arc::clone(&last_peer_activity_ms);
     let tick_task = tokio::spawn(async move {
         let mut ping_seq = 0u64;
         let mut last_path = PathKind::Unknown;
         let mut last_ping_at = Instant::now();
         while !tick_stop.load(Ordering::Relaxed) {
-            tokio::time::sleep(Duration::from_millis(250)).await;
-            if tick_stop.load(Ordering::Relaxed) || tick_handle.manual_disconnect.load(Ordering::Relaxed) {
-                tick_stop.store(true, Ordering::Relaxed);
+            let hb_cfg_ms = tick_core
+                .config
+                .read()
+                .network
+                .quic
+                .heartbeat_interval_ms
+                .clamp(250, 5_000);
+            let step_ms = (hb_cfg_ms / 3).clamp(100, 250);
+            tokio::time::sleep(Duration::from_millis(step_ms)).await;
+            if tick_stop.load(Ordering::Relaxed)
+                || tick_handle.manual_disconnect.load(Ordering::Relaxed)
+                || tick_handle.stop.load(Ordering::Relaxed)
+            {
+                tick_stop.store(true, Ordering::Release);
+                tick_handle.stop_notify.notify_waiters();
+                break;
+            }
+            if !headless_viewport
+                && !tick_handle
+                    .viewport
+                    .lock()
+                    .as_ref()
+                    .is_some_and(|vp| vp.is_open())
+            {
+                tick_handle.manual_disconnect.store(true, Ordering::Release);
+                tick_stop.store(true, Ordering::Release);
+                tick_handle.stop_notify.notify_waiters();
+                break;
+            }
+            let watchdog_timeout_ms = (hb_cfg_ms * 3).clamp(1_000, 10_000);
+            let idle_ms = unix_ms().saturating_sub(tick_activity.load(Ordering::Relaxed));
+            if tick_conn.raw().close_reason().is_some() || idle_ms > watchdog_timeout_ms {
+                warn!(
+                    idle_ms,
+                    watchdog_timeout_ms,
+                    quic_closed = tick_conn.raw().close_reason().is_some(),
+                    "controller watchdog detected dead connection; triggering auto-reconnect"
+                );
+                tick_stop.store(true, Ordering::Release);
+                close_controller_conn(&tick_core, &tick_conn, 28, "controller heartbeat timeout");
+                tick_handle.stop_notify.notify_waiters();
                 break;
             }
             let ps = path_watcher.latest();
@@ -2055,7 +2772,8 @@ async fn drive_single_controller_connection(
                 }
             }
 
-            if last_ping_at.elapsed() >= Duration::from_secs(2) {
+            let ping_interval = Duration::from_millis(hb_cfg_ms.min(2_000));
+            if last_ping_at.elapsed() >= ping_interval {
                 last_ping_at = Instant::now();
                 ping_seq += 1;
                 if let Ok(cf) = ControlFrame::from_proto(
@@ -2143,20 +2861,37 @@ async fn drive_single_controller_connection(
     // Control Reader loop (this task drives connection lifetime and handles VideoConfig / DisplayList / FileOffer / Stop)
     let mut exit_reason = "stream closed".to_string();
     while !conn_stop.load(Ordering::Relaxed) {
-        let cf = match read_control_frame(&mut ctrl_recv, |_, _, _, ep| {
-            if ep != session_epoch {
-                return Err(RdError::Protocol("控制流会话代数不匹配".into()));
+        let frame_res = tokio::select! {
+            biased;
+            _ = handle.stop_notify.notified() => {
+                if conn_stop.load(Ordering::Relaxed)
+                    || handle.manual_disconnect.load(Ordering::Relaxed)
+                    || handle.stop.load(Ordering::Relaxed)
+                {
+                    exit_reason = "connection stopped".into();
+                    break;
+                }
+                continue;
             }
-            Ok(())
-        })
-        .await
-        {
+            _ = conn.closed() => {
+                exit_reason = "quic connection closed".into();
+                break;
+            }
+            res = read_control_frame(&mut ctrl_recv, |_, _, _, ep| {
+                if ep != session_epoch {
+                    return Err(RdError::Protocol("控制流会话代数不匹配".into()));
+                }
+                Ok(())
+            }) => res,
+        };
+        let cf = match frame_res {
             Ok(f) => f,
             Err(e) => {
                 exit_reason = e.to_string();
                 break;
             }
         };
+        last_peer_activity_ms.store(unix_ms(), Ordering::Relaxed);
 
         match cf.message_type {
             MessageType::VideoConfig => {
@@ -2347,8 +3082,29 @@ async fn drive_single_controller_connection(
                         message: err_msg.message.clone(),
                     });
                     if err_msg.fatal {
+                        if matches!(err_msg.code, 4001 | 4003 | 4030) {
+                            handle.permanent_reject.store(true, Ordering::Release);
+                            handle.clear_reconnect_secrets();
+                        }
                         exit_reason = err_msg.message;
                         break;
+                    }
+                }
+            }
+            MessageType::Ping => {
+                if let Ok(p) = cf.decode_proto::<pb::Ping>() {
+                    let pong = pb::Pong {
+                        ping_timestamp_us: p.timestamp_us,
+                        host_timestamp_us: rd_core::monotonic_us(),
+                        sequence: p.sequence,
+                    };
+                    if let Ok(out) = ControlFrame::from_proto(
+                        MessageType::Pong,
+                        cf.request_id,
+                        session_epoch,
+                        &pong,
+                    ) {
+                        let _ = ctrl_tx.try_send(out);
                     }
                 }
             }
@@ -2518,7 +3274,9 @@ async fn drive_single_controller_connection(
                 if let Ok(st) = cf.decode_proto::<pb::SessionStop>() {
                     exit_reason = st.reason;
                     if st.revoke_resume {
-                        handle.manual_disconnect.store(true, Ordering::Relaxed);
+                        handle.permanent_reject.store(true, Ordering::Release);
+                        handle.manual_disconnect.store(true, Ordering::Release);
+                        handle.clear_reconnect_secrets();
                     }
                 }
                 break;

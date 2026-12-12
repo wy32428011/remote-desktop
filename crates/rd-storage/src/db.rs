@@ -231,6 +231,26 @@ impl Storage {
     }
 
     pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        let lower_key = key.trim().to_ascii_lowercase();
+        if matches!(
+            lower_key.as_str(),
+            "password"
+                | "host_password"
+                | "unattended_password"
+                | "private_key"
+                | "secret_key"
+                | "resume_token"
+                | "invite_token"
+        ) {
+            return Err(RdError::Security(format!(
+                "安全策略禁止在 app_settings 中明文存储敏感凭据键: {key}"
+            )));
+        }
+        if lower_key == "host_password_hash" && !value.is_empty() && !value.starts_with("$argon2") {
+            return Err(RdError::Security(
+                "host_password_hash 必须为有效的 Argon2id PHC 哈希格式".into(),
+            ));
+        }
         let conn = self.conn.lock();
         conn.execute(
             "INSERT INTO app_settings (setting_key, setting_value)
@@ -240,6 +260,19 @@ impl Storage {
         )
         .map_err(|e| RdError::Storage(format!("写入 app_settings 失败: {e}")))?;
         Ok(())
+    }
+
+    /// Reserves a monotonically increasing `session_epoch` base across process restarts
+    /// so a restarted host never reuses a recently active `session_epoch`.
+    pub fn reserve_epoch_base(&self, step: u32) -> Result<u32> {
+        let prev = self
+            .get_setting("last_session_epoch")?
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(0);
+        let inc = step.clamp(1, 1024);
+        let next_reserved = prev.saturating_add(inc).min(u32::MAX - 65_536);
+        self.set_setting("last_session_epoch", &next_reserved.to_string())?;
+        Ok(prev.saturating_add(1).max(1))
     }
 
     pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
@@ -436,11 +469,14 @@ impl Storage {
     }
 
     pub fn append_security_audit(&self, event_type: &str, peer_id: &str, detail: &str) -> Result<()> {
+        let safe_detail = sanitize_audit_detail(detail, 1024);
+        let safe_peer = truncate_utf8(peer_id, 128);
+        let safe_event = truncate_utf8(event_type, 96);
         let conn = self.conn.lock();
         conn.execute(
             "INSERT INTO security_audit (event_type, peer_id, detail, event_time)
              VALUES (?1, ?2, ?3, ?4)",
-            params![event_type, peer_id, detail, unix_ms() as i64],
+            params![safe_event, safe_peer, safe_detail, unix_ms() as i64],
         )
         .map_err(|e| RdError::Storage(format!("写入安全审计失败: {e}")))?;
         Ok(())
@@ -586,6 +622,27 @@ impl Storage {
     }
 }
 
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn sanitize_audit_detail(detail: &str, max_bytes: usize) -> String {
+    if detail.contains("$argon2")
+        || detail.contains("rd-invite://v1/")
+        || detail.contains("-----BEGIN ")
+    {
+        return "<REDACTED_SENSITIVE_DETAIL>".to_string();
+    }
+    truncate_utf8(detail, max_bytes).to_string()
+}
+
 fn trust_to_str(t: TrustStatus) -> &'static str {
     match t {
         TrustStatus::Untrusted => "untrusted",
@@ -685,6 +742,27 @@ mod tests {
             .unwrap();
         assert_eq!(storage.list_security_audit(10).unwrap().len(), 1);
         assert_eq!(storage.list_quality_profiles().unwrap().len(), 8);
+
+        // Security guard: plaintext password / secret keys must be rejected by set_setting
+        assert!(storage.set_setting("host_password", "PlainSecret").is_err());
+        assert!(storage.set_setting("resume_token", "tok123").is_err());
+        assert!(storage.set_setting("host_password_hash", "not_argon2").is_err());
+        storage
+            .set_setting("host_password_hash", "$argon2id$v=19$m=19456,t=2,p=1$c2FsdA$aGFzaA")
+            .unwrap();
+        storage.set_setting("host_password_hash", "").unwrap();
+
+        // Security audit redaction guard
+        storage
+            .append_security_audit("leak_probe", "ep-peer-1", "bad $argon2id$v=19$secret")
+            .unwrap();
+        let audits = storage.list_security_audit(5).unwrap();
+        assert!(!audits[0].detail.contains("$argon2"));
+
+        // Monotonic epoch base reservation across simulated restarts
+        let e1 = storage.reserve_epoch_base(16).unwrap();
+        let e2 = storage.reserve_epoch_base(16).unwrap();
+        assert!(e2 > e1);
 
         drop(storage);
         let _ = std::fs::remove_dir_all(&tmp);

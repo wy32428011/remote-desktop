@@ -184,6 +184,21 @@ impl ControllerInputRx {
     pub fn motion_notified(&self) -> tokio::sync::futures::Notified<'_> {
         self.motion_notify.notified()
     }
+
+    /// Drains any queued discrete keys/clicks and pending coalesced pointer motion accumulated
+    /// while a session link was disconnected/reconnecting so stale inputs are never replayed
+    /// onto a newly resumed or re-authenticated session epoch.
+    pub fn clear_stale_events(&mut self) {
+        {
+            let mut m = self.motion.lock();
+            m.pending_abs = None;
+            m.pending_rel_dx = 0;
+            m.pending_rel_dy = 0;
+            m.pending_wheel_dx = 0;
+            m.pending_wheel_dy = 0;
+        }
+        while self.reliable_rx.try_recv().is_ok() {}
+    }
 }
 
 /// Computes adaptive pointer motion pacing interval based on link path, RTT, loss, and QoS state:
@@ -664,5 +679,28 @@ mod tests {
             adaptive_motion_interval(PathKind::Ipv4Direct, 40.0, 0.0, true, false),
             Duration::from_millis(45)
         );
+    }
+
+    #[test]
+    fn clear_stale_events_drains_both_reliable_and_coalesced_motion_tracks() {
+        let (bus, mut rx) = ControllerInputBus::new(64, None);
+        assert!(bus.push(ViewportInputEvent::Key {
+            scancode: 0x1E,
+            extended: false,
+            pressed: true,
+        }));
+        assert!(bus.push(ViewportInputEvent::MouseMoveAbs {
+            display_numeric_id: 0,
+            x_norm: 0.5,
+            y_norm: 0.5,
+            pointer_seq: 10,
+            topology_epoch: 1,
+        }));
+        assert!(bus.push(ViewportInputEvent::MouseWheel { dx: 0, dy: 120 }));
+
+        rx.clear_stale_events();
+        assert!(!rx.has_pending_motion());
+        assert!(rx.take_pending_abs().is_none());
+        assert!(rx.reliable_rx.try_recv().is_err());
     }
 }

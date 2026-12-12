@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
+use zeroize::Zeroize;
 
 const INVITE_LINK_PREFIX: &str = "rd-invite://v1/";
 const MAX_INVITE_TEXT_LEN: usize = 8192;
@@ -155,9 +156,23 @@ struct IssuedInviteRecord {
     redeemed_by: Option<String>,
 }
 
+impl Drop for IssuedInviteRecord {
+    fn drop(&mut self) {
+        self.token_hash.zeroize();
+    }
+}
+
 /// Host-side single-use invite ledger storing only BLAKE3 token digests and authoritative expiry.
 pub struct InviteManager {
     records: Mutex<HashMap<String, IssuedInviteRecord>>,
+}
+
+impl std::fmt::Debug for InviteManager {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InviteManager")
+            .field("records_count", &self.records.lock().len())
+            .finish()
+    }
 }
 
 impl Default for InviteManager {
@@ -187,6 +202,7 @@ impl InviteManager {
 
         let invite_id = hex::encode(id_bytes);
         let invite_token = URL_SAFE_NO_PAD.encode(tok_bytes);
+        tok_bytes.zeroize();
         let token_hash = *blake3::hash(invite_token.as_bytes()).as_bytes();
 
         let mut guard = self.records.lock();

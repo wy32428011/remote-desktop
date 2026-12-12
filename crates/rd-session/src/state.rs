@@ -114,6 +114,8 @@ pub struct SessionSnapshot {
     pub fit_mode: String,
     pub cas_sharpening: f32,
     pub view_only: bool,
+    #[serde(default)]
+    pub reconnect_attempt: u32,
     pub last_error: Option<String>,
 }
 
@@ -168,6 +170,7 @@ impl Default for SessionSnapshot {
             fit_mode: "fit".into(),
             cas_sharpening: 0.45,
             view_only: false,
+            reconnect_attempt: 0,
             last_error: None,
         }
     }
@@ -213,7 +216,7 @@ pub struct TransferUiItem {
     pub error: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ConnectOptions {
     pub endpoint_id: String,
     pub relay_urls: Vec<String>,
@@ -246,8 +249,35 @@ pub struct ConnectOptions {
     pub adaptive_bitrate: Option<bool>,
     #[serde(default)]
     pub degradation_policy: Option<String>,
+    #[serde(default)]
+    pub reconnect_window_ms: Option<u64>,
+    #[serde(default)]
+    pub max_reconnect_attempts: Option<u32>,
     pub cas_sharpening: f32,
     pub headless_viewport: bool,
+}
+
+impl std::fmt::Debug for ConnectOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectOptions")
+            .field("endpoint_id", &self.endpoint_id)
+            .field("relay_urls", &self.relay_urls)
+            .field("direct_addrs", &self.direct_addrs)
+            .field("auth_method", &self.auth_method)
+            .field("invite_id", &self.invite_id)
+            .field("invite_token", &"<redacted>")
+            .field("password", &"<redacted>")
+            .field("requested_preset", &self.requested_preset)
+            .field("quality_preset", &self.quality_preset)
+            .field("resolution_mode", &self.resolution_mode)
+            .field("quality_level", &self.quality_level)
+            .field("target_fps", &self.target_fps)
+            .field("target_bitrate_kbps", &self.target_bitrate_kbps)
+            .field("reconnect_window_ms", &self.reconnect_window_ms)
+            .field("max_reconnect_attempts", &self.max_reconnect_attempts)
+            .field("headless_viewport", &self.headless_viewport)
+            .finish()
+    }
 }
 
 impl Default for ConnectOptions {
@@ -272,6 +302,8 @@ impl Default for ConnectOptions {
             target_bitrate_kbps: None,
             adaptive_bitrate: None,
             degradation_policy: None,
+            reconnect_window_ms: None,
+            max_reconnect_attempts: None,
             cas_sharpening: 0.45,
             headless_viewport: false,
         }
