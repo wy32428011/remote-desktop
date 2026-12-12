@@ -28,8 +28,18 @@ pub struct ApplicationConfig {
     pub language: String,
     pub auto_start: bool,
     pub minimize_to_tray: bool,
+    #[serde(default = "default_true_bool")]
+    pub close_to_background: bool,
+    #[serde(default = "default_true_bool")]
+    pub prevent_sleep_when_unattended: bool,
+    #[serde(default = "default_true_bool")]
+    pub wake_display_on_connect: bool,
     pub auto_check_updates: bool,
     pub skipped_update_version: String,
+}
+
+fn default_true_bool() -> bool {
+    true
 }
 
 impl Default for ApplicationConfig {
@@ -39,6 +49,9 @@ impl Default for ApplicationConfig {
             language: "zh-CN".to_string(),
             auto_start: false,
             minimize_to_tray: true,
+            close_to_background: true,
+            prevent_sleep_when_unattended: true,
+            wake_display_on_connect: true,
             auto_check_updates: true,
             skipped_update_version: String::new(),
         }
@@ -306,6 +319,14 @@ impl Default for SecuritySettings {
     }
 }
 
+impl SecuritySettings {
+    /// Returns whether unattended access is explicitly enabled in configuration.
+    /// Runtime enforcement still requires an Argon2id host password to be configured.
+    pub fn is_unattended_enabled(&self) -> bool {
+        self.unattended_access
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LoggingSettings {
@@ -476,6 +497,9 @@ impl AppConfig {
             } else {
                 notices.push("已开启无人值守访问（需通过本机 Argon2id 密码或受信任设备免确认授权），请确保强口令安全".into());
             }
+            if self.application.prevent_sleep_when_unattended {
+                notices.push("无人值守防休眠守卫已启用：待命期间阻止系统空闲睡眠断网".into());
+            }
         }
 
         let active_custom_relays = if custom_relay_active {
@@ -546,8 +570,15 @@ minimize_to_tray = false
         let cfg = AppConfig::from_toml_str(legacy_toml).unwrap();
         assert_eq!(cfg.application.name, "LegacyHost");
         assert!(!cfg.application.minimize_to_tray);
+        assert!(cfg.application.close_to_background);
+        assert!(cfg.application.prevent_sleep_when_unattended);
+        assert!(cfg.application.wake_display_on_connect);
         assert!(cfg.application.auto_check_updates);
         assert_eq!(cfg.application.skipped_update_version, "");
+        assert!(
+            !cfg.security.is_unattended_enabled(),
+            "legacy config without security block must keep unattended disabled"
+        );
     }
 
     #[test]

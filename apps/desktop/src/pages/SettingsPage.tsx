@@ -33,6 +33,8 @@ import {
 export const SettingsPage: React.FC = () => {
   const storeConfig = useAppStore((s) => s.config);
   const hasHostPassword = useAppStore((s) => s.hasHostPassword);
+  const autostart = useAppStore((s) => s.autostart);
+  const powerAwake = useAppStore((s) => s.powerAwake);
   const loadBootstrap = useAppStore((s) => s.loadBootstrap);
   const setTab = useAppStore((s) => s.setTab);
   const updateState = useAppStore((s) => s.updateState);
@@ -183,45 +185,27 @@ export const SettingsPage: React.FC = () => {
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-        {/* 应用常规 */}
+        {/* 应用常规与无人值守守护驻留 */}
         <div className="console-card rounded-xl p-5 space-y-4">
           <h2 className="text-sm font-semibold text-slate-100 flex items-center gap-2">
             <Sliders className="w-4 h-4 text-cyan-400" />
-            <span>应用常规与日志</span>
+            <span>应用常规、开机自启与后台防休眠守护</span>
           </h2>
           <div className="space-y-3 text-xs">
-            <div>
-              <label className="block text-slate-400 mb-1">本机展示设备名称</label>
-              <input
-                value={draft.application.name}
-                onChange={(e) =>
-                  setDraft({
-                    ...draft,
-                    application: { ...draft.application, name: e.target.value },
-                  })
-                }
-                className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-slate-200 focus:outline-none focus:border-cyan-500/50"
-              />
-            </div>
-
-            <div className="grid grid-cols-2 gap-3">
-              <label className="flex items-center justify-between px-3 py-2.5 rounded-lg bg-slate-950/75 border border-slate-800 cursor-pointer">
-                <span className="text-slate-300">最小化到系统托盘</span>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="sm:col-span-2">
+                <label className="block text-slate-400 mb-1">本机展示设备名称</label>
                 <input
-                  type="checkbox"
-                  checked={draft.application.minimize_to_tray}
+                  value={draft.application.name}
                   onChange={(e) =>
                     setDraft({
                       ...draft,
-                      application: {
-                        ...draft.application,
-                        minimize_to_tray: e.target.checked,
-                      },
+                      application: { ...draft.application, name: e.target.value },
                     })
                   }
-                  className="accent-cyan-400"
+                  className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-slate-200 focus:outline-none focus:border-cyan-500/50"
                 />
-              </label>
+              </div>
 
               <div>
                 <label className="block text-slate-400 mb-1">日志级别</label>
@@ -240,6 +224,112 @@ export const SettingsPage: React.FC = () => {
                   <option value="warn">warn</option>
                   <option value="error">error</option>
                 </select>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <label className="flex items-center justify-between px-3 py-2.5 rounded-lg bg-slate-950/75 border border-slate-800 cursor-pointer">
+                <div>
+                  <div className="text-slate-200">Windows 开机自动启动</div>
+                  <div className="text-[11px] text-slate-500">登录时以 --minimized 静默后台启动</div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={draft.application.auto_start}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      application: {
+                        ...draft.application,
+                        auto_start: e.target.checked,
+                      },
+                    })
+                  }
+                  className="accent-cyan-400 shrink-0 ml-2"
+                />
+              </label>
+
+              <label className="flex items-center justify-between px-3 py-2.5 rounded-lg bg-slate-950/75 border border-slate-800 cursor-pointer">
+                <div>
+                  <div className="text-slate-200">关闭主窗口转入后台待命</div>
+                  <div className="text-[11px] text-slate-500">无人值守或活跃会话期间防误关断线</div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={draft.application.close_to_background ?? true}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      application: {
+                        ...draft.application,
+                        close_to_background: e.target.checked,
+                      },
+                    })
+                  }
+                  className="accent-cyan-400 shrink-0 ml-2"
+                />
+              </label>
+
+              <label className="flex items-center justify-between px-3 py-2.5 rounded-lg bg-slate-950/75 border border-slate-800 cursor-pointer">
+                <div>
+                  <div className="text-slate-200">无人值守期间防系统休眠断网</div>
+                  <div className="text-[11px] text-slate-500">阻止空闲睡眠掉线，允许屏幕正常息屏</div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={draft.application.prevent_sleep_when_unattended ?? true}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      application: {
+                        ...draft.application,
+                        prevent_sleep_when_unattended: e.target.checked,
+                      },
+                    })
+                  }
+                  className="accent-cyan-400 shrink-0 ml-2"
+                />
+              </label>
+
+              <label className="flex items-center justify-between px-3 py-2.5 rounded-lg bg-slate-950/75 border border-slate-800 cursor-pointer">
+                <div>
+                  <div className="text-slate-200">远程连入时唤醒显示器输出</div>
+                  <div className="text-[11px] text-slate-500">活跃被控会话期间保持屏幕画面不挂起</div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={draft.application.wake_display_on_connect ?? true}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      application: {
+                        ...draft.application,
+                        wake_display_on_connect: e.target.checked,
+                      },
+                    })
+                  }
+                  className="accent-cyan-400 shrink-0 ml-2"
+                />
+              </label>
+            </div>
+
+            <div className="rounded-lg bg-slate-950/80 border border-slate-800/90 px-3 py-2 space-y-1 text-[11px] text-slate-400">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span>
+                  防休眠状态：
+                  <strong className={powerAwake?.active ? "text-emerald-300 ml-1" : "text-slate-300 ml-1"}>
+                    {powerAwake?.reason ?? "遵循系统默认电源策略"}
+                  </strong>
+                </span>
+                <span className="font-mono text-slate-500">
+                  自启注册表：{autostart?.enabled ? "HKCU\\...\\Run 已写入" : "未注册"}
+                </span>
+              </div>
+              <div>
+                无头工控机/服务器纯 Rust CLI 模式：
+                <code className="font-mono text-cyan-300 ml-1">
+                  rd-desktop.exe --headless-host [--data-dir &lt;PATH&gt;]
+                </code>
               </div>
             </div>
           </div>

@@ -1,10 +1,21 @@
+mod headless;
 mod helper_worker;
 mod updater;
 
+use headless::{
+    parse_cli_launch_action, parse_gui_launch_options, resolve_default_desktop_data_dir,
+    should_intercept_close_to_background, sync_runtime_power_guard, CliLaunchAction,
+};
+use parking_lot::Mutex;
 use rd_core::{
     AppConfig, CapabilityManifest, DeviceIdentity, DisplayInfo, SessionPermissions, TrustStatus,
 };
 use rd_network::LanPeer;
+use rd_platform_windows::autostart::{self, AutostartStatus};
+use rd_platform_windows::power::{PowerAwakeGuard, PowerAwakeStatus};
+use rd_platform_windows::single_instance::{
+    try_acquire_single_instance, SingleInstanceGuard, SingleInstanceOutcome,
+};
 use rd_platform_windows::system_service::{self, SystemServiceStatus};
 use rd_security::{ConnectionInvite, InviteSummary};
 use rd_session::{
@@ -17,10 +28,12 @@ use rd_storage::{
 };
 use rd_telemetry::{init_logging, TelemetrySnapshot};
 use serde::Serialize;
-use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State};
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 use updater::{
     parse_release_version, validate_release_page_url, UpdateManager, UpdateStateSnapshot,
     DEFAULT_RELEASES_PAGE_URL,
@@ -29,6 +42,9 @@ use updater::{
 struct AppState {
     node: Arc<RemoteDesktopNode>,
     updater: Arc<UpdateManager>,
+    power_guard: Arc<PowerAwakeGuard>,
+    explicit_quit: Arc<AtomicBool>,
+    instance_guard: Mutex<Option<SingleInstanceGuard>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -49,69 +65,69 @@ pub struct BootstrapState {
     pub has_host_password: bool,
     pub is_elevated: bool,
     pub system_service: SystemServiceStatus,
+    pub autostart: AutostartStatus,
+    pub power_awake: PowerAwakeStatus,
+    pub close_to_background_active: bool,
     pub quality_profiles: Vec<QualityProfileRow>,
     pub relay_configs: Vec<RelayConfigRow>,
 }
 
-/// Handles headless Windows Service / SYSTEM Session Helper / SCM management CLI flags
-/// BEFORE initializing Tauri or WebView2. Returns `Some(exit_code)` if a service mode ran.
+/// Handles headless Windows Service / SYSTEM Session Helper / SCM management / `--headless-host` CLI flags
+/// BEFORE initializing Tauri or WebView2. Returns `Some(exit_code)` if a non-GUI mode ran.
 pub fn try_run_service_cli_mode() -> Option<i32> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let first = args.first()?.as_str();
-    match first {
-        "--service" => match system_service::run_windows_service_main() {
+    match parse_cli_launch_action(&args)? {
+        CliLaunchAction::WindowsService => match system_service::run_windows_service_main() {
             Ok(()) => Some(0),
             Err(_) => Some(1),
         },
-        "--session-helper" => {
-            let mut parent_pid: Option<u32> = None;
-            let mut session_id: u32 = 0;
-            let mut i = 1usize;
-            while i < args.len() {
-                match args[i].as_str() {
-                    "--parent-pid" if i + 1 < args.len() => {
-                        parent_pid = args[i + 1].parse().ok();
-                        i += 2;
-                    }
-                    "--session-id" if i + 1 < args.len() => {
-                        session_id = args[i + 1].parse().unwrap_or(0);
-                        i += 2;
-                    }
-                    _ => i += 1,
-                }
-            }
-            match helper_worker::run_session_helper_main(parent_pid, session_id) {
+        CliLaunchAction::SessionHelper {
+            parent_pid,
+            session_id,
+        } => match helper_worker::run_session_helper_main(parent_pid, session_id) {
+            Ok(()) => Some(0),
+            Err(_) => Some(1),
+        },
+        CliLaunchAction::InstallService => {
+            match system_service::install_and_start_system_service_elevated() {
                 Ok(()) => Some(0),
                 Err(_) => Some(1),
             }
         }
-        "--install-service" => match system_service::install_and_start_system_service_elevated() {
-            Ok(()) => Some(0),
-            Err(_) => Some(1),
-        },
-        "--install-service-if-elevated" => {
+        CliLaunchAction::InstallServiceIfElevated => {
             if rd_platform_windows::sysinfo::is_process_elevated() {
                 let _ = system_service::install_and_start_system_service_elevated();
             }
             Some(0)
         }
-        "--uninstall-service" => {
+        CliLaunchAction::UninstallService => {
             match system_service::stop_and_uninstall_system_service_elevated() {
                 Ok(()) => Some(0),
                 Err(_) => Some(1),
             }
         }
-        "--uninstall-service-if-elevated" => {
+        CliLaunchAction::UninstallServiceIfElevated => {
             if rd_platform_windows::sysinfo::is_process_elevated() {
                 let _ = system_service::stop_and_uninstall_system_service_elevated();
             }
             Some(0)
         }
-        "--stop-service" => {
+        CliLaunchAction::StopService => {
             let _ = system_service::stop_system_service_if_running();
             Some(0)
         }
-        _ => None,
+        CliLaunchAction::HeadlessHost { data_dir } => match headless::run_headless_host(data_dir) {
+            Ok(()) => Some(0),
+            Err(e) => {
+                error!(error = %e, "headless host exited with error");
+                eprintln!("无头被控端启动或运行失败: {e}");
+                Some(1)
+            }
+        },
+        CliLaunchAction::Help => {
+            headless::print_cli_help();
+            Some(0)
+        }
     }
 }
 
@@ -119,27 +135,122 @@ fn map_err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
+fn show_and_focus_main_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.show();
+        let _ = win.unminimize();
+        let _ = win.set_focus();
+    }
+}
+
+fn prepare_for_process_exit(state: &AppState, reason: &str) {
+    state.explicit_quit.store(true, Ordering::Release);
+    state.power_guard.release();
+    state.node.emergency_stop(reason);
+    let _ = state.instance_guard.lock().take();
+}
+
 #[tauri::command]
 fn get_bootstrap_state(state: State<'_, AppState>) -> Result<BootstrapState, String> {
     let node = &state.node;
+    let config = node.get_config();
+    let has_host_password = node.has_host_password();
+    let session = node.session_snapshot();
+    let power_awake = sync_runtime_power_guard(node, &state.power_guard);
+    let close_to_background_active =
+        should_intercept_close_to_background(false, &config, has_host_password, &session);
+
     Ok(BootstrapState {
         identity: node.identity(),
         displays: node.displays(),
         capabilities: node.capabilities(),
-        session: node.session_snapshot(),
+        session,
         telemetry: node.telemetry_snapshot(),
-        config: node.get_config(),
-        has_host_password: node.has_host_password(),
+        config,
+        has_host_password,
         is_elevated: rd_platform_windows::sysinfo::is_process_elevated(),
         system_service: system_service::query_system_service_status(),
+        autostart: autostart::query_autostart_status(),
+        power_awake,
+        close_to_background_active,
         quality_profiles: node.quality_profiles().unwrap_or_default(),
         relay_configs: node.relay_configs().unwrap_or_default(),
     })
 }
 
 #[tauri::command]
-fn relaunch_as_admin(app: AppHandle) -> Result<(), String> {
-    rd_platform_windows::sysinfo::relaunch_elevated().map_err(map_err)?;
+fn relaunch_as_admin(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    // Release single-instance guard only after UAC approval succeeds, or release around launch?
+    // Release before ShellExecuteW so the newly spawned elevated instance acquires Primary immediately;
+    // if the user cancels UAC, re-acquire single-instance guard cleanly.
+    let prev_guard = state.instance_guard.lock().take();
+    match rd_platform_windows::sysinfo::relaunch_elevated() {
+        Ok(()) => {
+            drop(prev_guard);
+            prepare_for_process_exit(&state, "客户端提权重启释放旧会话资源");
+            app.exit(0);
+            Ok(())
+        }
+        Err(e) => {
+            *state.instance_guard.lock() = prev_guard;
+            Err(map_err(e))
+        }
+    }
+}
+
+#[tauri::command]
+async fn get_autostart_status() -> AutostartStatus {
+    tokio::task::spawn_blocking(autostart::query_autostart_status)
+        .await
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+async fn set_autostart_enabled(
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<AutostartStatus, String> {
+    let status = tokio::task::spawn_blocking(move || autostart::set_autostart_enabled(enabled))
+        .await
+        .map_err(map_err)?
+        .map_err(map_err)?;
+
+    let mut cfg = state.node.get_config();
+    if cfg.application.auto_start != status.enabled {
+        cfg.application.auto_start = status.enabled;
+        let _ = state.node.update_config(cfg).await;
+    }
+    Ok(status)
+}
+
+#[tauri::command]
+fn get_power_awake_status(state: State<'_, AppState>) -> PowerAwakeStatus {
+    sync_runtime_power_guard(&state.node, &state.power_guard)
+}
+
+#[tauri::command]
+async fn set_prevent_sleep_unattended(
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<PowerAwakeStatus, String> {
+    let mut cfg = state.node.get_config();
+    cfg.application.prevent_sleep_when_unattended = enabled;
+    state.node.update_config(cfg).await.map_err(map_err)?;
+    Ok(sync_runtime_power_guard(&state.node, &state.power_guard))
+}
+
+#[tauri::command]
+fn hide_to_background(app: AppHandle) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("main") {
+        win.hide().map_err(map_err)?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn quit_application(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    info!("explicit quit_application invoked from console");
+    prepare_for_process_exit(&state, "用户显式完全退出客户端");
     app.exit(0);
     Ok(())
 }
@@ -219,12 +330,16 @@ fn list_active_invites(state: State<'_, AppState>) -> Vec<InviteSummary> {
 
 #[tauri::command]
 fn set_host_password(state: State<'_, AppState>, password: String) -> Result<(), String> {
-    state.node.set_host_password(&password).map_err(map_err)
+    state.node.set_host_password(&password).map_err(map_err)?;
+    let _ = sync_runtime_power_guard(&state.node, &state.power_guard);
+    Ok(())
 }
 
 #[tauri::command]
 fn clear_host_password(state: State<'_, AppState>) -> Result<(), String> {
-    state.node.clear_host_password().map_err(map_err)
+    state.node.clear_host_password().map_err(map_err)?;
+    let _ = sync_runtime_power_guard(&state.node, &state.power_guard);
+    Ok(())
 }
 
 #[tauri::command]
@@ -586,7 +701,20 @@ fn get_config(state: State<'_, AppState>) -> AppConfig {
 
 #[tauri::command]
 async fn update_config(state: State<'_, AppState>, config: AppConfig) -> Result<AppConfig, String> {
-    state.node.update_config(config).await.map_err(map_err)
+    let prev_auto_start = state.node.get_config().application.auto_start;
+    let saved = state.node.update_config(config).await.map_err(map_err)?;
+    if prev_auto_start != saved.application.auto_start {
+        let desired = saved.application.auto_start;
+        if let Err(e) =
+            tokio::task::spawn_blocking(move || autostart::set_autostart_enabled(desired))
+                .await
+                .map_err(map_err)?
+        {
+            warn!(error = %e, desired, "failed to sync Windows Run autostart registry");
+        }
+    }
+    let _ = sync_runtime_power_guard(&state.node, &state.power_guard);
+    Ok(saved)
 }
 
 #[tauri::command]
@@ -617,10 +745,19 @@ async fn download_and_install_update(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    state
+    state.explicit_quit.store(true, Ordering::Release);
+    state.power_guard.release();
+    let prev_guard = state.instance_guard.lock().take();
+    let res = state
         .updater
         .download_and_install(&app, &state.node)
-        .await
+        .await;
+    if res.is_err() {
+        state.explicit_quit.store(false, Ordering::Release);
+        *state.instance_guard.lock() = prev_guard;
+        let _ = sync_runtime_power_guard(&state.node, &state.power_guard);
+    }
+    res
 }
 
 #[tauri::command]
@@ -659,18 +796,106 @@ fn emit_session_snapshot(app: &AppHandle, snap: SessionSnapshot) {
     let _ = app.emit("session:snapshot", snap);
 }
 
+fn setup_system_tray(app: &tauri::App) {
+    let Ok(show_item) = MenuItem::with_id(app, "show", "打开 RemoteDesktop 主控制台", true, None::<&str>) else {
+        return;
+    };
+    let Ok(hide_item) = MenuItem::with_id(app, "hide", "隐藏窗口至后台待命", true, None::<&str>) else {
+        return;
+    };
+    let Ok(estop_item) = MenuItem::with_id(app, "estop", "紧急停止并释放远端输入", true, None::<&str>) else {
+        return;
+    };
+    let Ok(sep) = PredefinedMenuItem::separator(app) else {
+        return;
+    };
+    let Ok(quit_item) = MenuItem::with_id(app, "quit", "完全退出 RemoteDesktop", true, None::<&str>) else {
+        return;
+    };
+    let Ok(menu) = Menu::with_items(app, &[&show_item, &hide_item, &estop_item, &sep, &quit_item])
+    else {
+        return;
+    };
+
+    let mut builder = TrayIconBuilder::with_id("rd-main-tray")
+        .tooltip("RemoteDesktop — 远程桌面守护运行中")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app_handle, event| match event.id().as_ref() {
+            "show" => show_and_focus_main_window(app_handle),
+            "hide" => {
+                if let Some(win) = app_handle.get_webview_window("main") {
+                    let _ = win.hide();
+                }
+            }
+            "estop" => {
+                if let Some(st) = app_handle.try_state::<AppState>() {
+                    st.node.emergency_stop("用户在系统托盘触发紧急停止");
+                    let _ = sync_runtime_power_guard(&st.node, &st.power_guard);
+                }
+            }
+            "quit" => {
+                if let Some(st) = app_handle.try_state::<AppState>() {
+                    prepare_for_process_exit(&st, "用户在系统托盘选择完全退出");
+                }
+                app_handle.exit(0);
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                show_and_focus_main_window(tray.app_handle());
+            }
+        });
+
+    if let Some(icon) = app.default_window_icon().cloned() {
+        builder = builder.icon(icon);
+    }
+    if let Err(e) = builder.build(app) {
+        warn!(error = %e, "failed to initialize system tray icon; background wake via single-instance remains active");
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
-        .setup(|app| {
-            let data_dir = app
-                .path()
-                .app_local_data_dir()
-                .unwrap_or_else(|_| PathBuf::from("./data"));
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let gui_opts = parse_gui_launch_options(&raw_args);
+    let preflight_data_dir = gui_opts
+        .data_dir
+        .clone()
+        .unwrap_or_else(resolve_default_desktop_data_dir);
+
+    let primary_instance_guard = match try_acquire_single_instance(
+        &preflight_data_dir.to_string_lossy(),
+        !gui_opts.minimized,
+    ) {
+        SingleInstanceOutcome::Primary(guard) => guard,
+        SingleInstanceOutcome::SecondaryAlreadyRunning { .. } => {
+            return;
+        }
+    };
+
+    let instance_slot = Arc::new(Mutex::new(Some(primary_instance_guard)));
+    let instance_slot_setup = Arc::clone(&instance_slot);
+
+    let app = tauri::Builder::default()
+        .setup(move |app| {
+            let data_dir = gui_opts.data_dir.clone().unwrap_or_else(|| {
+                app.path()
+                    .app_local_data_dir()
+                    .unwrap_or_else(|_| resolve_default_desktop_data_dir())
+            });
             let _ = std::fs::create_dir_all(&data_dir);
 
             let node = Arc::new(RemoteDesktopNode::open(&data_dir, None)?);
             let updater = Arc::new(UpdateManager::new(data_dir.clone()));
+            let power_guard = Arc::new(PowerAwakeGuard::new());
+            let explicit_quit = Arc::new(AtomicBool::new(false));
             let cfg = node.get_config();
             init_logging(
                 &data_dir.join("logs"),
@@ -679,18 +904,42 @@ pub fn run() {
                 cfg.logging.max_files,
             );
             let proxy_report = rd_network::apply_process_proxy_policy(cfg.network.proxy_mode);
+            let initial_power = sync_runtime_power_guard(&node, &power_guard);
             info!(
                 data_dir = %data_dir.display(),
+                minimized_launch = gui_opts.minimized,
                 proxy_mode = ?proxy_report.mode,
                 env_proxy_detected = proxy_report.env_proxy_detected_originally,
                 cleared_proxy_vars = ?proxy_report.env_vars_cleared,
+                power_awake = initial_power.active,
                 "RemoteDesktop desktop console starting"
             );
 
-            // If already running elevated and the user previously installed the SYSTEM helper service,
-            // quietly ensure it is running and aligned with the current executable path.
-            tauri::async_runtime::spawn_blocking(|| {
+            // Wake hidden window whenever the user launches the desktop shortcut again
+            let taken_guard = instance_slot_setup.lock().take();
+            if let Some(ref g) = taken_guard {
+                let app_wake = app.handle().clone();
+                g.spawn_activation_listener(move || {
+                    show_and_focus_main_window(&app_wake);
+                });
+            }
+
+            setup_system_tray(app);
+
+            if gui_opts.minimized {
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.hide();
+                    info!("started silently in background (--minimized)");
+                }
+            }
+
+            // Reconcile SYSTEM helper service (if elevated) and Windows Run autostart path (if enabled)
+            let auto_start_cfg = cfg.application.auto_start;
+            tauri::async_runtime::spawn_blocking(move || {
                 system_service::sync_existing_service_if_elevated();
+                if auto_start_cfg {
+                    let _ = autostart::sync_autostart_with_config(true);
+                }
             });
 
             let app_handle = app.handle().clone();
@@ -720,13 +969,15 @@ pub fn run() {
                 }
             });
 
-            // 500ms Telemetry & Session snapshot pump (never emits video frames or keys)
+            // 500ms Telemetry & Session snapshot pump + PowerAwakeGuard reconciliation (never emits video frames or keys)
             let app_tele = app.handle().clone();
             let node_tele = Arc::clone(&node);
+            let power_tele = Arc::clone(&power_guard);
             tauri::async_runtime::spawn(async move {
                 let mut interval = tokio::time::interval(std::time::Duration::from_millis(500));
                 loop {
                     interval.tick().await;
+                    let _ = sync_runtime_power_guard(&node_tele, &power_tele);
                     let tsnap = node_tele.telemetry_snapshot();
                     let _ = app_tele.emit("telemetry:snapshot", tsnap);
                     emit_session_snapshot(&app_tele, node_tele.session_snapshot());
@@ -735,15 +986,29 @@ pub fn run() {
 
             // Event forwarder (recovers cleanly from broadcast::RecvError::Lagged instead of terminating)
             let app_ev = app.handle().clone();
+            let node_ev = Arc::clone(&node);
+            let power_ev = Arc::clone(&power_guard);
             let mut rx = node.subscribe_events();
             tauri::async_runtime::spawn(async move {
                 loop {
                     match rx.recv().await {
                         Ok(ev) => {
+                            if matches!(
+                                ev,
+                                SessionEvent::SessionStateChanged { .. }
+                                    | SessionEvent::EmergencyStopped { .. }
+                            ) {
+                                let _ = sync_runtime_power_guard(&node_ev, &power_ev);
+                            }
+                            if matches!(ev, SessionEvent::AuthPromptRequested(_)) {
+                                // Ensure hidden background host surfaces the auth approval modal to the local user
+                                show_and_focus_main_window(&app_ev);
+                            }
                             let _ = app_ev.emit("session:event", ev);
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                             warn!(skipped, "session:event broadcast receiver lagged; continuing");
+                            let _ = sync_runtime_power_guard(&node_ev, &power_ev);
                             continue;
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -770,12 +1035,56 @@ pub fn run() {
                 });
             }
 
-            app.manage(AppState { node, updater });
+            app.manage(AppState {
+                node,
+                updater,
+                power_guard,
+                explicit_quit,
+                instance_guard: Mutex::new(taken_guard),
+            });
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if window.label() != "main" {
+                return;
+            }
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let app_handle = window.app_handle();
+                if let Some(st) = app_handle.try_state::<AppState>() {
+                    let explicit = st.explicit_quit.load(Ordering::Acquire);
+                    let cfg = st.node.get_config();
+                    let has_pwd = st.node.has_host_password();
+                    let snap = st.node.session_snapshot();
+                    if should_intercept_close_to_background(explicit, &cfg, has_pwd, &snap) {
+                        api.prevent_close();
+                        let _ = window.hide();
+                        info!(
+                            unattended = cfg.security.unattended_access && has_pwd,
+                            session_state = ?snap.state,
+                            "intercepted CloseRequested; main window hidden to background resident mode"
+                        );
+                        let _ = app_handle.emit(
+                            "session:event",
+                            SessionEvent::Notice {
+                                level: "info".into(),
+                                message: "程序已转入后台持续守护（可通过系统托盘图标或再次启动应用唤醒主窗口）".into(),
+                            },
+                        );
+                        return;
+                    }
+                    prepare_for_process_exit(&st, "主窗口关闭退出释放会话资源");
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![
             get_bootstrap_state,
             relaunch_as_admin,
+            get_autostart_status,
+            set_autostart_enabled,
+            get_power_awake_status,
+            set_prevent_sleep_unattended,
+            hide_to_background,
+            quit_application,
             get_system_service_status,
             install_system_service,
             uninstall_system_service,
@@ -823,6 +1132,14 @@ pub fn run() {
             skip_update_version,
             open_release_page,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running RemoteDesktop Tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building RemoteDesktop Tauri application");
+
+    app.run(|app_handle, event| {
+        if matches!(event, tauri::RunEvent::Exit) {
+            if let Some(st) = app_handle.try_state::<AppState>() {
+                prepare_for_process_exit(&st, "应用进程退出清理会话与输入状态");
+            }
+        }
+    });
 }

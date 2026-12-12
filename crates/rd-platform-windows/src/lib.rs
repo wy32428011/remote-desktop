@@ -1,7 +1,10 @@
 pub mod audio;
+pub mod autostart;
 pub mod clipboard;
 pub mod dpapi;
 pub mod dpi;
 pub mod network;
+pub mod power;
+pub mod single_instance;
 pub mod sysinfo;
 pub mod system_service;

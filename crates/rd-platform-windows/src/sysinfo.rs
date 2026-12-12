@@ -397,6 +397,19 @@ pub fn launch_windows_installer(
     }
 }
 
+/// Attaches stdout/stderr to the parent terminal console on Windows when launched from
+/// PowerShell/cmd in release builds (`windows_subsystem = "windows"`), ignoring errors when
+/// launched from Explorer/SCM without a parent console.
+pub fn attach_parent_console_if_available() {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
+        unsafe {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
+
 /// Opens a validated `https://` URL in the user's default browser.
 pub fn open_https_url(url: &str) -> anyhow::Result<()> {
     validate_https_external_url(url)?;

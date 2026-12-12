@@ -73,7 +73,17 @@ export function useBackendEvents() {
           const prevState = useAppStore.getState().session?.state;
           void loadBootstrap();
           if (data.state === "active") {
-            if (prevState === "degraded") {
+            if (prevState === "reconnecting") {
+              pushToast(
+                "success",
+                `断线自动重连成功！远程画面与键鼠操控已无缝恢复 (Epoch #${data.session_epoch})`
+              );
+              if (data.role === "controller") {
+                setTimeout(() => {
+                  void api.focusNativeViewport().catch(() => {});
+                }, 220);
+              }
+            } else if (prevState === "degraded") {
               pushToast("success", "链路已恢复健康，已退出弱网降级保护模式");
             } else {
               pushToast(
@@ -93,9 +103,16 @@ export function useBackendEvents() {
               "检测到带宽受限或丢包升高，已进入弱网降级保护模式（优先保障键鼠操控）"
             );
           } else if (data.state === "reconnecting") {
-            pushToast("warn", "连接意外中断，正在 30 秒窗口内自动尝试恢复...");
+            pushToast(
+              "warn",
+              "连接闪断，正在自动指数退避重连并尝试无感恢复会话（原生视窗保持存活）..."
+            );
           } else if (data.state === "closed") {
-            pushToast("info", "远程会话已安全断开");
+            if (prevState === "reconnecting") {
+              pushToast("error", "自动重连窗口超时或对端已关闭，会话已安全断开并释放所有输入");
+            } else {
+              pushToast("info", "远程会话已安全断开");
+            }
           }
           break;
         }

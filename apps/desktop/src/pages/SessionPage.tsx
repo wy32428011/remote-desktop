@@ -1,6 +1,8 @@
 import React, { useEffect, useState } from "react";
 import {
   AlertTriangle,
+  ArrowRight,
+  Check,
   Gauge,
   Keyboard,
   Lock,
@@ -8,6 +10,7 @@ import {
   Monitor,
   MonitorUp,
   PowerOff,
+  RefreshCw,
   ShieldAlert,
   ShieldCheck,
   Sliders,
@@ -48,6 +51,7 @@ export const SessionPage: React.FC = () => {
   const refreshSystemServiceStatus = useAppStore((s) => s.refreshSystemServiceStatus);
   const bootstrapped = useAppStore((s) => s.bootstrapped);
   const pushToast = useAppStore((s) => s.pushToast);
+  const setTab = useAppStore((s) => s.setTab);
 
   const [casVal, setCasVal] = useState(session?.cas_sharpening ?? 0.45);
   const [fitMode, setFitMode] = useState(session?.fit_mode ?? "fit");
@@ -68,6 +72,9 @@ export const SessionPage: React.FC = () => {
   const [installingService, setInstallingService] = useState(false);
   const [togglingAudio, setTogglingAudio] = useState(false);
   const [applyingPreset, setApplyingPreset] = useState<string | null>(null);
+  const [sendingShortcut, setSendingShortcut] = useState<number | null>(null);
+  const [recentSentShortcut, setRecentSentShortcut] = useState<number | null>(null);
+  const [reconnectElapsedSec, setReconnectElapsedSec] = useState<number>(0);
 
   // Keep local viewport & video controls synchronized with authoritative backend SessionSnapshot
   // so transient Connecting state never latches the native viewport into view-only mode.
@@ -136,17 +143,40 @@ export const SessionPage: React.FC = () => {
   };
 
   const handleSendShortcut = async (shortcut: number, label: string) => {
+    setSendingShortcut(shortcut);
     try {
       await api.sendSystemShortcut(shortcut);
-      pushToast("info", `已向远端发送：${label}`);
+      setRecentSentShortcut(shortcut);
+      pushToast("success", `已向远端发送指令：${label}`);
+      setTimeout(() => {
+        setRecentSentShortcut((cur) => (cur === shortcut ? null : cur));
+      }, 1500);
     } catch (e) {
-      pushToast("error", String(e));
+      pushToast("error", `发送组合键失败: ${String(e)}`);
+    } finally {
+      setSendingShortcut(null);
     }
   };
 
   const serviceReady = Boolean(
     systemService?.helper_connected && systemService?.binary_matches_current
   );
+
+  const isConnecting =
+    session?.state === "connecting" || session?.state === "authenticating";
+  const isReconnecting = session?.state === "reconnecting";
+
+  useEffect(() => {
+    if (!isReconnecting) {
+      setReconnectElapsedSec(0);
+      return;
+    }
+    const started = Date.now();
+    const timer = setInterval(() => {
+      setReconnectElapsedSec(Math.floor((Date.now() - started) / 1000));
+    }, 500);
+    return () => clearInterval(timer);
+  }, [isReconnecting]);
 
   const isActive =
     session?.state === "active" ||
@@ -517,6 +547,87 @@ export const SessionPage: React.FC = () => {
         </div>
       </div>
 
+      {/* 连接建立中（Connecting / Authenticating）进度提示横幅 */}
+      {isConnecting && (
+        <div className="rounded-2xl bg-cyan-950/30 border border-cyan-500/45 px-4 py-3.5 flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div className="flex items-start gap-3">
+            <RefreshCw className="w-4 h-4 text-cyan-400 animate-spin shrink-0 mt-0.5" />
+            <div className="space-y-1">
+              <div className="font-semibold text-cyan-100">
+                {session?.state === "connecting"
+                  ? "正在建立 Iroh QUIC 端到端加密传输链路（P2P 直连探测与 Relay 双保险并行中）..."
+                  : "连接已建立，正在执行 Ed25519 节点身份认证与细粒度会话权限协商..."}
+              </div>
+              <div className="text-slate-300 font-mono text-[11px]">
+                目标对端：{session?.peer_device_name || session?.peer_endpoint_id || "解析中..."}
+              </div>
+            </div>
+          </div>
+          <button
+            onClick={handleDisconnect}
+            className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 flex items-center gap-1.5 cursor-pointer"
+          >
+            <PowerOff className="w-3.5 h-3.5" />
+            <span>取消连接</span>
+          </button>
+        </div>
+      )}
+
+      {/* 断线自动重连（Reconnecting）保活横幅 */}
+      {isReconnecting && (
+        <div className="rounded-2xl bg-amber-950/35 border border-amber-500/50 px-4 py-3.5 flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div className="flex items-start gap-3">
+            <RefreshCw className="w-4 h-4 text-amber-400 animate-spin shrink-0 mt-0.5" />
+            <div className="space-y-1">
+              <div className="font-semibold text-amber-100 flex flex-wrap items-center gap-2">
+                <span>网络闪断自动重连中（已持续 {reconnectElapsedSec}s）</span>
+                <span className="px-2 py-0.5 rounded bg-amber-500/20 border border-amber-400/40 font-mono text-[10px] text-amber-200">
+                  Epoch #{session?.session_epoch ?? 0} · 原生渲染视窗保持开启
+                </span>
+              </div>
+              <div className="text-amber-200/90 leading-relaxed">
+                正在通过指数退避自动重拨 Iroh Direct / Relay 路径并校验 ResumeToken，恢复连接后将立即请求关键帧无缝接续画面与键鼠控制。
+              </div>
+            </div>
+          </div>
+          <button
+            onClick={handleDisconnect}
+            className="px-3 py-1.5 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 border border-rose-500/45 text-rose-100 font-medium flex items-center gap-1.5 shrink-0 cursor-pointer"
+          >
+            <PowerOff className="w-3.5 h-3.5" />
+            <span>放弃重连并断开</span>
+          </button>
+        </div>
+      )}
+
+      {/* 未连接 / 已断开状态提示与错误原因诊断 */}
+      {!isActive && !isConnecting && (
+        <div className="rounded-2xl bg-slate-900/75 border border-slate-800 px-4 py-4 flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div className="space-y-1">
+            <div className="font-semibold text-slate-200">
+              当前暂无活跃远程会话（本机节点正处于待命监听状态）
+            </div>
+            {session?.last_error ? (
+              <div className="text-rose-300 flex items-center gap-1.5">
+                <AlertTriangle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+                <span>最近会话断开原因：{session.last_error}</span>
+              </div>
+            ) : (
+              <div className="text-slate-400">
+                可前往「主页连接」输入对端固定 EndpointId 或一次性邀请链接发起远程桌面连接。
+              </div>
+            )}
+          </div>
+          <button
+            onClick={() => setTab("home")}
+            className="px-3.5 py-2 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold flex items-center gap-1.5 cursor-pointer"
+          >
+            <span>前往主页发起连接</span>
+            <ArrowRight className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
       {/* 弱网 / 低带宽保护与 ABR 生效状态横幅 */}
       {showNetworkProtectionBanner && (
         <div
@@ -882,44 +993,83 @@ export const SessionPage: React.FC = () => {
             </div>
 
             <div className="pt-2 border-t border-slate-800/80 space-y-2">
-              <div className="flex items-center justify-between text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-1 text-xs">
                 <span className="text-slate-300 font-medium flex items-center gap-1.5">
                   <Keyboard className="w-3.5 h-3.5 text-cyan-400" />
                   远端系统组合键（含锁屏/登录页解锁）
                 </span>
-                <span className="text-[11px] text-slate-500">视窗内也可按 Ctrl+Alt+End 发送 CAD</span>
+                <span className="text-[11px] text-slate-500">
+                  {isReconnecting
+                    ? "重连恢复后可立即发送组合键"
+                    : "原生视窗内也可按 Ctrl+Alt+End 发送 CAD"}
+                </span>
               </div>
               <div className="flex flex-wrap gap-2">
-                <button
-                  disabled={viewOnly || hostForcesViewOnly}
-                  onClick={() => handleSendShortcut(4, "Ctrl+Alt+Del (SAS)")}
-                  className="px-3 py-1.5 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/40 text-cyan-200 text-xs font-medium flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-                >
-                  <ShieldCheck className="w-3.5 h-3.5" />
-                  发送 Ctrl+Alt+Del
-                </button>
-                <button
-                  disabled={viewOnly || hostForcesViewOnly}
-                  onClick={() => handleSendShortcut(3, "锁定远端屏幕 (Win+L)")}
-                  className="px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-                >
-                  <Lock className="w-3.5 h-3.5 text-amber-400" />
-                  锁定远端
-                </button>
-                <button
-                  disabled={viewOnly || hostForcesViewOnly}
-                  onClick={() => handleSendShortcut(1, "打开任务管理器")}
-                  className="px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs cursor-pointer disabled:opacity-50"
-                >
-                  任务管理器
-                </button>
-                <button
-                  disabled={viewOnly || hostForcesViewOnly}
-                  onClick={() => handleSendShortcut(0, "显示桌面")}
-                  className="px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs cursor-pointer disabled:opacity-50"
-                >
-                  显示桌面
-                </button>
+                {[
+                  {
+                    id: 4,
+                    label: "发送 Ctrl+Alt+Del",
+                    toastLabel: "Ctrl+Alt+Del (安全注意序列 SAS)",
+                    primary: true,
+                    icon: "sas" as const,
+                  },
+                  {
+                    id: 3,
+                    label: "锁定远端 (Win+L)",
+                    toastLabel: "锁定远端屏幕 (Win+L)",
+                    primary: false,
+                    icon: "lock" as const,
+                  },
+                  {
+                    id: 2,
+                    label: "切换窗口 (Alt+Tab)",
+                    toastLabel: "切换远端活动窗口 (Alt+Tab)",
+                    primary: false,
+                    icon: "none" as const,
+                  },
+                  {
+                    id: 1,
+                    label: "任务管理器",
+                    toastLabel: "打开远端任务管理器 (Ctrl+Shift+Esc)",
+                    primary: false,
+                    icon: "none" as const,
+                  },
+                  {
+                    id: 0,
+                    label: "显示桌面",
+                    toastLabel: "切换显示远端桌面 (Win+D)",
+                    primary: false,
+                    icon: "none" as const,
+                  },
+                ].map((item) => {
+                  const sent = recentSentShortcut === item.id;
+                  const busy = sendingShortcut === item.id;
+                  const disabled =
+                    viewOnly || hostForcesViewOnly || isReconnecting || sendingShortcut !== null;
+                  return (
+                    <button
+                      key={item.id}
+                      disabled={disabled}
+                      onClick={() => handleSendShortcut(item.id, item.toastLabel)}
+                      className={`px-3 py-1.5 rounded-lg border text-xs flex items-center gap-1.5 transition-all cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
+                        sent
+                          ? "bg-emerald-500/25 border-emerald-400/60 text-emerald-100 font-semibold"
+                          : item.primary
+                            ? "bg-cyan-500/15 hover:bg-cyan-500/25 border-cyan-500/40 text-cyan-200 font-medium"
+                            : "bg-slate-900 hover:bg-slate-800 border-slate-700 text-slate-200"
+                      }`}
+                    >
+                      {sent ? (
+                        <Check className="w-3.5 h-3.5 text-emerald-400" />
+                      ) : item.icon === "sas" ? (
+                        <ShieldCheck className="w-3.5 h-3.5" />
+                      ) : item.icon === "lock" ? (
+                        <Lock className="w-3.5 h-3.5 text-amber-400" />
+                      ) : null}
+                      <span>{busy ? "发送中..." : sent ? `${item.label} · 已发送` : item.label}</span>
+                    </button>
+                  );
+                })}
               </div>
             </div>
           </div>
