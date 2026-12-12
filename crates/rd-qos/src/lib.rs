@@ -8,6 +8,11 @@ use rd_telemetry::PathKind;
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 
+const NORMAL_EVAL_INTERVAL: Duration = Duration::from_millis(450);
+const EMERGENCY_BRAKE_MIN_INTERVAL: Duration = Duration::from_millis(150);
+const STEADY_RAMP_STABLE_WINDOW: Duration = Duration::from_secs(5);
+const DIRECT_RECOVERY_STABLE_WINDOW: Duration = Duration::from_millis(1800);
+
 #[derive(Debug, Clone, Default)]
 pub struct QosObservation {
     pub rtt_ms: f32,
@@ -194,6 +199,10 @@ pub struct AbrController {
     stable_since: Option<Instant>,
     last_tier_change: Instant,
     last_eval: Instant,
+    /// Guided fast-probe steps remaining immediately after a `Relay -> Direct` upgrade.
+    post_direct_recovery_steps: u8,
+    /// Soft-starts background file transfer at 50% budget on the very first recovery step after congestion.
+    file_soft_start_active: bool,
 }
 
 impl AbrController {
@@ -245,6 +254,8 @@ impl AbrController {
             stable_since: Some(now),
             last_tier_change: now,
             last_eval: now,
+            post_direct_recovery_steps: 0,
+            file_soft_start_active: false,
         }
     }
 
@@ -317,6 +328,8 @@ impl AbrController {
         self.current_bitrate_kbps = effective_br;
         self.current_tier = Self::find_tier_index(w, h, fps, w, h, fps);
         self.in_congestion = false;
+        self.post_direct_recovery_steps = 0;
+        self.file_soft_start_active = false;
         self.user_override = Some(UserVideoOverride {
             target_width: w,
             target_height: h,
@@ -328,6 +341,9 @@ impl AbrController {
             min_bitrate_kbps: eff_min_br,
             min_fps: eff_min_fps,
         });
+        if adaptive && self.current_path == PathKind::Relay {
+            let _ = self.step_down_override_for_bitrate(now, true);
+        }
         self.stable_since = Some(now);
         self.last_tier_change = now;
         self.last_eval = now;
@@ -486,11 +502,17 @@ impl AbrController {
 
     fn compute_file_budget(&self, congested: bool) -> u32 {
         if congested || self.current_bitrate_kbps < 500 {
-            0
-        } else if self.current_bitrate_kbps < 1500 {
+            return 0;
+        }
+        let base = if self.current_bitrate_kbps < 1500 {
             self.current_bitrate_kbps / 6
         } else {
             self.current_bitrate_kbps / 3
+        };
+        if self.file_soft_start_active {
+            (base / 2).max(1)
+        } else {
+            base
         }
     }
 
@@ -605,7 +627,7 @@ impl AbrController {
             return false;
         }
 
-        let max_steps = if allow_multi_step { 8 } else { 1 };
+        let max_steps = if allow_multi_step { 10 } else { 1 };
         let mut changed = false;
         for _ in 0..max_steps {
             let (cur_w, cur_h) = Self::scaled_override_dims(*ov);
@@ -697,6 +719,8 @@ impl AbrController {
         self.stable_since = Some(now);
 
         if was_direct && new_path == PathKind::Relay {
+            self.post_direct_recovery_steps = 0;
+            self.file_soft_start_active = true;
             // If user explicitly locked ABR off, keep locked video params but pause file transfer & flush stale frames.
             if !self.cfg.adaptive_bitrate {
                 let mut dec = self.build_decision(
@@ -706,9 +730,11 @@ impl AbrController {
                 );
                 dec.file_transfer_budget_kbps = 0;
                 dec.flush_stale_frames = true;
+                dec.request_keyframe = true;
                 return Some(dec);
             }
-            // Spec 7.4: Direct -> Relay: immediately cap rate (no artificial 1500kbps floor), flush stale frames
+            // Spec 7.4: Direct -> Relay: immediately cap rate (no artificial 1500kbps floor), flush stale frames,
+            // and emit a fresh IDR keyframe so reference-chain recovery never stalls after queue flush.
             let relay_cap = self.max_bitrate_for_path(PathKind::Relay);
             let relay_init = self
                 .cfg
@@ -721,17 +747,28 @@ impl AbrController {
                 .min(relay_cap)
                 .max(self.min_bitrate_kbps);
 
-            let tier_changed = if let Some(ov) = &mut self.user_override {
-                let prev = (ov.scale_idx, ov.current_fps);
-                if ov.target_width > 1280 && ov.scale_idx == 0 {
-                    Self::step_down_override_scale(ov);
+            if self.user_override.is_some() {
+                if let Some(ov) = &mut self.user_override {
+                    let prev = (ov.scale_idx, ov.current_fps);
+                    let relay_w = self.cfg.relay_profile.initial_width.max(320);
+                    let relay_fps = self.cfg.relay_profile.initial_fps.max(ov.min_fps);
+                    if self.cfg.adaptive_resolution {
+                        while Self::scaled_override_dims(*ov).0 > relay_w
+                            && Self::can_scale_down_override(*ov)
+                        {
+                            if !Self::step_down_override_scale(ov) {
+                                break;
+                            }
+                        }
+                    }
+                    if self.cfg.adaptive_fps {
+                        ov.current_fps = ov.current_fps.min(relay_fps);
+                    }
+                    if (ov.scale_idx, ov.current_fps) != prev {
+                        self.last_tier_change = now;
+                    }
                 }
-                ov.current_fps = ov.current_fps.min(30.max(ov.min_fps));
-                let changed = (ov.scale_idx, ov.current_fps) != prev;
-                if changed {
-                    self.last_tier_change = now;
-                }
-                changed
+                let _ = self.step_down_override_for_bitrate(now, true);
             } else {
                 let relay_tier = Self::find_tier_index(
                     self.cfg.relay_profile.initial_width,
@@ -747,29 +784,31 @@ impl AbrController {
                 {
                     target_tier -= 1;
                 }
-                let changed = target_tier < self.current_tier;
-                if changed {
+                if target_tier < self.current_tier {
                     self.current_tier = target_tier;
                     self.last_tier_change = now;
                 }
-                changed
-            };
+            }
             let mut dec =
                 self.build_decision("路径切换为 Relay：立即限速并清理积压帧", true, false);
             dec.file_transfer_budget_kbps = 0;
             dec.flush_stale_frames = true;
-            dec.request_keyframe = tier_changed;
+            dec.request_keyframe = true;
             return Some(dec);
         }
 
         if !was_direct && new_path.is_direct() {
-            // Spec 7.4: Relay -> Direct: do NOT jump to max bitrate immediately; ramp up gradually
+            // Spec 7.4: Relay -> Direct: do NOT jump to max bitrate immediately; flush stale narrow-band
+            // frames and enter a 3-step guided recovery window for smooth, responsive ramp-up.
             self.in_congestion = false;
-            let dec = self.build_decision(
-                "恢复 P2P 直连：重置稳定窗口后逐步提升码率",
+            self.post_direct_recovery_steps = 3;
+            self.file_soft_start_active = true;
+            let mut dec = self.build_decision(
+                "恢复 P2P 直连：清理旧路径积压并在稳定窗口后加速平滑回升",
                 false,
                 false,
             );
+            dec.flush_stale_frames = true;
             return Some(dec);
         }
 
@@ -782,14 +821,22 @@ impl AbrController {
             self.last_eval = now;
             return Some(path_dec);
         }
-        if now.duration_since(self.last_eval) < Duration::from_millis(450) {
-            return None;
-        }
-        self.last_eval = now;
-        self.last_loss_rate = obs.packet_loss_rate.max(obs.frame_loss_rate);
 
-        let rtt_growth = (obs.rtt_ms - obs.rtt_baseline_ms).max(0.0);
-        let severe_congestion = obs.send_queue_age_ms > 80.0
+        let rtt_growth = if obs.rtt_baseline_ms > 0.0 {
+            (obs.rtt_ms - obs.rtt_baseline_ms).max(0.0)
+        } else if obs.rtt_ms > 220.0 && obs.send_queue_age_ms > 25.0 {
+            obs.rtt_ms - 120.0
+        } else {
+            0.0
+        };
+
+        let extreme_spike = obs.send_queue_age_ms >= 120.0
+            || obs.frame_loss_rate >= 0.22
+            || obs.packet_loss_rate >= 0.20
+            || rtt_growth >= 150.0
+            || obs.stalled_ms >= 1200;
+        let severe_congestion = extreme_spike
+            || obs.send_queue_age_ms > 80.0
             || obs.frame_loss_rate > 0.12
             || obs.packet_loss_rate > 0.08
             || rtt_growth > 80.0
@@ -804,9 +851,26 @@ impl AbrController {
             || obs.congestion_events_delta >= 2
             || obs.jitter_ms > 60.0;
 
+        let since_eval = now.saturating_duration_since(self.last_eval);
+        let emergency_brake = since_eval >= EMERGENCY_BRAKE_MIN_INTERVAL
+            && (extreme_spike
+                || (!self.in_congestion && severe_congestion)
+                || obs.packet_loss_rate >= 0.15
+                || obs.frame_loss_rate >= 0.18
+                || rtt_growth >= 120.0
+                || obs.send_queue_age_ms >= 100.0);
+
+        if since_eval < NORMAL_EVAL_INTERVAL && !emergency_brake {
+            return None;
+        }
+        self.last_eval = now;
+        self.last_loss_rate = obs.packet_loss_rate.max(obs.frame_loss_rate);
+
         if congested {
             self.stable_since = None;
             self.in_congestion = true;
+            self.post_direct_recovery_steps = 0;
+            self.file_soft_start_active = true;
 
             // Even when `adaptive_bitrate == false`, NEVER overwrite user's locked video params,
             // but ALWAYS yield background file transfer & audio and flush stale frames!
@@ -828,9 +892,15 @@ impl AbrController {
                 .max(MIN_VIDEO_BITRATE_KBPS);
 
             let prev_bitrate = self.current_bitrate_kbps;
-            let mult_factor = if severe_congestion { 0.65 } else { 0.75 };
-            let mut next_bitrate = ((self.current_bitrate_kbps as f32 * mult_factor).round() as u32)
-                .max(eff_min_br);
+            let mult_factor = if extreme_spike {
+                0.50
+            } else if severe_congestion {
+                0.65
+            } else {
+                0.75
+            };
+            let mut next_bitrate =
+                ((self.current_bitrate_kbps as f32 * mult_factor).round() as u32).max(eff_min_br);
 
             // Fast upper-bound convergence using measured bandwidth estimate and delivered goodput.
             if let Some(bw_est) = obs.bandwidth_estimate_kbps {
@@ -879,9 +949,12 @@ impl AbrController {
             }
 
             let at_floor = self.current_bitrate_kbps == prev_bitrate && !tier_changed;
+            let should_flush = severe_congestion || tier_changed || at_floor;
             let mut dec = self.build_decision(
                 if at_floor {
                     "低带宽保底档位仍存在拥堵：持续暂停文件与非核心媒体并清理积压帧"
+                } else if emergency_brake {
+                    "检测到 RTT/丢包突增紧急制动：快速收敛码率、暂停文件传输并清理积压帧"
                 } else {
                     "检测到网络拥堵或排队积压：快速降码率并限制文件传输"
                 },
@@ -889,12 +962,12 @@ impl AbrController {
                 severe_congestion || at_floor,
             );
             dec.file_transfer_budget_kbps = 0;
-            dec.flush_stale_frames = severe_congestion || tier_changed || at_floor;
-            dec.request_keyframe = tier_changed;
+            dec.flush_stale_frames = should_flush;
+            dec.request_keyframe = tier_changed || (should_flush && obs.waiting_for_idr);
             return Some(dec);
         }
 
-        // Healthy window check: 5s continuous stability with codec & queue headroom
+        // Healthy window check: codec & queue headroom
         let pipeline_healthy = obs.encode_ms <= 16.0
             && obs.decode_ms <= 16.0
             && obs.send_queue_age_ms < 15.0
@@ -905,8 +978,16 @@ impl AbrController {
             return None;
         }
 
+        let in_direct_fast_recovery =
+            self.post_direct_recovery_steps > 0 && obs.path_kind.is_direct();
+        let required_stable_window = if in_direct_fast_recovery {
+            DIRECT_RECOVERY_STABLE_WINDOW
+        } else {
+            STEADY_RAMP_STABLE_WINDOW
+        };
+
         let stable_start = *self.stable_since.get_or_insert(now);
-        if now.duration_since(stable_start) < Duration::from_secs(5) {
+        if now.duration_since(stable_start) < required_stable_window {
             return None;
         }
 
@@ -916,25 +997,44 @@ impl AbrController {
         self.in_congestion = false;
 
         if !self.cfg.adaptive_bitrate {
-            if was_congested {
-                return Some(self.build_decision(
-                    "链路恢复连续 5s 稳定（已锁定画质参数）：恢复背景业务预算",
+            if was_congested || self.file_soft_start_active {
+                let dec = self.build_decision(
+                    "链路恢复稳定（已锁定画质参数）：平滑恢复背景业务预算",
                     false,
                     false,
-                ));
+                );
+                self.file_soft_start_active = false;
+                return Some(dec);
             }
             return None;
         }
 
         let path_max = self.max_bitrate_for_path(obs.path_kind);
-        let min_step = if self.current_bitrate_kbps < 1000 {
-            25
+        let mut next_bitrate = if in_direct_fast_recovery {
+            let min_step = if self.current_bitrate_kbps < 500 {
+                120
+            } else {
+                250
+            };
+            let target_ceil = self
+                .user_override
+                .map(|ov| ov.target_bitrate_kbps)
+                .unwrap_or(self.cfg.initial_bitrate_kbps.max(self.current_bitrate_kbps))
+                .min(path_max);
+            ((self.current_bitrate_kbps as f32 * 1.30).round() as u32)
+                .max(self.current_bitrate_kbps.saturating_add(min_step))
+                .min(target_ceil.max(self.current_bitrate_kbps))
+                .min(path_max)
         } else {
-            100
+            let min_step = if self.current_bitrate_kbps < 1000 {
+                25
+            } else {
+                100
+            };
+            ((self.current_bitrate_kbps as f32 * 1.10).round() as u32)
+                .max(self.current_bitrate_kbps.saturating_add(min_step))
+                .min(path_max)
         };
-        let mut next_bitrate = ((self.current_bitrate_kbps as f32 * 1.10).round() as u32)
-            .max(self.current_bitrate_kbps.saturating_add(min_step))
-            .min(path_max);
 
         // Respect transport bandwidth estimate ceiling during ramp-up so we don't overshoot into oscillation.
         if let Some(bw_est) = obs.bandwidth_estimate_kbps {
@@ -944,10 +1044,16 @@ impl AbrController {
             }
         }
 
+        let tier_cooldown = if in_direct_fast_recovery {
+            DIRECT_RECOVERY_STABLE_WINDOW
+        } else {
+            Duration::from_secs(4)
+        };
+
         let mut tier_changed = false;
         if let Some(ov) = &mut self.user_override {
             if (self.cfg.adaptive_resolution || self.cfg.adaptive_fps)
-                && now.duration_since(self.last_tier_change) >= Duration::from_secs(4)
+                && now.duration_since(self.last_tier_change) >= tier_cooldown
             {
                 if let Some(prev_scale_idx) = Self::step_up_override_scale(*ov) {
                     let mut probe = *ov;
@@ -974,7 +1080,7 @@ impl AbrController {
             let max_tier = self.max_allowed_tier();
             if (self.cfg.adaptive_resolution || self.cfg.adaptive_fps)
                 && self.current_tier < max_tier
-                && now.duration_since(self.last_tier_change) >= Duration::from_secs(4)
+                && now.duration_since(self.last_tier_change) >= tier_cooldown
             {
                 let next_tier = TIERS[self.current_tier + 1];
                 // Hysteresis: require bitrate headroom >= 115% of next tier's minimum
@@ -986,10 +1092,25 @@ impl AbrController {
             }
         }
 
-        if next_bitrate > self.current_bitrate_kbps || tier_changed || was_congested {
+        if in_direct_fast_recovery {
+            self.post_direct_recovery_steps = self.post_direct_recovery_steps.saturating_sub(1);
+        }
+
+        if next_bitrate > self.current_bitrate_kbps
+            || tier_changed
+            || was_congested
+            || self.file_soft_start_active
+        {
             self.current_bitrate_kbps = next_bitrate;
-            let mut dec = self.build_decision("链路连续 5s 稳定：温和提升码率档位", false, false);
+            let reason = if in_direct_fast_recovery {
+                "直连路径健康稳定：加速平滑回升码率与文件限速预算"
+            } else {
+                "链路连续 5s 稳定：温和提升码率档位"
+            };
+            let mut dec = self.build_decision(reason, false, false);
             dec.request_keyframe = tier_changed;
+            // Clear soft-start flag AFTER building this first recovery decision so the NEXT step gets 100% file budget
+            self.file_soft_start_active = false;
             return Some(dec);
         }
 
@@ -1008,6 +1129,8 @@ impl AbrController {
         self.last_eval = now;
         self.stable_since = None;
         self.in_congestion = true;
+        self.post_direct_recovery_steps = 0;
+        self.file_soft_start_active = true;
 
         if !self.cfg.adaptive_bitrate {
             let mut dec = self.build_decision(
@@ -1116,18 +1239,80 @@ mod tests {
         let _start_stable = abr.evaluate_at(&good, t0 + Duration::from_secs(3));
         let ramp = abr.evaluate_at(&good, t0 + Duration::from_secs(8)).unwrap();
         assert_eq!(ramp.target_bitrate_kbps, 3300);
+        // First recovery step soft-starts file transfer at 50% (3300 / 3 / 2 = 550 kbps)
+        assert_eq!(ramp.file_transfer_budget_kbps, 550);
         // Immediate next 500ms tick must NOT ramp again because stability window reset
         assert!(abr
             .evaluate_at(&good, t0 + Duration::from_millis(8500))
             .is_none());
 
-        // Switching Direct -> Relay immediately throttles & flushes stale frames
+        // Switching Direct -> Relay immediately throttles, flushes stale frames & requests keyframe
         let relay_obs = healthy_obs(PathKind::Relay);
         let relay_dec = abr.evaluate_at(&relay_obs, t0 + Duration::from_secs(9)).unwrap();
         assert!(relay_dec.flush_stale_frames);
+        assert!(relay_dec.request_keyframe);
         assert_eq!(relay_dec.target_width, 1280);
         assert!(relay_dec.target_bitrate_kbps <= 1500);
         assert!(relay_dec.disable_still_refine);
+    }
+
+    #[test]
+    fn direct_relay_roundtrip_and_emergency_rtt_loss_spike_converge_fast_and_recover_smoothly() {
+        let cfg = VideoConfigSettings {
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            initial_bitrate_kbps: 6000,
+            max_bitrate_kbps: 15000,
+            ..Default::default()
+        };
+        let mut abr = AbrController::new(cfg, 1920, 1080, 60, PathKind::Ipv4Direct);
+        let t0 = Instant::now();
+
+        // 1. Sudden RTT +200ms & 25% packet loss spike just 200ms after previous eval MUST trigger emergency fast-brake (< 450ms)!
+        let mut spike = healthy_obs(PathKind::Ipv4Direct);
+        spike.rtt_ms = 210.0;
+        spike.rtt_baseline_ms = 10.0;
+        spike.packet_loss_rate = 0.25;
+        spike.send_queue_age_ms = 130.0;
+        let brake = abr
+            .evaluate_at(&spike, t0 + Duration::from_millis(200))
+            .expect("emergency brake must bypass 450ms throttle on severe RTT/loss spike");
+        assert_eq!(brake.target_bitrate_kbps, 3000); // 0.50x immediate cut
+        assert_eq!(brake.file_transfer_budget_kbps, 0);
+        assert!(brake.flush_stale_frames);
+
+        // 2. Switch Direct -> Relay: immediately caps rate to Relay profile (1500), flushes queue, pauses file transfer
+        let relay_dec = abr
+            .on_path_changed_at(PathKind::Relay, t0 + Duration::from_millis(600))
+            .expect("Direct -> Relay transition decision");
+        assert_eq!(relay_dec.target_bitrate_kbps, 1500);
+        assert_eq!(relay_dec.file_transfer_budget_kbps, 0);
+        assert!(relay_dec.flush_stale_frames);
+        assert!(relay_dec.request_keyframe);
+
+        // 3. Holepunch succeeds -> Relay -> Direct: flushes old frames, does NOT jump straight to 15Mbps,
+        //    and ramps smoothly within 1.8s guided recovery windows instead of stalling 75s!
+        let to_direct = abr
+            .on_path_changed_at(PathKind::LanDirect, t0 + Duration::from_secs(1))
+            .expect("Relay -> Direct transition decision");
+        assert_eq!(to_direct.target_bitrate_kbps, 1500);
+        assert!(to_direct.flush_stale_frames);
+
+        let good_direct = healthy_obs(PathKind::LanDirect);
+        // After 2s (>= 1.8s guided window, < 5s), first guided ramp-up kicks in (+30% -> 1950 kbps) with soft-start file budget!
+        let step1 = abr
+            .evaluate_at(&good_direct, t0 + Duration::from_secs(3))
+            .expect("guided post-Direct ramp step 1");
+        assert_eq!(step1.target_bitrate_kbps, 1950);
+        assert_eq!(step1.file_transfer_budget_kbps, (1950 / 3) / 2);
+
+        // Second guided ramp-up at +2s -> full 100% file budget restored and bitrate climbs smoothly
+        let step2 = abr
+            .evaluate_at(&good_direct, t0 + Duration::from_secs(5))
+            .expect("guided post-Direct ramp step 2");
+        assert!(step2.target_bitrate_kbps > 1950);
+        assert_eq!(step2.file_transfer_budget_kbps, step2.target_bitrate_kbps / 3);
     }
 
     #[test]
@@ -1291,5 +1476,12 @@ mod tests {
 
         let ov = abr.apply_user_override(1920, 1080, 60, 8000, true);
         assert_eq!(ov.target_bitrate_kbps, 400);
+        assert!(
+            ov.target_width <= 960,
+            "4K/1080p adaptive override on 400kbps Relay must auto-downscale instead of staying 1080p60, got {}x{}@{}",
+            ov.target_width,
+            ov.target_height,
+            ov.target_fps
+        );
     }
 }

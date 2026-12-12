@@ -13,6 +13,7 @@ use crate::connection::{channel_stream_priority, PeerConnection};
 pub const VIDEO_STREAM_RESET_WRITE_ERR: u32 = 1;
 pub const VIDEO_STREAM_RESET_TIMEOUT: u32 = 2;
 pub const VIDEO_STREAM_RESET_SUPERSEDED: u32 = 3;
+pub const VIDEO_STREAM_RESET_PATH_SWITCH: u32 = 4;
 
 /// Sends a control frame.
 pub async fn send_control<W: tokio::io::AsyncWrite + Unpin>(
@@ -38,9 +39,36 @@ struct TrackedShortStream {
     cancel_tx: Option<oneshot::Sender<u32>>,
 }
 
+struct TrackerEntryGuard<'a> {
+    tracker: &'a VideoShortStreamTracker,
+    id: Option<u64>,
+}
+
+impl<'a> TrackerEntryGuard<'a> {
+    fn new(tracker: &'a VideoShortStreamTracker, id: u64) -> Self {
+        Self {
+            tracker,
+            id: Some(id),
+        }
+    }
+
+    fn disarm(&mut self) -> u64 {
+        self.id.take().unwrap_or(0)
+    }
+}
+
+impl Drop for TrackerEntryGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take() {
+            self.tracker.remove(id);
+        }
+    }
+}
+
 /// Tracks in-flight unidirectional video short streams so stale P-frame streams can be
 /// immediately cancelled (`SendStream::reset`) when newer frames or keyframes arrive, or when
-/// ABR triggers `flush_stale_frames`, and reports real in-flight age for `send_queue_age_ms`.
+/// ABR / Direct<->Relay path switching triggers `flush_stale_frames`, and reports real in-flight
+/// age (including congestion-blocked opens/writes) for `send_queue_age_ms`.
 pub struct VideoShortStreamTracker {
     max_in_flight_pframes: usize,
     next_id: AtomicU64,
@@ -108,6 +136,12 @@ impl VideoShortStreamTracker {
                 .fetch_add(cancelled as u64, Ordering::Relaxed);
         }
         cancelled
+    }
+
+    /// Immediately resets all pending/in-flight P-frame short streams upon a Direct <-> Relay path switch
+    /// so stale large frames blocked on the old path's CWND do not stall the new path.
+    pub fn on_path_switch(&self) -> usize {
+        self.cancel_pending_pframes(VIDEO_STREAM_RESET_PATH_SWITCH)
     }
 
     /// Trims excess in-flight P-frame short streams so at most `max_in_flight_pframes - 1`
@@ -182,7 +216,7 @@ impl VideoShortStreamTracker {
 }
 
 /// Sends a single complete encoded video frame over a dedicated unidirectional short QUIC stream
-/// with deadline cancellation covering semaphore wait, `open_channel_uni`, write, and finish.
+/// with deadline and connection-close cancellation covering semaphore wait, `open_channel_uni`, write, and finish.
 pub async fn send_video_short_stream(
     conn: &PeerConnection,
     session_epoch: u32,
@@ -190,41 +224,50 @@ pub async fn send_video_short_stream(
     deadline: Duration,
     limiter: &Arc<Semaphore>,
 ) -> Result<()> {
-    let started = Instant::now();
-    let permit = tokio::time::timeout(deadline, limiter.clone().acquire_owned())
-        .await
-        .map_err(|_| RdError::Timeout("视频短流并发槽等待超时".into()))?
-        .map_err(|_| RdError::Cancelled("视频短流信号量已关闭".into()))?;
+    conn.close_info()
+        .map_or(Ok(()), |ci| Err(RdError::Network(format!("连接已关闭: {}", ci.summary))))?;
 
-    let rem = deadline.saturating_sub(started.elapsed());
-    if rem.is_zero() {
-        drop(permit);
-        return Err(RdError::Timeout("视频短流建流前已超时".into()));
-    }
+    let abs_deadline = tokio::time::Instant::now() + deadline;
+    let permit = tokio::select! {
+        res = limiter.clone().acquire_owned() => {
+            res.map_err(|_| RdError::Cancelled("视频短流信号量已关闭".into()))?
+        }
+        _ = conn.closed() => {
+            return Err(RdError::Network("等待视频短流并发槽期间连接已关闭".into()));
+        }
+        _ = tokio::time::sleep_until(abs_deadline) => {
+            return Err(RdError::Timeout("视频短流并发槽等待超时".into()));
+        }
+    };
 
-    let mut send = tokio::time::timeout(
-        rem,
-        conn.open_channel_uni(ChannelId::Video, session_epoch),
-    )
-    .await
-    .map_err(|_| RdError::Timeout("打开视频单向短流超时".into()))??;
+    let mut send = tokio::select! {
+        res = conn.open_channel_uni(ChannelId::Video, session_epoch) => res?,
+        _ = conn.closed() => {
+            drop(permit);
+            return Err(RdError::Network("打开视频单向短流期间连接已关闭".into()));
+        }
+        _ = tokio::time::sleep_until(abs_deadline) => {
+            drop(permit);
+            return Err(RdError::Timeout("打开视频单向短流超时".into()));
+        }
+    };
 
-    let rem_write = deadline.saturating_sub(started.elapsed());
-    if rem_write.is_zero() {
-        let _ = send.reset(VIDEO_STREAM_RESET_TIMEOUT.into());
-        drop(permit);
-        return Err(RdError::Timeout("视频短流写入前已超时，已重置流".into()));
-    }
-
-    let write_res = tokio::time::timeout(rem_write, async {
-        send.write_all(&packet)
-            .await
-            .map_err(|e| RdError::Network(format!("写入视频短流失败: {e}")))?;
-        send.finish()
-            .map_err(|e| RdError::Network(format!("结束视频短流失败: {e}")))?;
-        Ok::<(), RdError>(())
-    })
-    .await;
+    let write_res = tokio::select! {
+        res = async {
+            send.write_all(&packet)
+                .await
+                .map_err(|e| RdError::Network(format!("写入视频短流失败: {e}")))?;
+            send.finish()
+                .map_err(|e| RdError::Network(format!("结束视频短流失败: {e}")))?;
+            Ok::<(), RdError>(())
+        } => Ok(res),
+        _ = conn.closed() => {
+            Err(RdError::Network("写入视频短流期间连接已关闭".into()))
+        }
+        _ = tokio::time::sleep_until(abs_deadline) => {
+            Err(RdError::Timeout("视频短流发送超时，已重置流".into()))
+        }
+    };
 
     drop(permit);
 
@@ -234,9 +277,13 @@ pub async fn send_video_short_stream(
             let _ = send.reset(VIDEO_STREAM_RESET_WRITE_ERR.into());
             Err(e)
         }
-        Err(_) => {
-            let _ = send.reset(VIDEO_STREAM_RESET_TIMEOUT.into());
-            Err(RdError::Timeout("视频短流发送超时，已重置流".into()))
+        Err(e) => {
+            let code = match e {
+                RdError::Timeout(_) => VIDEO_STREAM_RESET_TIMEOUT,
+                _ => VIDEO_STREAM_RESET_WRITE_ERR,
+            };
+            let _ = send.reset(code.into());
+            Err(e)
         }
     }
 }
@@ -244,11 +291,9 @@ pub async fn send_video_short_stream(
 /// Sends a single encoded video frame over a tracked unidirectional short QUIC stream:
 /// - Keyframes get priority `+10` (above P-frames at `0`) and immediately cancel (`reset`) any stale in-flight P-frames.
 /// - P-frames trim excess in-flight P-frames via `tracker` so obsolete frames never pile up in QUIC retransmit buffers.
+/// - Registers in `tracker` BEFORE semaphore acquisition / stream open / `write_all` so Direct <-> Relay path transitions
+///   (`on_path_switch` / `cancel_all`) immediately abort CWND-blocked writes and release permits without head-of-line stalls.
 /// - Bounds semaphore acquisition, `open_channel_uni`, write, finish, and post-finish peer delivery within `deadline`.
-/// - When `await_peer_ack == true` (recommended for IDR keyframes), awaits `SendStream::stopped()` within `deadline`
-///   and resets/returns `Err` on timeout or peer `STOP_SENDING`.
-/// - When `await_peer_ack == false` (recommended for non-blocking P-frame fallback), monitors delivery in a lightweight
-///   watcher that automatically resets the stream on deadline expiry or cancellation and updates `tracker` counters.
 #[allow(clippy::too_many_arguments)]
 pub async fn send_video_short_stream_tracked(
     conn: &PeerConnection,
@@ -260,6 +305,10 @@ pub async fn send_video_short_stream_tracked(
     tracker: &Arc<VideoShortStreamTracker>,
     await_peer_ack: bool,
 ) -> Result<()> {
+    if let Some(ci) = conn.close_info() {
+        return Err(RdError::Network(format!("连接已关闭: {}", ci.summary)));
+    }
+
     if is_keyframe {
         tracker.cancel_pending_pframes(VIDEO_STREAM_RESET_SUPERSEDED);
     } else {
@@ -268,62 +317,99 @@ pub async fn send_video_short_stream_tracked(
 
     let started = Instant::now();
     let abs_deadline = tokio::time::Instant::now() + deadline;
+    let (track_id, mut cancel_rx) = tracker.register(is_keyframe, started);
+    let mut entry_guard = TrackerEntryGuard::new(tracker, track_id);
 
-    let permit = tokio::time::timeout(deadline, limiter.clone().acquire_owned())
-        .await
-        .map_err(|_| RdError::Timeout("视频短流并发槽等待超时".into()))?
-        .map_err(|_| RdError::Cancelled("视频短流信号量已关闭".into()))?;
+    let record_timeout = || {
+        if is_keyframe {
+            tracker.timed_out_keyframes.fetch_add(1, Ordering::Relaxed);
+        } else {
+            tracker.timed_out_pframes.fetch_add(1, Ordering::Relaxed);
+        }
+    };
 
-    let rem_open = deadline.saturating_sub(started.elapsed());
-    if rem_open.is_zero() {
-        drop(permit);
-        return Err(RdError::Timeout("视频短流打开前已超时".into()));
-    }
+    let permit = tokio::select! {
+        res = limiter.clone().acquire_owned() => {
+            res.map_err(|_| RdError::Cancelled("视频短流信号量已关闭".into()))?
+        }
+        code_res = &mut cancel_rx => {
+            let code = code_res.unwrap_or(VIDEO_STREAM_RESET_SUPERSEDED);
+            return Err(RdError::Cancelled(format!("视频短流在排队阶段被取消 (code={code})")));
+        }
+        _ = conn.closed() => {
+            return Err(RdError::Network("等待视频短流并发槽期间连接已关闭".into()));
+        }
+        _ = tokio::time::sleep_until(abs_deadline) => {
+            record_timeout();
+            return Err(RdError::Timeout("视频短流并发槽等待超时".into()));
+        }
+    };
 
     let prio = if is_keyframe {
         channel_stream_priority(ChannelId::Video) + 10
     } else {
         channel_stream_priority(ChannelId::Video)
     };
-    let mut send = tokio::time::timeout(
-        rem_open,
-        conn.open_channel_uni_with_priority(ChannelId::Video, session_epoch, prio),
-    )
-    .await
-    .map_err(|_| RdError::Timeout("打开视频单向短流超时".into()))??;
 
-    let rem_write = deadline.saturating_sub(started.elapsed());
-    if rem_write.is_zero() {
-        let _ = send.reset(VIDEO_STREAM_RESET_TIMEOUT.into());
-        drop(permit);
-        return Err(RdError::Timeout("视频短流写入前已超时，已重置流".into()));
-    }
+    let mut send = tokio::select! {
+        res = conn.open_channel_uni_with_priority(ChannelId::Video, session_epoch, prio) => {
+            match res {
+                Ok(s) => s,
+                Err(e) => {
+                    drop(permit);
+                    return Err(e);
+                }
+            }
+        }
+        code_res = &mut cancel_rx => {
+            drop(permit);
+            let code = code_res.unwrap_or(VIDEO_STREAM_RESET_SUPERSEDED);
+            return Err(RdError::Cancelled(format!("视频短流在打开阶段被取消 (code={code})")));
+        }
+        _ = conn.closed() => {
+            drop(permit);
+            return Err(RdError::Network("打开视频单向短流期间连接已关闭".into()));
+        }
+        _ = tokio::time::sleep_until(abs_deadline) => {
+            drop(permit);
+            record_timeout();
+            return Err(RdError::Timeout("打开视频单向短流超时".into()));
+        }
+    };
 
-    let write_res = tokio::time::timeout(rem_write, async {
-        send.write_all(&packet)
-            .await
-            .map_err(|e| RdError::Network(format!("写入视频短流失败: {e}")))?;
-        send.finish()
-            .map_err(|e| RdError::Network(format!("结束视频短流失败: {e}")))?;
-        Ok::<(), RdError>(())
-    })
-    .await;
-
-    match write_res {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => {
+    let write_outcome = tokio::select! {
+        res = async {
+            send.write_all(&packet)
+                .await
+                .map_err(|e| RdError::Network(format!("写入视频短流失败: {e}")))?;
+            send.finish()
+                .map_err(|e| RdError::Network(format!("结束视频短流失败: {e}")))?;
+            Ok::<(), RdError>(())
+        } => res,
+        code_res = &mut cancel_rx => {
+            let code = code_res.unwrap_or(VIDEO_STREAM_RESET_SUPERSEDED);
+            let _ = send.reset(code.into());
+            drop(permit);
+            return Err(RdError::Cancelled(format!("视频短流在写入阶段已被新帧或路径切换取消 (code={code})")));
+        }
+        _ = conn.closed() => {
             let _ = send.reset(VIDEO_STREAM_RESET_WRITE_ERR.into());
             drop(permit);
-            return Err(e);
+            return Err(RdError::Network("写入视频短流期间连接已关闭".into()));
         }
-        Err(_) => {
+        _ = tokio::time::sleep_until(abs_deadline) => {
             let _ = send.reset(VIDEO_STREAM_RESET_TIMEOUT.into());
             drop(permit);
+            record_timeout();
             return Err(RdError::Timeout("视频短流发送超时，已重置流".into()));
         }
-    }
+    };
 
-    let (track_id, cancel_rx) = tracker.register(is_keyframe, started);
+    if let Err(e) = write_outcome {
+        let _ = send.reset(VIDEO_STREAM_RESET_WRITE_ERR.into());
+        drop(permit);
+        return Err(e);
+    }
 
     if await_peer_ack {
         let res = tokio::select! {
@@ -331,36 +417,32 @@ pub async fn send_video_short_stream_tracked(
                 match stopped {
                     Ok(None) => Ok(()),
                     Ok(Some(code)) => {
-                        if is_keyframe {
-                            tracker.timed_out_keyframes.fetch_add(1, Ordering::Relaxed);
-                        } else {
-                            tracker.timed_out_pframes.fetch_add(1, Ordering::Relaxed);
-                        }
+                        record_timeout();
                         Err(RdError::Network(format!("对端中断视频短流 (STOP_SENDING={code})")))
                     }
                     Err(e) => Err(RdError::Network(format!("等待视频短流确认失败: {e}"))),
                 }
             }
-            code_res = cancel_rx => {
+            code_res = &mut cancel_rx => {
                 let code = code_res.unwrap_or(VIDEO_STREAM_RESET_SUPERSEDED);
                 let _ = send.reset(code.into());
                 Err(RdError::Cancelled(format!("视频短流已被新帧或冲刷取消 (code={code})")))
             }
+            _ = conn.closed() => {
+                Err(RdError::Network("等待视频短流确认期间连接已关闭".into()))
+            }
             _ = tokio::time::sleep_until(abs_deadline) => {
                 let _ = send.reset(VIDEO_STREAM_RESET_TIMEOUT.into());
-                if is_keyframe {
-                    tracker.timed_out_keyframes.fetch_add(1, Ordering::Relaxed);
-                } else {
-                    tracker.timed_out_pframes.fetch_add(1, Ordering::Relaxed);
-                }
+                record_timeout();
                 Err(RdError::Timeout("视频短流等待对端确认超时，已重置流".into()))
             }
         };
-        tracker.remove(track_id);
         drop(permit);
         res
     } else {
+        let owned_track_id = entry_guard.disarm();
         let tracker_bg = Arc::clone(tracker);
+        let conn_bg = conn.clone();
         tokio::spawn(async move {
             tokio::select! {
                 stopped = send.stopped() => {
@@ -376,6 +458,9 @@ pub async fn send_video_short_stream_tracked(
                     let code = code_res.unwrap_or(VIDEO_STREAM_RESET_SUPERSEDED);
                     let _ = send.reset(code.into());
                 }
+                _ = conn_bg.closed() => {
+                    let _ = send.reset(VIDEO_STREAM_RESET_WRITE_ERR.into());
+                }
                 _ = tokio::time::sleep_until(abs_deadline) => {
                     let _ = send.reset(VIDEO_STREAM_RESET_TIMEOUT.into());
                     if is_keyframe {
@@ -385,7 +470,7 @@ pub async fn send_video_short_stream_tracked(
                     }
                 }
             }
-            tracker_bg.remove(track_id);
+            tracker_bg.remove(owned_track_id);
             drop(permit);
         });
         Ok(())
@@ -421,7 +506,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tracker_trims_stale_pframes_and_idr_cancels_all_pending_pframes() {
+    fn tracker_trims_stale_pframes_and_idr_or_path_switch_cancels_pending_pframes() {
         let tracker = VideoShortStreamTracker::new(2);
         let t0 = Instant::now();
 
@@ -434,12 +519,12 @@ mod tests {
         assert_eq!(rx1.try_recv().ok(), Some(VIDEO_STREAM_RESET_SUPERSEDED));
         assert!(rx2.try_recv().is_err());
 
-        // Register a keyframe + another P-frame, then cancel_pending_pframes must leave keyframe intact
+        // Register a keyframe + another P-frame, then on_path_switch must cancel P-frames with PATH_SWITCH code while leaving keyframe intact
         let (_idk, mut rxk) = tracker.register(true, t0);
         let (_id3, mut rx3) = tracker.register(false, t0);
-        assert_eq!(tracker.cancel_pending_pframes(VIDEO_STREAM_RESET_SUPERSEDED), 2);
-        assert_eq!(rx2.try_recv().ok(), Some(VIDEO_STREAM_RESET_SUPERSEDED));
-        assert_eq!(rx3.try_recv().ok(), Some(VIDEO_STREAM_RESET_SUPERSEDED));
+        assert_eq!(tracker.on_path_switch(), 2);
+        assert_eq!(rx2.try_recv().ok(), Some(VIDEO_STREAM_RESET_PATH_SWITCH));
+        assert_eq!(rx3.try_recv().ok(), Some(VIDEO_STREAM_RESET_PATH_SWITCH));
         assert!(rxk.try_recv().is_err());
         assert_eq!(tracker.in_flight_count(), 1);
         assert!(tracker.oldest_in_flight_age_ms() >= 0.0);
