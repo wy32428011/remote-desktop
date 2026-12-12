@@ -4,7 +4,10 @@ use rd_core::{DisplayInfo, Result};
 
 #[cfg(target_os = "windows")]
 use crate::{map_normalized_to_virtual_desktop, DesktopRect, VirtualDesktopCache};
-use crate::{InputInjector, MouseBtn, PressedStateTracker, SystemShortcut};
+use crate::{
+    normalize_scancode, InputInjector, MouseBtn, PressedInputItem, PressedStateTracker,
+    SystemShortcut,
+};
 
 #[cfg(target_os = "windows")]
 mod imp {
@@ -38,8 +41,8 @@ mod imp {
     };
 
     fn helper_items_from_inputs(inputs: &[INPUT]) -> Vec<HelperInputItem> {
-        let mut out = Vec::with_capacity(inputs.len().min(MAX_INPUT_BATCH_ITEMS));
-        for inp in inputs.iter().take(MAX_INPUT_BATCH_ITEMS) {
+        let mut out = Vec::with_capacity(inputs.len());
+        for inp in inputs {
             unsafe {
                 if inp.r#type == INPUT_MOUSE {
                     let mi = inp.Anonymous.mi;
@@ -63,8 +66,8 @@ mod imp {
     }
 
     fn inputs_from_helper_items(items: &[HelperInputItem]) -> Vec<INPUT> {
-        let mut out = Vec::with_capacity(items.len().min(MAX_INPUT_BATCH_ITEMS));
-        for item in items.iter().take(MAX_INPUT_BATCH_ITEMS) {
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
             match *item {
                 HelperInputItem::Mouse {
                     dx,
@@ -144,27 +147,27 @@ mod imp {
                         match cmd {
                             DirectSysCmd::SendItems { items, reply } => {
                                 let raw = inputs_from_helper_items(&items);
-                                let res = if raw.is_empty() {
-                                    Ok(())
-                                } else {
-                                    let sent = unsafe { SendInput(&raw, size_of::<INPUT>() as i32) };
-                                    if sent > 0 {
-                                        Ok(())
-                                    } else {
-                                        let _ = attach_active_input_desktop_if_changed(true);
-                                        last_desktop_sync = Instant::now();
-                                        let retry =
-                                            unsafe { SendInput(&raw, size_of::<INPUT>() as i32) };
-                                        if retry > 0 {
-                                            Ok(())
-                                        } else {
-                                            let err = unsafe { GetLastError() };
-                                            Err(RdError::Input(format!(
-                                                "SYSTEM 助手 SendInput 返回 0 (last_error={err:?})"
-                                            )))
-                                        }
+                                let mut res = Ok(());
+                                for chunk in raw.chunks(MAX_INPUT_BATCH_ITEMS.max(1)) {
+                                    let expected = chunk.len() as u32;
+                                    let sent = unsafe { SendInput(chunk, size_of::<INPUT>() as i32) };
+                                    if sent == expected {
+                                        continue;
                                     }
-                                };
+                                    let _ = attach_active_input_desktop_if_changed(true);
+                                    last_desktop_sync = Instant::now();
+                                    let rem = &chunk[(sent as usize).min(chunk.len())..];
+                                    let retry = unsafe { SendInput(rem, size_of::<INPUT>() as i32) };
+                                    if retry == rem.len() as u32 {
+                                        continue;
+                                    }
+                                    let err = unsafe { GetLastError() };
+                                    res = Err(RdError::Input(format!(
+                                        "SYSTEM 助手 SendInput 返回 {retry}/{} (last_error={err:?})",
+                                        rem.len()
+                                    )));
+                                    break;
+                                }
                                 let _ = reply.send(res);
                             }
                             DirectSysCmd::VirtualDesktop { reply } => {
@@ -329,20 +332,85 @@ mod imp {
                 return None;
             }
             if helper.is_none()
-                && (force_probe || last_probe.elapsed() >= Duration::from_secs(2))
+                && (force_probe || last_probe.elapsed() >= Duration::from_millis(400))
             {
                 *last_probe = Instant::now();
-                match SystemHelperClient::connect(120) {
+                let timeout_ms = if force_probe { 220 } else { 120 };
+                match SystemHelperClient::connect(timeout_ms) {
                     Ok(c) => {
                         info!("WindowsInputInjector connected to SYSTEM helper service");
                         *helper = Some(c);
                     }
-                    Err(e) => {
-                        debug!(error = %e, "SYSTEM helper service not connected for input");
+                    Err(first_err) => {
+                        if force_probe {
+                            std::thread::sleep(Duration::from_millis(30));
+                            if let Ok(c) = SystemHelperClient::connect(220) {
+                                info!("WindowsInputInjector reconnected to SYSTEM helper service on retry");
+                                *helper = Some(c);
+                            } else {
+                                debug!(error = %first_err, "SYSTEM helper service not connected for input");
+                            }
+                        } else {
+                            debug!(error = %first_err, "SYSTEM helper service not connected for input");
+                        }
                     }
                 }
             }
             helper.as_mut()
+        }
+
+        fn send_batches_via_helper(
+            inputs: &[INPUT],
+            helper: &mut Option<SystemHelperClient>,
+            last_helper_probe: &mut Instant,
+            force_probe: bool,
+        ) -> Option<Result<()>> {
+            let all_items = helper_items_from_inputs(inputs);
+            if all_items.is_empty() {
+                return Some(Ok(()));
+            }
+            Self::ensure_helper_client(helper, last_helper_probe, force_probe)?;
+
+            for chunk in all_items.chunks(MAX_INPUT_BATCH_ITEMS.max(1)) {
+                let req = HelperRequest::SendInputs {
+                    items: chunk.to_vec(),
+                };
+                let first_try = helper
+                    .as_mut()
+                    .unwrap()
+                    .request_with_timeout(&req, 1500);
+                match first_try {
+                    Ok(HelperResponse::Ok) => continue,
+                    Ok(HelperResponse::Error { message }) => {
+                        warn!(error = %message, "SYSTEM helper input execution returned error");
+                        return Some(Err(RdError::Input(message)));
+                    }
+                    Ok(_) => continue,
+                    Err(e) => {
+                        warn!(error = %e, "SYSTEM helper input pipe dropped; reconnecting on-demand");
+                        *helper = None;
+                        // Immediate on-demand reconnect if the pipe transiently dropped or session helper restarted
+                        if let Some(reconnected) =
+                            Self::ensure_helper_client(helper, last_helper_probe, true)
+                        {
+                            match reconnected.request_with_timeout(&req, 1500) {
+                                Ok(HelperResponse::Ok) => continue,
+                                Ok(HelperResponse::Error { message }) => {
+                                    return Some(Err(RdError::Input(message)));
+                                }
+                                Ok(_) => continue,
+                                Err(e2) => {
+                                    warn!(error = %e2, "SYSTEM helper on-demand reconnect request failed");
+                                    *helper = None;
+                                    return None;
+                                }
+                            }
+                        }
+                        return None;
+                    }
+                }
+            }
+            Some(Ok(()))
         }
 
         fn worker_loop(rx: mpsc::Receiver<InputWorkerCmd>) {
@@ -351,7 +419,7 @@ mod imp {
 
             let mut helper: Option<SystemHelperClient> = None;
             let mut last_helper_probe = Instant::now() - Duration::from_secs(10);
-            let _ = Self::ensure_helper_client(&mut helper, &mut last_helper_probe, true);
+            let mut elevated_route_active = false;
 
             let mut last_fg_hwnd: isize = 0;
             let mut last_uipi_check = Instant::now() - Duration::from_secs(5);
@@ -369,6 +437,7 @@ mod imp {
                             check_uipi,
                             &mut helper,
                             &mut last_helper_probe,
+                            &mut elevated_route_active,
                             &mut last_fg_hwnd,
                             &mut last_uipi_check,
                             &mut cached_uipi_reason,
@@ -376,27 +445,31 @@ mod imp {
                         let _ = reply.send(res);
                     }
                     InputWorkerCmd::VirtualDesktop { reply } => {
-                        let rect = if let Some(client) =
-                            Self::ensure_helper_client(&mut helper, &mut last_helper_probe, false)
-                        {
-                            match client.request_with_timeout(&HelperRequest::GetVirtualDesktop, 400)
+                        let rect = if is_secure_desktop_likely_active() {
+                            if let Some(client) =
+                                Self::ensure_helper_client(&mut helper, &mut last_helper_probe, false)
                             {
-                                Ok(HelperResponse::VirtualDesktop {
-                                    x,
-                                    y,
-                                    width,
-                                    height,
-                                }) if width > 0 && height > 0 => DesktopRect {
-                                    x,
-                                    y,
-                                    width,
-                                    height,
-                                },
-                                Err(_) => {
-                                    helper = None;
-                                    Self::local_virtual_desktop()
+                                match client.request_with_timeout(&HelperRequest::GetVirtualDesktop, 400)
+                                {
+                                    Ok(HelperResponse::VirtualDesktop {
+                                        x,
+                                        y,
+                                        width,
+                                        height,
+                                    }) if width > 0 && height > 0 => DesktopRect {
+                                        x,
+                                        y,
+                                        width,
+                                        height,
+                                    },
+                                    Err(_) => {
+                                        helper = None;
+                                        Self::local_virtual_desktop()
+                                    }
+                                    _ => Self::local_virtual_desktop(),
                                 }
-                                _ => Self::local_virtual_desktop(),
+                            } else {
+                                Self::local_virtual_desktop()
                             }
                         } else {
                             Self::local_virtual_desktop()
@@ -467,11 +540,13 @@ mod imp {
             }
         }
 
+        #[allow(clippy::too_many_arguments)]
         fn exec_send_inputs_with_helper(
             inputs: &[INPUT],
             check_uipi: bool,
             helper: &mut Option<SystemHelperClient>,
             last_helper_probe: &mut Instant,
+            elevated_route_active: &mut bool,
             last_fg_hwnd: &mut isize,
             last_uipi_check: &mut Instant,
             cached_uipi_reason: &mut Option<String>,
@@ -480,98 +555,71 @@ mod imp {
                 return Ok(());
             }
 
-            // Route through the LocalSystem active-session helper whenever connected.
-            // This bypasses UIPI cleanly and injects directly into Winlogon (Lock Screen / Login
-            // password field / UAC) even when the Tauri UI runs with standard privileges.
-            if let Some(client) = Self::ensure_helper_client(helper, last_helper_probe, false) {
-                let items = helper_items_from_inputs(inputs);
-                match client.request_with_timeout(&HelperRequest::SendInputs { items }, 1500) {
-                    Ok(HelperResponse::Ok) => return Ok(()),
-                    Ok(HelperResponse::Error { message }) => {
-                        warn!(error = %message, "SYSTEM helper input execution returned error");
-                        return Err(RdError::Input(message));
-                    }
-                    Ok(_) => return Ok(()),
-                    Err(e) => {
-                        warn!(error = %e, "SYSTEM helper input pipe dropped; falling back / reconnecting");
-                        *helper = None;
-                    }
-                }
-            }
-
-            let local_res = Self::exec_send_inputs(
-                inputs,
-                check_uipi,
-                last_fg_hwnd,
-                last_uipi_check,
-                cached_uipi_reason,
-            );
-            if local_res.is_ok() {
-                return Ok(());
-            }
-
-            // On failure (e.g. just switched to Lock Screen / UAC), immediately probe the SYSTEM helper
-            // once in case the service was started after this session began.
-            if let Some(client) = Self::ensure_helper_client(helper, last_helper_probe, true) {
-                let items = helper_items_from_inputs(inputs);
-                if let Ok(HelperResponse::Ok) =
-                    client.request_with_timeout(&HelperRequest::SendInputs { items }, 1500)
-                {
-                    return Ok(());
-                }
-            }
-
-            local_res
-        }
-
-        fn exec_send_inputs(
-            inputs: &[INPUT],
-            check_uipi: bool,
-            last_fg_hwnd: &mut isize,
-            last_uipi_check: &mut Instant,
-            cached_uipi_reason: &mut Option<String>,
-        ) -> Result<()> {
-            if inputs.is_empty() {
-                return Ok(());
-            }
-
-            if check_uipi {
+            // 1. Refresh foreground UIPI & secure-desktop detection to decide whether we need
+            //    SYSTEM helper elevation or can run ultra-low-latency user-mode `SendInput`.
+            let secure_desktop = !is_running_as_system() && is_secure_desktop_likely_active();
+            if !secure_desktop && check_uipi {
                 let fg = unsafe { GetForegroundWindow() }.0 as isize;
-                if fg != *last_fg_hwnd || last_uipi_check.elapsed() >= Duration::from_millis(500) {
+                if fg != *last_fg_hwnd || last_uipi_check.elapsed() >= Duration::from_millis(250) {
                     *last_fg_hwnd = fg;
                     *last_uipi_check = Instant::now();
                     *cached_uipi_reason = check_foreground_uipi_blocked();
                 }
             }
 
-            let sent = unsafe { SendInput(inputs, size_of::<INPUT>() as i32) };
-            if sent > 0 {
-                if check_uipi {
-                    if let Some(reason) = cached_uipi_reason.as_ref() {
-                        return Err(RdError::Input(reason.clone()));
-                    }
+            // For `release_all_inputs` (`check_uipi == false`), also route through helper if we were
+            // already elevated or on secure desktop so held keys on an admin/UAC window release cleanly.
+            let need_helper = secure_desktop
+                || cached_uipi_reason.is_some()
+                || (!check_uipi && (*elevated_route_active || helper.is_some()));
+
+            if need_helper {
+                let newly_elevating = !*elevated_route_active;
+                if let Some(helper_res) = Self::send_batches_via_helper(
+                    inputs,
+                    helper,
+                    last_helper_probe,
+                    newly_elevating,
+                ) {
+                    *elevated_route_active = true;
+                    return helper_res;
                 }
+                // Helper unavailable: if this is an unconditional release (`!check_uipi`), still best-effort
+                // release on the local thread desktop so user-mode queues never retain stuck keys.
+                if !check_uipi {
+                    let _ = Self::exec_local_send_inputs(inputs);
+                    return Ok(());
+                }
+            } else if *elevated_route_active {
+                debug!("Windows returned to standard desktop/window; downgrading input path back to direct user-mode SendInput");
+                *elevated_route_active = false;
+            }
+
+            // 2. Direct user-mode `SendInput` (when not pre-flagged as UIPI-blocked or when helper is absent).
+            if cached_uipi_reason.is_none()
+                && !secure_desktop
+                && Self::exec_local_send_inputs(inputs).is_ok()
+            {
                 return Ok(());
             }
 
-            // Retry once after re-attaching the dedicated OS input thread to the active input desktop
-            let _ = attach_active_input_desktop_if_changed(true);
-            let retry = unsafe { SendInput(inputs, size_of::<INPUT>() as i32) };
-            if retry > 0 {
-                if check_uipi {
-                    if let Some(reason) = cached_uipi_reason.as_ref() {
-                        return Err(RdError::Input(reason.clone()));
-                    }
-                }
-                return Ok(());
+            // 3. User-mode `SendInput` failed (e.g. `ERROR_ACCESS_DENIED` / UIPI / sudden switch to
+            //    `Winlogon` Lock Screen or UAC) -> immediately auto-elevate to `RemoteDesktopSystemHelper`!
+            if let Some(helper_res) =
+                Self::send_batches_via_helper(inputs, helper, last_helper_probe, true)
+            {
+                *elevated_route_active = true;
+                return helper_res;
             }
 
-            if let Some(reason) = check_foreground_uipi_blocked() {
+            // 4. Both user-mode and SYSTEM helper failed: build an accurate, actionable diagnostic error.
+            if let Some(reason) = check_foreground_uipi_blocked().or_else(|| cached_uipi_reason.clone())
+            {
                 *cached_uipi_reason = Some(reason.clone());
                 return Err(RdError::Input(reason));
             }
             let err = unsafe { GetLastError() };
-            if is_secure_desktop_likely_active() {
+            if secure_desktop || is_secure_desktop_likely_active() {
                 return Err(RdError::Input(format!(
                     "SendInput 返回 0 (last_error={err:?})，被控端当前正处于 Windows 锁屏/登录密码界面或 UAC 安全桌面 (Winlogon)，普通管理员权限无法跨桌面注入。请在被控端启用「系统权限服务」以支持锁屏画面显示与密码输入"
                 )));
@@ -585,6 +633,32 @@ mod imp {
                     "SendInput 返回 0 (last_error={err:?})，前景窗口可能处于较高权限级别 (UIPI)"
                 )))
             }
+        }
+
+        fn exec_local_send_inputs(inputs: &[INPUT]) -> Result<()> {
+            if inputs.is_empty() {
+                return Ok(());
+            }
+            for chunk in inputs.chunks(MAX_INPUT_BATCH_ITEMS.max(1)) {
+                let expected = chunk.len() as u32;
+                let sent = unsafe { SendInput(chunk, size_of::<INPUT>() as i32) };
+                if sent == expected {
+                    continue;
+                }
+                // Retry remaining items once after re-attaching the dedicated OS input thread to the active desktop
+                let _ = attach_active_input_desktop_if_changed(true);
+                let rem = &chunk[(sent as usize).min(chunk.len())..];
+                let retry = unsafe { SendInput(rem, size_of::<INPUT>() as i32) };
+                if retry == rem.len() as u32 {
+                    continue;
+                }
+                let err = unsafe { GetLastError() };
+                return Err(RdError::Input(format!(
+                    "SendInput 返回 {retry}/{} (last_error={err:?})",
+                    rem.len()
+                )));
+            }
+            Ok(())
         }
 
         fn query_virtual_desktop_rect_via(tx: &Option<mpsc::SyncSender<InputWorkerCmd>>) -> DesktopRect {
@@ -633,10 +707,7 @@ mod imp {
                     .recv_timeout(Duration::from_secs(2))
                     .map_err(|_| RdError::Input("等待输入注入工作线程响应超时".into()))?
             } else {
-                let mut fg = 0isize;
-                let mut ts = Instant::now() - Duration::from_secs(5);
-                let mut cached = None;
-                Self::exec_send_inputs(inputs, check_uipi, &mut fg, &mut ts, &mut cached)
+                Self::exec_local_send_inputs(inputs)
             };
 
             self.restricted = res.is_err();
@@ -806,8 +877,12 @@ mod imp {
         }
 
         fn key_event(&mut self, scancode: u16, extended: bool, pressed: bool) -> Result<()> {
-            self.tracker.record_key(scancode, extended, pressed);
-            self.send_raw_inputs(&[Self::make_key_scancode_input(scancode, extended, pressed)])
+            let (sc, ext) = normalize_scancode(scancode, extended);
+            if sc == 0 {
+                return Ok(());
+            }
+            self.tracker.record_key(sc, ext, pressed);
+            self.send_raw_inputs(&[Self::make_key_scancode_input(sc, ext, pressed)])
         }
 
         fn inject_unicode_text(&mut self, text: &str) -> Result<()> {
@@ -842,21 +917,24 @@ mod imp {
         }
 
         fn release_all_inputs(&mut self) -> Result<()> {
-            let (keys, btns) = self.tracker.drain_all();
-            let mut inputs = Vec::with_capacity(keys.len() + btns.len());
-            for (scancode, extended) in keys {
-                inputs.push(Self::make_key_scancode_input(scancode, extended, false));
-            }
-            for btn_id in btns {
-                let (flags, data) = match btn_id {
-                    0 => (MOUSEEVENTF_LEFTUP.0, 0),
-                    1 => (MOUSEEVENTF_RIGHTUP.0, 0),
-                    2 => (MOUSEEVENTF_MIDDLEUP.0, 0),
-                    3 => (MOUSEEVENTF_XUP.0, 1),
-                    4 => (MOUSEEVENTF_XUP.0, 2),
-                    _ => continue,
-                };
-                inputs.push(Self::make_mouse_input(0, 0, data, flags));
+            let lifo_items = self.tracker.drain_lifo();
+            let mut inputs = Vec::with_capacity(lifo_items.len());
+            for item in lifo_items {
+                match item {
+                    PressedInputItem::Key { scancode, extended } => {
+                        inputs.push(Self::make_key_scancode_input(scancode, extended, false));
+                    }
+                    PressedInputItem::Mouse(btn) => {
+                        let (flags, data) = match btn {
+                            MouseBtn::Left => (MOUSEEVENTF_LEFTUP.0, 0),
+                            MouseBtn::Right => (MOUSEEVENTF_RIGHTUP.0, 0),
+                            MouseBtn::Middle => (MOUSEEVENTF_MIDDLEUP.0, 0),
+                            MouseBtn::X1 => (MOUSEEVENTF_XUP.0, 1),
+                            MouseBtn::X2 => (MOUSEEVENTF_XUP.0, 2),
+                        };
+                        inputs.push(Self::make_mouse_input(0, 0, data, flags));
+                    }
+                }
             }
             self.send_raw_inputs_inner(&inputs, false)
         }

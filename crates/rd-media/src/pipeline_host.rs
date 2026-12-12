@@ -229,6 +229,7 @@ pub struct HostCaptureEncodeHandle {
     stop: Arc<AtomicBool>,
     raw_slot: Arc<(Mutex<RawFrameSlot>, Condvar)>,
     force_keyframe: Arc<AtomicBool>,
+    deferred_keyframe: Arc<AtomicBool>,
     drop_pframes_until_idr: Arc<AtomicBool>,
     last_kf_request_at: Arc<Mutex<Instant>>,
     pending_bitrate: Arc<AtomicU32>,
@@ -249,14 +250,42 @@ pub struct HostCaptureEncodeHandle {
 
 fn trigger_rate_limited_idr(
     force_keyframe: &AtomicBool,
+    deferred_keyframe: &AtomicBool,
     last_kf_request_at: &Mutex<Instant>,
     min_cooldown: Duration,
 ) -> bool {
     let mut last = last_kf_request_at.lock();
     if last.elapsed() < min_cooldown {
+        // Never lose a throttled IDR request: remember it so it fires automatically once cooldown expires!
+        deferred_keyframe.store(true, Ordering::Release);
         return false;
     }
     *last = Instant::now();
+    deferred_keyframe.store(false, Ordering::Release);
+    force_keyframe.store(true, Ordering::Release);
+    true
+}
+
+fn promote_deferred_or_recovery_idr(
+    force_keyframe: &AtomicBool,
+    deferred_keyframe: &AtomicBool,
+    drop_pframes_until_idr: &AtomicBool,
+    last_kf_request_at: &Mutex<Instant>,
+    min_cooldown: Duration,
+) -> bool {
+    if force_keyframe.load(Ordering::Acquire) {
+        return true;
+    }
+    if !deferred_keyframe.load(Ordering::Acquire) && !drop_pframes_until_idr.load(Ordering::Acquire)
+    {
+        return false;
+    }
+    let mut last = last_kf_request_at.lock();
+    if last.elapsed() < min_cooldown {
+        return false;
+    }
+    *last = Instant::now();
+    deferred_keyframe.store(false, Ordering::Release);
     force_keyframe.store(true, Ordering::Release);
     true
 }
@@ -303,6 +332,7 @@ impl HostCaptureEncodeHandle {
             Condvar::new(),
         ));
         let force_keyframe = Arc::new(AtomicBool::new(true));
+        let deferred_keyframe = Arc::new(AtomicBool::new(false));
         let drop_pframes_until_idr = Arc::new(AtomicBool::new(false));
         let last_kf_request_at = Arc::new(Mutex::new(Instant::now() - Duration::from_secs(5)));
         let pending_bitrate = Arc::new(AtomicU32::new(0));
@@ -362,6 +392,10 @@ impl HostCaptureEncodeHandle {
         let cap_switch = Arc::clone(&pending_display_switch);
         let cap_topo = Arc::clone(&topology_epoch);
         let cap_fkf = Arc::clone(&force_keyframe);
+        let cap_deferred_kf = Arc::clone(&deferred_keyframe);
+        let cap_drop_until_idr = Arc::clone(&drop_pframes_until_idr);
+        let cap_last_kf_req = Arc::clone(&last_kf_request_at);
+        let cap_net_fb = Arc::clone(&network_feedback);
         let cap_enc_for_cfg = Arc::clone(&encoded_for_config);
         let cap_stats = Arc::clone(&stats);
         let cap_params = Arc::clone(&target_params);
@@ -442,14 +476,23 @@ impl HostCaptureEncodeHandle {
                             cv.notify_one();
                         }
                         Ok(None) => {
+                            let rtt_ms = cap_net_fb.lock().rtt_ms;
+                            let promoted = promote_deferred_or_recovery_idr(
+                                &cap_fkf,
+                                &cap_deferred_kf,
+                                &cap_drop_until_idr,
+                                &cap_last_kf_req,
+                                recovery_idr_cooldown_for_rtt(rtt_ms),
+                            );
                             let need_forced_kf = !had_any_frame
+                                || promoted
                                 || cap_fkf.load(Ordering::Acquire)
                                 || cap_enc_for_cfg.load(Ordering::Acquire) == 0;
                             if need_forced_kf {
                                 let throttle = if !had_any_frame {
                                     Duration::ZERO
                                 } else {
-                                    Duration::from_millis(200)
+                                    Duration::from_millis(120)
                                 };
                                 if last_forced_at.elapsed() >= throttle {
                                     if let Ok(Some(frame)) = capture.capture_forced() {
@@ -502,7 +545,19 @@ impl HostCaptureEncodeHandle {
                         }
                         Err(CaptureError::ProtectedOrLocked) => {
                             cap_fkf.store(true, Ordering::Release);
-                            had_any_frame = false;
+                            if !had_any_frame || last_forced_at.elapsed() >= Duration::from_secs(1) {
+                                if let Ok(Some(frame)) = capture.capture_forced() {
+                                    had_any_frame = true;
+                                    last_forced_at = Instant::now();
+                                    let (lock, cv) = &*cap_slot;
+                                    let mut slot = lock.lock();
+                                    if slot.item.is_none() {
+                                        slot.item = Some((frame, false, active_rot));
+                                        cv.notify_one();
+                                    }
+                                    cap_stats.write().captured_frames += 1;
+                                }
+                            }
                             std::thread::sleep(Duration::from_millis(120));
                         }
                         Err(e) => {
@@ -559,6 +614,7 @@ impl HostCaptureEncodeHandle {
         let enc_stop = Arc::clone(&stop);
         let enc_slot = Arc::clone(&raw_slot);
         let enc_fkf = Arc::clone(&force_keyframe);
+        let enc_deferred_kf = Arc::clone(&deferred_keyframe);
         let enc_drop_until_idr = Arc::clone(&drop_pframes_until_idr);
         let enc_last_kf_req = Arc::clone(&last_kf_request_at);
         let enc_bitrate = Arc::clone(&pending_bitrate);
@@ -603,16 +659,27 @@ impl HostCaptureEncodeHandle {
 
                 let mut frame_id_seq = 0u64;
                 let mut fps_times: VecDeque<Instant> = VecDeque::with_capacity(160);
+                let mut last_unacked_reemit_at = Instant::now();
 
                 while !enc_stop.load(Ordering::Relaxed) {
+                    let rtt_ms_now = enc_net_fb.lock().rtt_ms;
+                    let cooldown_now = recovery_idr_cooldown_for_rtt(rtt_ms_now);
                     // Check whether any tracked background P-frame short stream timed out since last cycle.
                     if enc_tracker.take_timed_out_pframes() > 0 {
                         enc_drop_until_idr.store(true, Ordering::Release);
-                        let rtt_ms = enc_net_fb.lock().rtt_ms;
                         trigger_rate_limited_idr(
                             &enc_fkf,
+                            &enc_deferred_kf,
                             &enc_last_kf_req,
-                            recovery_idr_cooldown_for_rtt(rtt_ms),
+                            cooldown_now,
+                        );
+                    } else {
+                        let _ = promote_deferred_or_recovery_idr(
+                            &enc_fkf,
+                            &enc_deferred_kf,
+                            &enc_drop_until_idr,
+                            &enc_last_kf_req,
+                            cooldown_now,
                         );
                     }
 
@@ -708,7 +775,9 @@ impl HostCaptureEncodeHandle {
                         let new_cfg_id = enc_cfg_id.fetch_add(1, Ordering::Relaxed) + 1;
                         enc_for_cfg.store(0, Ordering::Release);
                         enc_drop_until_idr.store(false, Ordering::Release);
+                        enc_deferred_kf.store(false, Ordering::Release);
                         enc_fkf.store(true, Ordering::Release);
+                        last_unacked_reemit_at = Instant::now();
                         if let Some(gate) = enc_ack_gate.lock().as_ref() {
                             gate.mark_config_sent(new_cfg_id);
                         }
@@ -753,12 +822,37 @@ impl HostCaptureEncodeHandle {
                             .as_ref()
                             .is_some_and(|g| !g.is_acked(cfg_id_cur));
                         if waiting_ack {
-                            continue;
-                        }
-                        if enc_drop_until_idr.load(Ordering::Acquire) {
+                            // Watchdog: if `VideoConfigAck` has not arrived for >= 1500ms (e.g. control
+                            // packet delay during reconnect/switch), re-publish `VideoConfig` & force IDR.
+                            if last_unacked_reemit_at.elapsed() >= Duration::from_millis(1500) {
+                                last_unacked_reemit_at = Instant::now();
+                                let vcfg = pb::VideoConfig {
+                                    config_id: cfg_id_cur,
+                                    codec: cur_cfg.codec.as_str().to_string(),
+                                    profile: "main".into(),
+                                    width: cur_cfg.width,
+                                    height: cur_cfg.height,
+                                    fps: cur_cfg.target_fps,
+                                    bitrate_kbps: cur_cfg.bitrate_kbps,
+                                    surface: "nv12".into(),
+                                    hardware: encoder.is_hardware(),
+                                    full_range: cur_cfg.full_range,
+                                    hdr: false,
+                                    parameter_sets: encoder.current_parameter_sets().to_vec(),
+                                    display_numeric_id: frame.display_numeric_id,
+                                    display_rotation: rotation_deg,
+                                    topology_epoch: enc_topo.load(Ordering::Relaxed),
+                                };
+                                enc_out.push_config(vcfg);
+                                enc_fkf.store(true, Ordering::Release);
+                            } else {
+                                continue;
+                            }
+                        } else if enc_drop_until_idr.load(Ordering::Acquire) {
                             let rtt_ms = enc_net_fb.lock().rtt_ms;
                             if !trigger_rate_limited_idr(
                                 &enc_fkf,
+                                &enc_deferred_kf,
                                 &enc_last_kf_req,
                                 recovery_idr_cooldown_for_rtt(rtt_ms),
                             ) {
@@ -828,6 +922,7 @@ impl HostCaptureEncodeHandle {
                                 if encoded.is_keyframe {
                                     saw_idr_in_batch = true;
                                     enc_drop_until_idr.store(false, Ordering::Release);
+                                    enc_deferred_kf.store(false, Ordering::Release);
                                 } else if enc_drop_until_idr.load(Ordering::Acquire) {
                                     // Drop buffered P-frames while waiting for a fresh IDR without advancing frame_id_seq.
                                     enc_drop.fetch_add(1, Ordering::Relaxed);
@@ -878,6 +973,7 @@ impl HostCaptureEncodeHandle {
                                     let rtt_ms = enc_net_fb.lock().rtt_ms;
                                     trigger_rate_limited_idr(
                                         &enc_fkf,
+                                        &enc_deferred_kf,
                                         &enc_last_kf_req,
                                         recovery_idr_cooldown_for_rtt(rtt_ms),
                                     );
@@ -957,6 +1053,7 @@ impl HostCaptureEncodeHandle {
             stop,
             raw_slot,
             force_keyframe,
+            deferred_keyframe,
             drop_pframes_until_idr,
             last_kf_request_at,
             pending_bitrate,
@@ -978,13 +1075,16 @@ impl HostCaptureEncodeHandle {
 
     pub fn request_keyframe(&self) {
         *self.last_kf_request_at.lock() = Instant::now();
+        self.deferred_keyframe.store(false, Ordering::Release);
         self.force_keyframe.store(true, Ordering::Release);
     }
 
-    /// Rate-limited keyframe request helper (returns `true` if a new IDR was scheduled).
+    /// Rate-limited keyframe request helper (returns `true` if a new IDR was scheduled immediately;
+    /// if throttled, automatically defers and guarantees delivery as soon as `min_cooldown` expires).
     pub fn request_keyframe_rate_limited(&self, min_cooldown: Duration) -> bool {
         trigger_rate_limited_idr(
             &self.force_keyframe,
+            &self.deferred_keyframe,
             &self.last_kf_request_at,
             min_cooldown,
         )
@@ -1108,6 +1208,7 @@ impl HostCaptureEncodeHandle {
             let rtt_ms = self.network_feedback.lock().rtt_ms;
             trigger_rate_limited_idr(
                 &self.force_keyframe,
+                &self.deferred_keyframe,
                 &self.last_kf_request_at,
                 recovery_idr_cooldown_for_rtt(rtt_ms),
             );
@@ -1122,13 +1223,14 @@ impl HostCaptureEncodeHandle {
         q_age.max(stream_age)
     }
 
-    /// Signals that a transmitted P-frame was dropped/aborted on the wire; halts further doomed
-    /// P-frames and triggers a single rate-limited recovery IDR.
+    /// Signals that a transmitted P-frame (or IDR stream) was dropped/aborted on the wire; halts
+    /// further doomed P-frames and guarantees a rate-limited (or deferred-after-cooldown) recovery IDR.
     pub fn notify_tx_ref_chain_broken(&self) {
         self.drop_pframes_until_idr.store(true, Ordering::Release);
         let rtt_ms = self.network_feedback.lock().rtt_ms;
         trigger_rate_limited_idr(
             &self.force_keyframe,
+            &self.deferred_keyframe,
             &self.last_kf_request_at,
             recovery_idr_cooldown_for_rtt(rtt_ms),
         );

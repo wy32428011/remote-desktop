@@ -766,8 +766,19 @@ mod imp {
         cursor_overlay: Option<GpuCursorOverlay>,
         dirty_buf: Vec<RECT>,
         sent_first_frame: bool,
+        last_secure_check: Instant,
     }
     unsafe impl Send for DxgiSession {}
+    impl Drop for DxgiSession {
+        fn drop(&mut self) {
+            // Unbind all SRVs/RTVs and flush the immediate context so DWM duplication surfaces
+            // and VRAM textures release deterministically during UAC / Lock Screen transitions.
+            unsafe {
+                self.context.ClearState();
+                self.context.Flush();
+            }
+        }
+    }
 
     struct GdiSession {
         info: DisplayInfo,
@@ -797,14 +808,59 @@ mod imp {
     struct SystemHelperSession {
         info: DisplayInfo,
         client: SystemHelperClient,
-        shm: ShmFrameReader,
+        shm: Option<ShmFrameReader>,
+        last_shm_meta: Option<(u32, u32, u32, u32)>,
         entered_at: Instant,
         last_default_check: Instant,
     }
     unsafe impl Send for SystemHelperSession {}
     impl Drop for SystemHelperSession {
         fn drop(&mut self) {
+            // Unmap and close the shared-memory handle BEFORE stopping the helper so the kernel
+            // section object is destroyed immediately without lingering mapped views.
+            let _ = self.shm.take();
             let _ = self.client.request_with_timeout(&HelperRequest::CaptureStop, 400);
+        }
+    }
+
+    #[derive(Clone)]
+    struct FallbackBgraCache {
+        width: u32,
+        height: u32,
+        stride: u32,
+        display_numeric_id: u32,
+        data: Vec<u8>,
+    }
+
+    fn synthesize_fallback_desktop_frame(info: &DisplayInfo) -> CapturedFrame {
+        let w = info.width.max(64);
+        let h = info.height.max(64);
+        let stride = w * 4;
+        let mut data = vec![0u8; (stride as usize).saturating_mul(h as usize)];
+        for y in 0..h as usize {
+            let row_off = y * stride as usize;
+            let luma_bias = ((y * 14) / h.max(1) as usize) as u8;
+            for x in 0..w as usize {
+                let px = row_off + x * 4;
+                let grid = (x % 64 == 0) || (y % 64 == 0);
+                let (b, g, r) = if grid {
+                    (46u8.saturating_add(luma_bias), 36u8.saturating_add(luma_bias), 28u8.saturating_add(luma_bias))
+                } else {
+                    (30u8.saturating_add(luma_bias), 22u8.saturating_add(luma_bias), 16u8.saturating_add(luma_bias))
+                };
+                data[px] = b;
+                data[px + 1] = g;
+                data[px + 2] = r;
+                data[px + 3] = 255;
+            }
+        }
+        CapturedFrame {
+            width: w,
+            height: h,
+            timestamp_us: monotonic_us(),
+            display_numeric_id: info.numeric_id,
+            dirty_area_ratio: 1.0,
+            surface: FrameSurface::CpuBgra { data, stride },
         }
     }
 
@@ -1004,7 +1060,8 @@ mod imp {
                     CaptureBackend::SystemHelper(SystemHelperSession {
                         info: disp,
                         client,
-                        shm,
+                        shm: Some(shm),
+                        last_shm_meta: None,
                         entered_at: now,
                         last_default_check: now,
                     }),
@@ -1109,7 +1166,10 @@ mod imp {
     ) -> CaptureResult<(DisplayInfo, CaptureBackend)> {
         let attach_outcome = attach_active_input_desktop_if_changed(true);
         let running_as_system = is_running_as_system();
-        if matches!(attach_outcome, DesktopAttachOutcome::AccessDenied) && !running_as_system {
+        let secure_desktop = !running_as_system
+            && (matches!(attach_outcome, DesktopAttachOutcome::AccessDenied)
+                || is_secure_desktop_likely_active());
+        if secure_desktop {
             if allow_system_helper {
                 return open_system_helper_session(target_id);
             }
@@ -1136,7 +1196,21 @@ mod imp {
         let info = chosen.info.clone();
         let (device, context) = create_d3d11_device_for_adapter(&chosen.adapter)?;
 
-        match unsafe { chosen.output.DuplicateOutput(&device) } {
+        // Right after returning from UAC / Lock Screen back to `Default`, DWM may need a brief
+        // beat (~20ms) to release the previous duplication slot. Retry once before falling back.
+        let mut dup_res = unsafe { chosen.output.DuplicateOutput(&device) };
+        if let Err(ref first_err) = dup_res {
+            let code = first_err.code();
+            let transient_busy = code == DXGI_ERROR_ACCESS_DENIED
+                || code == windows::core::HRESULT(0x887A0022u32 as i32); // DXGI_ERROR_NOT_CURRENTLY_AVAILABLE
+            if transient_busy && !is_secure_desktop_likely_active() {
+                std::thread::sleep(Duration::from_millis(25));
+                let _ = attach_active_input_desktop_if_changed(true);
+                dup_res = unsafe { chosen.output.DuplicateOutput(&device) };
+            }
+        }
+
+        match dup_res {
             Ok(duplication) => {
                 let tex_desc = D3D11_TEXTURE2D_DESC {
                     Width: info.width,
@@ -1204,29 +1278,38 @@ mod imp {
                         cursor_overlay,
                         dirty_buf: Vec::with_capacity(64),
                         sent_first_frame: false,
+                        last_secure_check: Instant::now(),
                     }),
                 ))
             }
             Err(err) if err.code() == DXGI_ERROR_ACCESS_DENIED => {
-                if !running_as_system {
+                if !running_as_system && is_secure_desktop_likely_active() {
                     if allow_system_helper {
                         if let Ok(helper_session) = open_system_helper_session(target_id) {
                             return Ok(helper_session);
                         }
                     }
-                    if is_secure_desktop_likely_active() {
-                        warn!(
-                            "DXGI access denied on secure desktop (Winlogon/UAC) and SYSTEM helper unavailable"
-                        );
-                        return Err(CaptureError::ProtectedOrLocked);
-                    }
+                    warn!(
+                        "DXGI access denied on secure desktop (Winlogon/UAC) and SYSTEM helper unavailable"
+                    );
+                    return Err(CaptureError::ProtectedOrLocked);
                 }
                 warn!(
                     desktop = ?attach_outcome.desktop_name(),
                     as_system = running_as_system,
-                    "DXGI access denied; using active-desktop GDI fallback with cursor"
+                    "DXGI access denied on Default desktop; trying GDI fallback before SYSTEM helper"
                 );
-                Ok((info.clone(), CaptureBackend::Gdi(open_gdi_session(info)?)))
+                match open_gdi_session(info.clone()) {
+                    Ok(gdi) => Ok((info, CaptureBackend::Gdi(gdi))),
+                    Err(e) => {
+                        if !running_as_system && allow_system_helper {
+                            if let Ok(helper_session) = open_system_helper_session(target_id) {
+                                return Ok(helper_session);
+                            }
+                        }
+                        Err(e)
+                    }
+                }
             }
             Err(err) => {
                 if !running_as_system && is_secure_desktop_likely_active() {
@@ -1238,7 +1321,17 @@ mod imp {
                     return Err(CaptureError::ProtectedOrLocked);
                 }
                 warn!(error = %err, "DXGI DuplicateOutput failed; falling back to GDI");
-                Ok((info.clone(), CaptureBackend::Gdi(open_gdi_session(info)?)))
+                match open_gdi_session(info.clone()) {
+                    Ok(gdi) => Ok((info, CaptureBackend::Gdi(gdi))),
+                    Err(e) => {
+                        if !running_as_system && allow_system_helper {
+                            if let Ok(helper_session) = open_system_helper_session(target_id) {
+                                return Ok(helper_session);
+                            }
+                        }
+                        Err(e)
+                    }
+                }
             }
         }
     }
@@ -1258,6 +1351,8 @@ mod imp {
         active_info: DisplayInfo,
         backend: Option<CaptureBackend>,
         allow_system_helper: bool,
+        fallback_cache: Option<FallbackBgraCache>,
+        emitted_any_frame: bool,
     }
 
     impl DxgiCapture {
@@ -1301,7 +1396,47 @@ mod imp {
                 active_info: initial_info,
                 backend: None,
                 allow_system_helper,
+                fallback_cache: None,
+                emitted_any_frame: false,
             }
+        }
+
+        fn cache_cpu_frame_if_applicable(&mut self, frame: &CapturedFrame) {
+            self.emitted_any_frame = true;
+            if let FrameSurface::CpuBgra { data, stride } = &frame.surface {
+                let expected = (*stride as usize).saturating_mul(frame.height as usize);
+                if frame.width > 0 && frame.height > 0 && data.len() >= expected {
+                    self.fallback_cache = Some(FallbackBgraCache {
+                        width: frame.width,
+                        height: frame.height,
+                        stride: *stride,
+                        display_numeric_id: frame.display_numeric_id,
+                        data: data[..expected].to_vec(),
+                    });
+                }
+            }
+        }
+
+        fn cached_or_synthesized_fallback(&mut self) -> CapturedFrame {
+            if let Some(cache) = &self.fallback_cache {
+                if cache.width == self.active_info.width && cache.height == self.active_info.height {
+                    self.emitted_any_frame = true;
+                    return CapturedFrame {
+                        width: cache.width,
+                        height: cache.height,
+                        timestamp_us: monotonic_us(),
+                        display_numeric_id: cache.display_numeric_id,
+                        dirty_area_ratio: 0.0,
+                        surface: FrameSurface::CpuBgra {
+                            data: cache.data.clone(),
+                            stride: cache.stride,
+                        },
+                    };
+                }
+            }
+            let synth = synthesize_fallback_desktop_frame(&self.active_info);
+            self.cache_cpu_frame_if_applicable(&synth);
+            synth
         }
 
         fn rebuild(&mut self) -> CaptureResult<()> {
@@ -1486,7 +1621,23 @@ mod imp {
                                 Ok(None)
                             }
                         }
-                        Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => Ok(None),
+                        Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
+                            let switched_secure = if !is_running_as_system()
+                                && session.last_secure_check.elapsed() >= Duration::from_millis(250)
+                            {
+                                session.last_secure_check = Instant::now();
+                                is_secure_desktop_likely_active()
+                            } else {
+                                false
+                            };
+                            if switched_secure {
+                                info!("Secure desktop detected during DXGI wait timeout; switching to SYSTEM helper");
+                                drop_backend = true;
+                                Err(CaptureError::AccessLost)
+                            } else {
+                                Ok(None)
+                            }
+                        }
                         Err(e)
                             if e.code() == DXGI_ERROR_ACCESS_LOST
                                 || e.code() == DXGI_ERROR_INVALID_CALL =>
@@ -1610,12 +1761,19 @@ mod imp {
                             shm_size,
                         }) => {
                             if let Some(new_name) = shm_name {
-                                if new_name != session.shm.name()
-                                    || shm_size as usize != session.shm.size()
-                                {
+                                let need_remap = match &session.shm {
+                                    Some(cur) => {
+                                        new_name != cur.name() || shm_size as usize != cur.size()
+                                    }
+                                    None => true,
+                                };
+                                if need_remap {
+                                    // Explicitly release previous mapping handle before opening the new SHM section.
+                                    session.shm = None;
+                                    session.last_shm_meta = None;
                                     match ShmFrameReader::open(&new_name, shm_size as usize) {
                                         Ok(reader) => {
-                                            session.shm = reader;
+                                            session.shm = Some(reader);
                                             session.info.width = width;
                                             session.info.height = height;
                                             self.active_info.width = width;
@@ -1638,24 +1796,46 @@ mod imp {
                                 return Err(CaptureError::AccessLost);
                             }
                             if !has_frame {
+                                if let (true, Some(shm), Some((cw, ch, cs, cd))) =
+                                    (force_helper, &session.shm, session.last_shm_meta)
+                                {
+                                    let byte_len = (cs as usize).saturating_mul(ch as usize);
+                                    if let Ok(data) = shm.copy_prefix(byte_len) {
+                                        return Ok(Some(CapturedFrame {
+                                            width: cw,
+                                            height: ch,
+                                            timestamp_us: monotonic_us(),
+                                            display_numeric_id: cd,
+                                            dirty_area_ratio: 0.0,
+                                            surface: FrameSurface::CpuBgra { data, stride: cs },
+                                        }));
+                                    }
+                                }
                                 Ok(None)
-                            } else {
+                            } else if let Some(shm) = session.shm.as_ref() {
                                 let byte_len = (stride as usize).saturating_mul(height as usize);
-                                match session.shm.copy_prefix(byte_len) {
-                                    Ok(data) => Ok(Some(CapturedFrame {
-                                        width,
-                                        height,
-                                        timestamp_us,
-                                        display_numeric_id,
-                                        dirty_area_ratio,
-                                        surface: FrameSurface::CpuBgra { data, stride },
-                                    })),
+                                match shm.copy_prefix(byte_len) {
+                                    Ok(data) => {
+                                        session.last_shm_meta =
+                                            Some((width, height, stride, display_numeric_id));
+                                        Ok(Some(CapturedFrame {
+                                            width,
+                                            height,
+                                            timestamp_us,
+                                            display_numeric_id,
+                                            dirty_area_ratio,
+                                            surface: FrameSurface::CpuBgra { data, stride },
+                                        }))
+                                    }
                                     Err(e) => {
                                         warn!(error = %e, "reading frame from SYSTEM helper SHM failed");
                                         drop_backend = true;
                                         Err(CaptureError::AccessLost)
                                     }
                                 }
+                            } else {
+                                drop_backend = true;
+                                Err(CaptureError::AccessLost)
                             }
                         }
                         Ok(HelperResponse::Error { message }) => {
@@ -1680,6 +1860,9 @@ mod imp {
             if drop_backend {
                 self.backend = None;
             }
+            if let Ok(Some(ref frame)) = res {
+                self.cache_cpu_frame_if_applicable(frame);
+            }
             res
         }
     }
@@ -1694,16 +1877,31 @@ mod imp {
         }
 
         fn capture_forced(&mut self) -> CaptureResult<Option<CapturedFrame>> {
-            if let Ok(Some(f)) = self.capture_timeout(2, true) {
-                return Ok(Some(f));
+            if !self.emitted_any_frame {
+                wake_display_if_asleep();
             }
+            match self.capture_timeout(16, true) {
+                Ok(Some(f)) => return Ok(Some(f)),
+                Err(CaptureError::AccessLost)
+                | Err(CaptureError::ResolutionChanged)
+                | Err(CaptureError::DeviceReset)
+                    if self.rebuild().is_ok() =>
+                {
+                    if let Ok(Some(f)) = self.capture_timeout(16, true) {
+                        return Ok(Some(f));
+                    }
+                }
+                _ => {}
+            }
+
             if self.backend.is_none() {
-                self.rebuild()?;
+                let _ = self.rebuild();
             }
-            match self.backend.as_mut() {
+
+            let forced_opt = match self.backend.as_mut() {
                 Some(CaptureBackend::Dxgi(session)) => {
                     if session.sent_first_frame {
-                        Ok(Some(CapturedFrame {
+                        Some(CapturedFrame {
                             width: session.info.width,
                             height: session.info.height,
                             timestamp_us: monotonic_us(),
@@ -1714,22 +1912,63 @@ mod imp {
                                 device: session.device.clone(),
                                 context: session.context.clone(),
                             },
-                        }))
+                        })
+                    } else if let Ok(snap) = capture_gdi_snapshot(&session.info) {
+                        // Seed GPU desktop/frame textures with the snapshot so subsequent forced
+                        // keyframes on a completely static desktop stay zero-copy on GPU.
+                        if let FrameSurface::CpuBgra { ref data, stride } = snap.surface {
+                            let expected = (stride as usize).saturating_mul(snap.height as usize);
+                            if snap.width == session.info.width
+                                && snap.height == session.info.height
+                                && data.len() >= expected
+                            {
+                                unsafe {
+                                    session.context.UpdateSubresource(
+                                        &session.desktop_tex,
+                                        0,
+                                        None,
+                                        data.as_ptr() as *const core::ffi::c_void,
+                                        stride,
+                                        0,
+                                    );
+                                    session
+                                        .context
+                                        .CopyResource(&session.frame_tex, &session.desktop_tex);
+                                }
+                                if let Some(ov) = session.cursor_overlay.as_ref() {
+                                    ov.draw(&session.context);
+                                }
+                                session.sent_first_frame = true;
+                            }
+                        }
+                        Some(snap)
                     } else {
-                        Ok(Some(capture_gdi_snapshot(&session.info)?))
+                        None
                     }
                 }
                 Some(CaptureBackend::Gdi(session)) => {
                     session.last_hash = None;
-                    self.capture_timeout(2, true)
+                    self.capture_timeout(4, true).ok().flatten()
                 }
-                Some(CaptureBackend::SystemHelper(_)) => self.capture_timeout(8, true),
-                None => Ok(None),
+                Some(CaptureBackend::SystemHelper(_)) => {
+                    self.capture_timeout(16, true).ok().flatten()
+                }
+                None => None,
+            };
+
+            if let Some(frame) = forced_opt {
+                self.cache_cpu_frame_if_applicable(&frame);
+                return Ok(Some(frame));
             }
+
+            // Ultimate guarantee for asleep/headless/transitional displays: never starve initial or recovery IDR!
+            Ok(Some(self.cached_or_synthesized_fallback()))
         }
 
         fn switch_display(&mut self, display_id: &str) -> CaptureResult<()> {
             self.target_id = Some(display_id.to_string());
+            self.fallback_cache = None;
+            self.emitted_any_frame = false;
             self.rebuild()
         }
 
@@ -1743,7 +1982,9 @@ mod imp {
 
         fn stop(&mut self) {
             self.backend = None;
-            debug!("DXGI capture stopped and GPU duplication resources released");
+            self.fallback_cache = None;
+            self.emitted_any_frame = false;
+            debug!("DXGI capture stopped and GPU duplication / SHM resources released");
         }
     }
 
@@ -1953,6 +2194,29 @@ mod tests {
         let frame = cap.capture_forced().expect("capture_forced").expect("at least snapshot");
         assert_eq!(frame.width, target.width);
         assert_eq!(frame.height, target.height);
+        // Repeated capture_forced calls on a static desktop (where AcquireNextFrame may time out)
+        // must immediately return a valid cached/GPU frame without returning None or blocking black screen.
+        for _ in 0..3 {
+            let forced_again = cap
+                .capture_forced()
+                .expect("repeated capture_forced ok")
+                .expect("static desktop must still yield valid frame");
+            assert_eq!(forced_again.width, target.width);
+            assert_eq!(forced_again.height, target.height);
+            if let crate::FrameSurface::CpuBgra { ref data, stride } = forced_again.surface {
+                assert!(data.len() >= (stride as usize) * (forced_again.height as usize));
+            }
+        }
         cap.stop();
+
+        // Even an uninitialized/asleep capturer pointing at a non-existent display ID must produce
+        // a valid fallback frame on `capture_forced()` rather than leaving a newly-connected controller black!
+        let mut asleep_cap = DxgiCapture::new(Some("display-nonexistent-999".into()));
+        let fallback = asleep_cap
+            .capture_forced()
+            .expect("fallback capture_forced ok")
+            .expect("must synthesize fallback desktop frame");
+        assert!(fallback.width >= 64 && fallback.height >= 64);
+        asleep_cap.stop();
     }
 }

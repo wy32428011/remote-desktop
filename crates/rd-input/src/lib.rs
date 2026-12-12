@@ -236,12 +236,34 @@ impl VirtualDesktopCache {
     }
 }
 
-/// Tracks pressed keys and mouse buttons — along with hold timestamps — so disconnect, focus loss,
-/// permission revocation, or weak-network stall watchdogs leave zero stuck remote inputs.
+/// Normalizes a PC/AT Set 1 scancode and extended (`E0`) flag into `(1-byte scancode, extended)`.
+/// - `0xE0xx` prefixes automatically set `extended = true` and strip the `0xE000` high byte.
+/// - `0xE1xx` prefixes (e.g. `Pause/Break`) strip the `0xE100` high byte without setting `E0` extended.
+pub fn normalize_scancode(scancode: u16, extended: bool) -> (u16, bool) {
+    let hi = scancode & 0xFF00;
+    if hi == 0xE000 {
+        (scancode & 0x00FF, true)
+    } else if hi == 0xE100 {
+        (scancode & 0x00FF, false)
+    } else {
+        (scancode, extended)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PressedInputItem {
+    Key { scancode: u16, extended: bool },
+    Mouse(MouseBtn),
+}
+
+/// Tracks pressed keys and mouse buttons — along with exact press order and hold timestamps —
+/// so disconnect, focus loss, permission revocation, or weak-network stall watchdogs release
+/// every held input cleanly in strict reverse (LIFO) order without stuck modifiers or mouse buttons.
 #[derive(Debug, Default)]
 pub struct PressedStateTracker {
     pub keys: HashSet<(u16, bool)>,
     pub mouse_buttons: HashSet<u8>,
+    press_order: Vec<PressedInputItem>,
     first_pressed_at: Option<Instant>,
     last_change_at: Option<Instant>,
 }
@@ -252,15 +274,47 @@ impl PressedStateTracker {
     }
 
     pub fn record_key_at(&mut self, scancode: u16, extended: bool, pressed: bool, now: Instant) {
+        let (sc, ext) = normalize_scancode(scancode, extended);
+        if sc == 0 {
+            return;
+        }
         if pressed {
-            self.keys.insert((scancode, extended));
+            if self.keys.insert((sc, ext)) {
+                self.press_order.push(PressedInputItem::Key {
+                    scancode: sc,
+                    extended: ext,
+                });
+            }
             if self.first_pressed_at.is_none() {
                 self.first_pressed_at = Some(now);
             }
             self.last_change_at = Some(now);
         } else {
-            self.keys.remove(&(scancode, extended));
+            let removed_exact = self.keys.remove(&(sc, ext));
+            let removed_alt = if !removed_exact {
+                self.keys.remove(&(sc, !ext))
+            } else {
+                false
+            };
+            if removed_exact {
+                self.press_order.retain(|item| {
+                    *item
+                        != PressedInputItem::Key {
+                            scancode: sc,
+                            extended: ext,
+                        }
+                });
+            } else if removed_alt {
+                self.press_order.retain(|item| {
+                    *item
+                        != PressedInputItem::Key {
+                            scancode: sc,
+                            extended: !ext,
+                        }
+                });
+            }
             if self.keys.is_empty() && self.mouse_buttons.is_empty() {
+                self.press_order.clear();
                 self.first_pressed_at = None;
                 self.last_change_at = None;
             } else {
@@ -276,14 +330,19 @@ impl PressedStateTracker {
     pub fn record_mouse_at(&mut self, button: MouseBtn, pressed: bool, now: Instant) {
         let id = button as u8;
         if pressed {
-            self.mouse_buttons.insert(id);
+            if self.mouse_buttons.insert(id) {
+                self.press_order.push(PressedInputItem::Mouse(button));
+            }
             if self.first_pressed_at.is_none() {
                 self.first_pressed_at = Some(now);
             }
             self.last_change_at = Some(now);
         } else {
             self.mouse_buttons.remove(&id);
+            self.press_order
+                .retain(|item| *item != PressedInputItem::Mouse(button));
             if self.keys.is_empty() && self.mouse_buttons.is_empty() {
+                self.press_order.clear();
                 self.first_pressed_at = None;
                 self.last_change_at = None;
             } else {
@@ -343,11 +402,56 @@ impl PressedStateTracker {
             .is_some_and(|idle| idle >= max_idle)
     }
 
-    pub fn drain_all(&mut self) -> (Vec<(u16, bool)>, Vec<u8>) {
-        let keys: Vec<_> = self.keys.drain().collect();
-        let btns: Vec<_> = self.mouse_buttons.drain().collect();
+    /// Drains all currently pressed inputs in strict reverse (LIFO) order so keys/buttons pressed
+    /// last are released first and outer modifiers (`Ctrl`/`Shift`/`Alt`/`Win`) are released last.
+    pub fn drain_lifo(&mut self) -> Vec<PressedInputItem> {
+        let mut out = Vec::with_capacity(self.keys.len() + self.mouse_buttons.len());
+        while let Some(item) = self.press_order.pop() {
+            match item {
+                PressedInputItem::Key { scancode, extended } => {
+                    if self.keys.remove(&(scancode, extended)) {
+                        out.push(item);
+                    }
+                }
+                PressedInputItem::Mouse(btn) => {
+                    if self.mouse_buttons.remove(&(btn as u8)) {
+                        out.push(item);
+                    }
+                }
+            }
+        }
+        // Defensive sweep in case public fields `keys` or `mouse_buttons` were mutated directly.
+        if !self.mouse_buttons.is_empty() {
+            let mut extra_btns: Vec<u8> = self.mouse_buttons.drain().collect();
+            extra_btns.sort_unstable();
+            for id in extra_btns.into_iter().rev() {
+                if let Some(btn) = MouseBtn::from_u32(id as u32) {
+                    out.push(PressedInputItem::Mouse(btn));
+                }
+            }
+        }
+        if !self.keys.is_empty() {
+            let mut extra_keys: Vec<(u16, bool)> = self.keys.drain().collect();
+            extra_keys.sort_unstable();
+            for (scancode, extended) in extra_keys.into_iter().rev() {
+                out.push(PressedInputItem::Key { scancode, extended });
+            }
+        }
         self.first_pressed_at = None;
         self.last_change_at = None;
+        out
+    }
+
+    pub fn drain_all(&mut self) -> (Vec<(u16, bool)>, Vec<u8>) {
+        let lifo = self.drain_lifo();
+        let mut keys = Vec::new();
+        let mut btns = Vec::new();
+        for item in lifo {
+            match item {
+                PressedInputItem::Key { scancode, extended } => keys.push((scancode, extended)),
+                PressedInputItem::Mouse(btn) => btns.push(btn as u8),
+            }
+        }
         (keys, btns)
     }
 }
@@ -722,5 +826,145 @@ mod tests {
         // Second call is a no-op
         assert!(!inj.release_if_held_idle(Duration::ZERO).unwrap());
         assert_eq!(inj.release_calls, 1);
+    }
+
+    #[test]
+    fn normalized_coords_map_exact_across_all_rotations_and_multi_monitor_negative_offsets() {
+        // Multi-monitor virtual desktop:
+        // Left 2K (-2560, -360, 2560x1440, Deg0) + Main FHD (0, 0, 1920x1080, Deg180) + Right Portrait (1920, -420, 1080x1920, Deg270)
+        // Total bounding virtual desktop: x = -2560, y = -420, width = 2560 + 1920 + 1080 = 5560, height = 1920
+        let vdesk = DesktopRect {
+            x: -2560,
+            y: -420,
+            width: 5560,
+            height: 1920,
+        };
+        let to_pixel = |vx: i32, vy: i32| -> (i32, i32) {
+            let px = vdesk.x + ((vx as f64 * vdesk.width as f64) / 65536.0).floor() as i32;
+            let py = vdesk.y + ((vy as f64 * vdesk.height as f64) / 65536.0).floor() as i32;
+            (px, py)
+        };
+
+        let left_disp = DisplayInfo {
+            id: "display-0".into(),
+            numeric_id: 0,
+            name: "Left2K".into(),
+            adapter_name: "GPU".into(),
+            width: 2560,
+            height: 1440,
+            refresh_hz: 144,
+            x: -2560,
+            y: -360,
+            rotation: DisplayRotation::Deg0,
+            is_primary: false,
+            scale_factor: 1.25,
+        };
+        let (vx0, vy0) = map_normalized_to_virtual_desktop(0.0, 0.0, &left_disp, vdesk);
+        assert_eq!(to_pixel(vx0, vy0), (-2560, -360));
+        let (vx1, vy1) = map_normalized_to_virtual_desktop(1.0, 1.0, &left_disp, vdesk);
+        assert_eq!(to_pixel(vx1, vy1), (-1, 1079));
+
+        // Deg180 primary display: top-left (0.0, 0.0) maps to bottom-right physical pixel (1919, 1079)
+        let main_180 = DisplayInfo {
+            id: "display-1".into(),
+            numeric_id: 1,
+            name: "Main180".into(),
+            adapter_name: "GPU".into(),
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            x: 0,
+            y: 0,
+            rotation: DisplayRotation::Deg180,
+            is_primary: true,
+            scale_factor: 1.5,
+        };
+        let (mvx, mvy) = map_normalized_to_virtual_desktop(0.0, 0.0, &main_180, vdesk);
+        assert_eq!(to_pixel(mvx, mvy), (1919, 1079));
+        let (mvx2, mvy2) = map_normalized_to_virtual_desktop(1.0, 1.0, &main_180, vdesk);
+        assert_eq!(to_pixel(mvx2, mvy2), (0, 0));
+
+        // Deg270 right portrait display: (0.0, 0.0) -> (u_remote=1.0, v_remote=0.0) -> top-right (1920 + 1079, -420)
+        let right_270 = DisplayInfo {
+            id: "display-2".into(),
+            numeric_id: 2,
+            name: "RightPortrait".into(),
+            adapter_name: "GPU".into(),
+            width: 1080,
+            height: 1920,
+            refresh_hz: 60,
+            x: 1920,
+            y: -420,
+            rotation: DisplayRotation::Deg270,
+            is_primary: false,
+            scale_factor: 1.0,
+        };
+        let (rvx, rvy) = map_normalized_to_virtual_desktop(0.0, 0.0, &right_270, vdesk);
+        assert_eq!(to_pixel(rvx, rvy), (2999, -420));
+    }
+
+    #[test]
+    fn extended_scancodes_and_modifiers_track_and_drain_in_strict_lifo_reverse_order() {
+        let mut tracker = PressedStateTracker::default();
+        let t0 = Instant::now();
+
+        // Normalize 0xE0xx (extended) vs 0xE1xx (Pause non-E0)
+        assert_eq!(normalize_scancode(0xE048, false), (0x48, true));
+        assert_eq!(normalize_scancode(0xE038, false), (0x38, true));
+        assert_eq!(normalize_scancode(0xE145, false), (0x45, false));
+
+        // Press modifiers -> navigation E0 keys -> mouse buttons
+        tracker.record_key_at(0x1D, false, true, t0); // Left Ctrl
+        tracker.record_key_at(0x2A, false, true, t0); // Left Shift
+        tracker.record_key_at(0xE038, false, true, t0); // Right Alt (normalized -> (0x38, true))
+        tracker.record_key_at(0x53, true, true, t0); // Delete (E0 53)
+        tracker.record_key_at(0xE04B, false, true, t0); // Left Arrow (normalized -> (0x4B, true))
+        // Key auto-repeat on Left Ctrl MUST NOT reorder Left Ctrl to the top of the LIFO stack!
+        tracker.record_key_at(0x1D, false, true, t0 + Duration::from_millis(30));
+        tracker.record_mouse_at(MouseBtn::Left, true, t0 + Duration::from_millis(40));
+        tracker.record_mouse_at(MouseBtn::X2, true, t0 + Duration::from_millis(50));
+
+        // Normal release of Delete before focus loss removes only Delete
+        tracker.record_key_at(0x53, true, false, t0 + Duration::from_millis(60));
+        assert_eq!(tracker.pressed_count(), 6);
+
+        // Pause (0x45, false) and NumLock (0x45, true) do not collide
+        tracker.record_key_at(0xE145, false, true, t0 + Duration::from_millis(70));
+        tracker.record_key_at(0xE045, false, true, t0 + Duration::from_millis(80));
+        assert_eq!(tracker.pressed_count(), 8);
+
+        let released = tracker.drain_lifo();
+        assert!(!tracker.has_pressed_inputs());
+        assert_eq!(
+            released,
+            vec![
+                PressedInputItem::Key {
+                    scancode: 0x45,
+                    extended: true, // NumLock released first
+                },
+                PressedInputItem::Key {
+                    scancode: 0x45,
+                    extended: false, // Pause
+                },
+                PressedInputItem::Mouse(MouseBtn::X2),
+                PressedInputItem::Mouse(MouseBtn::Left),
+                PressedInputItem::Key {
+                    scancode: 0x4B,
+                    extended: true, // Left Arrow
+                },
+                PressedInputItem::Key {
+                    scancode: 0x38,
+                    extended: true, // Right Alt
+                },
+                PressedInputItem::Key {
+                    scancode: 0x2A,
+                    extended: false, // Left Shift
+                },
+                PressedInputItem::Key {
+                    scancode: 0x1D,
+                    extended: false, // Left Ctrl released very last!
+                },
+            ]
+        );
     }
 }

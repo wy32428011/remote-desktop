@@ -256,6 +256,19 @@ impl VideoRxPipeline {
         }
     }
 
+    fn should_emit_pli_at(&self, now: Instant, newly_entered: bool) -> bool {
+        if !self.waiting_for_idr || self.active_config.is_none() {
+            return false;
+        }
+        if newly_entered || self.awaiting_idr_attempts == 0 || self.last_kf_req_at.is_none() {
+            return true;
+        }
+        let backoff = self.pli_retry_backoff();
+        self.last_kf_req_at
+            .map(|t| now.saturating_duration_since(t) >= backoff)
+            .unwrap_or(true)
+    }
+
     fn maybe_request_keyframe(&mut self, reason: &str) -> Option<pb::RequestKeyframe> {
         let cfg_id = self.active_config.as_ref()?.config_id;
         let now = Instant::now();
@@ -278,6 +291,19 @@ impl VideoRxPipeline {
             config_id: cfg_id,
             reason: reason.to_string(),
         })
+    }
+
+    /// Marks the receiver reference chain as needing a fresh IDR (e.g. after a local decoder error
+    /// or viewport reopen) and returns a rate-limited `RequestKeyframe` if due immediately;
+    /// if currently throttled by cooldown, `tick()` / incoming packets automatically retry once due.
+    pub fn request_recovery_idr(&mut self, reason: &str) -> Option<pb::RequestKeyframe> {
+        let now = Instant::now();
+        let newly_entered = self.enter_waiting_for_idr(now);
+        if self.should_emit_pli_at(now, newly_entered) {
+            self.maybe_request_keyframe(reason)
+        } else {
+            None
+        }
     }
 
     fn record_window_drop(&mut self, now: Instant, count: u64) {
@@ -359,9 +385,8 @@ impl VideoRxPipeline {
             self.last_observed_reassembler_drops = self.reassembler.dropped_incomplete_frames;
             self.record_window_drop(now, delta);
             let newly_entered = self.enter_waiting_for_idr(now);
-            // Emit initial PLI only on transition into broken state (or if none sent yet);
-            // subsequent retries are paced exclusively by `tick()` with RTT-adaptive exponential backoff.
-            if newly_entered || self.last_kf_req_at.is_none() {
+            // Emit initial PLI on break, or retry when backoff has elapsed without an IDR arriving.
+            if self.should_emit_pli_at(now, newly_entered) {
                 outcome.request_keyframe = self.maybe_request_keyframe("fragment_timeout_drop");
             }
             self.prune_window(now);
@@ -385,18 +410,28 @@ impl VideoRxPipeline {
             self.awaiting_idr_attempts = 0;
             self.last_complete_frame_id = reassembled.frame_id;
         } else {
+            // Drop late/duplicate out-of-order P-frames (`frame_id <= last_complete_frame_id`)
+            // without poisoning the decoder DPB or rewinding `last_complete_frame_id`!
+            if !self.waiting_for_idr
+                && self.last_complete_frame_id != 0
+                && reassembled.frame_id <= self.last_complete_frame_id
+                && (self.last_complete_frame_id - reassembled.frame_id) < 64
+            {
+                self.stats.dropped_ref_chain_frames += 1;
+                self.prune_window(now);
+                return outcome;
+            }
+
             let broken_chain = self.waiting_for_idr
-                || (self.last_complete_frame_id != 0
-                    && reassembled.frame_id > self.last_complete_frame_id + 1);
+                || self.last_complete_frame_id == 0
+                || reassembled.frame_id != self.last_complete_frame_id + 1;
             if broken_chain {
                 let newly_entered = self.enter_waiting_for_idr(now);
                 self.stats.dropped_ref_chain_frames += 1;
                 self.record_window_drop(now, 1);
                 self.prune_window(now);
-                // When already waiting_for_idr with a pending PLI, ONLY drop the P-frame —
-                // never call maybe_request_keyframe here so tick() backoff cannot be bypassed!
                 if outcome.request_keyframe.is_none()
-                    && (newly_entered || self.last_kf_req_at.is_none())
+                    && self.should_emit_pli_at(now, newly_entered)
                 {
                     outcome.request_keyframe =
                         self.maybe_request_keyframe("reference_chain_broken");
@@ -406,8 +441,9 @@ impl VideoRxPipeline {
             self.last_complete_frame_id = reassembled.frame_id;
         }
 
+        // Always ensure every IDR carries SPS/PPS/VPS parameter sets so mid-session decoder
+        // flushes or software fallbacks can initialize cleanly on any recovery keyframe.
         let payload = if is_keyframe
-            && self.need_param_prepend
             && !cfg.parameter_sets.is_empty()
             && !reassembled.data.starts_with(&cfg.parameter_sets)
         {
@@ -470,7 +506,7 @@ impl VideoRxPipeline {
             self.record_window_drop(now, delta);
             let newly_entered = self.enter_waiting_for_idr(now);
             self.prune_window(now);
-            if newly_entered || self.last_kf_req_at.is_none() {
+            if self.should_emit_pli_at(now, newly_entered) {
                 return self.maybe_request_keyframe("periodic_fragment_expire");
             }
         }
@@ -490,12 +526,7 @@ impl VideoRxPipeline {
             return None;
         }
 
-        let backoff = self.pli_retry_backoff();
-        let due = self
-            .last_kf_req_at
-            .map(|t| now.duration_since(t) >= backoff)
-            .unwrap_or(true);
-        if due {
+        if self.should_emit_pli_at(now, false) {
             return self.maybe_request_keyframe("awaiting_idr_timeout");
         }
         None
@@ -726,5 +757,132 @@ mod tests {
         assert_eq!(rx.window_frame_loss_rate(), 0.0);
         assert!(!rx.waiting_for_idr());
         assert_eq!(rx.stalled_ms(), 0);
+    }
+
+    #[test]
+    fn rx_pipeline_ignores_late_old_pframes_retries_throttled_idr_and_prepends_params_on_recovery_idr() {
+        let sps_pps = vec![0, 0, 0, 1, 0x67, 0x64, 0, 0, 0, 1, 0x68, 0xeb];
+        let mut rx = VideoRxPipeline::new(VideoRxConfig {
+            keyframe_request_cooldown: Duration::from_millis(80),
+            ..Default::default()
+        });
+        assert!(rx
+            .apply_video_config(
+                pb::VideoConfig {
+                    config_id: 3,
+                    codec: "h264".into(),
+                    width: 1920,
+                    height: 1080,
+                    fps: 60,
+                    bitrate_kbps: 6_000,
+                    parameter_sets: sps_pps.clone(),
+                    ..Default::default()
+                },
+                2,
+                "d3d11va",
+                true,
+            )
+            .accepted);
+
+        // 1. Initial IDR #1 + P #2 + P #3
+        let idr1 = rd_protocol::VideoFragmenter::encode_single_stream_frame(
+            2,
+            3,
+            1,
+            1_000,
+            VIDEO_FLAG_KEYFRAME,
+            &[0, 0, 0, 1, 0x65, 0x01],
+        )
+        .unwrap();
+        let out_idr1 = rx.on_incoming_packet(&idr1, true).frame.expect("IDR #1");
+        assert!(out_idr1.payload.starts_with(&sps_pps));
+        for fid in [2u64, 3] {
+            let pf = rd_protocol::VideoFragmenter::encode_single_stream_frame(
+                2,
+                3,
+                fid,
+                fid * 16_000,
+                0,
+                &[0, 0, 0, 1, 0x41, fid as u8],
+            )
+            .unwrap();
+            assert_eq!(rx.on_incoming_packet(&pf, false).frame.unwrap().frame_id, fid);
+        }
+
+        // 2. Late/duplicate old P #2 arrives out-of-order: MUST be dropped silently without breaking chain!
+        let late_p2 = rd_protocol::VideoFragmenter::encode_single_stream_frame(
+            2,
+            3,
+            2,
+            32_000,
+            0,
+            &[0, 0, 0, 1, 0x41, 0x02],
+        )
+        .unwrap();
+        let late_out = rx.on_incoming_packet(&late_p2, false);
+        assert!(late_out.frame.is_none(), "late old P-frame must never enter decoder");
+        assert!(late_out.request_keyframe.is_none());
+        assert!(!rx.waiting_for_idr());
+
+        // Next contiguous P #4 still decodes cleanly!
+        let p4 = rd_protocol::VideoFragmenter::encode_single_stream_frame(
+            2,
+            3,
+            4,
+            64_000,
+            0,
+            &[0, 0, 0, 1, 0x41, 0x04],
+        )
+        .unwrap();
+        assert_eq!(rx.on_incoming_packet(&p4, false).frame.unwrap().frame_id, 4);
+
+        // 3. First gap (P #6 skipped #5) -> sends PLI #1, then recovers on IDR #7
+        let p6 = rd_protocol::VideoFragmenter::encode_single_stream_frame(
+            2,
+            3,
+            6,
+            96_000,
+            0,
+            &[0, 0, 0, 1, 0x41, 0x06],
+        )
+        .unwrap();
+        assert!(rx.on_incoming_packet(&p6, false).request_keyframe.is_some());
+
+        let idr7 = rd_protocol::VideoFragmenter::encode_single_stream_frame(
+            2,
+            3,
+            7,
+            112_000,
+            VIDEO_FLAG_KEYFRAME,
+            &[0, 0, 0, 1, 0x65, 0x07], // bare IDR slice without inline SPS/PPS
+        )
+        .unwrap();
+        let out_idr7 = rx.on_incoming_packet(&idr7, true).frame.expect("recovery IDR #7");
+        assert!(
+            out_idr7.payload.starts_with(&sps_pps),
+            "mid-session recovery IDR must also receive prepended SPS/PPS"
+        );
+
+        // 4. Immediate second gap inside 80ms cooldown (P #9 skipped #8):
+        // Initial break is throttled by anti-storm cooldown, BUT guaranteed to retry once cooldown expires!
+        let p9 = rd_protocol::VideoFragmenter::encode_single_stream_frame(
+            2,
+            3,
+            9,
+            144_000,
+            0,
+            &[0, 0, 0, 1, 0x41, 0x09],
+        )
+        .unwrap();
+        let out9 = rx.on_incoming_packet(&p9, false);
+        assert!(out9.frame.is_none());
+        assert!(out9.request_keyframe.is_none(), "throttled inside 80ms cooldown");
+        assert!(rx.waiting_for_idr());
+
+        std::thread::sleep(Duration::from_millis(90));
+        let guaranteed_retry = rx
+            .tick()
+            .expect("must automatically emit deferred recovery IDR request once cooldown expires");
+        assert_eq!(guaranteed_retry.config_id, 3);
     }
 }

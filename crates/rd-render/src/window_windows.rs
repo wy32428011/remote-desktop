@@ -24,10 +24,11 @@ use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{CreateEventW, SetEvent};
 use windows::Win32::UI::HiDpi::{
-    SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    AdjustWindowRectExForDpi, GetDpiForMonitor, SetThreadDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, MDT_EFFECTIVE_DPI,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, MapVirtualKeyW, ReleaseCapture, SetCapture, SetFocus, MAPVK_VK_TO_VSC,
+    GetAsyncKeyState, MapVirtualKeyW, ReleaseCapture, SetCapture, SetFocus, MAPVK_VK_TO_VSC_EX,
     VK_CONTROL, VK_MENU, VK_PROCESSKEY,
 };
 use windows::Win32::UI::Input::{
@@ -56,14 +57,16 @@ use crate::renderer_d3d11::{
     VideoViewportRect,
 };
 use crate::{
-    NativeDisplayFit, NativeFrameQueue, NativeViewportConfig, NativeViewportHandle,
-    NativeViewportStats, RelMouseCoalescer, SharedViewportState, ViewportInputEvent,
+    translate_win32_key_scancode, NativeDisplayFit, NativeFrameQueue, NativeViewportConfig,
+    NativeViewportHandle, NativeViewportStats, RelMouseCoalescer, SharedViewportState,
+    ViewportInputEvent,
 };
 
 const HID_USAGE_PAGE_GENERIC: u16 = 0x01;
 const HID_USAGE_GENERIC_MOUSE: u16 = 0x02;
 const XBUTTON1_ID: u16 = 0x0001;
 const XBUTTON2_ID: u16 = 0x0002;
+const WM_DPICHANGED_MSG: u32 = 0x02E0;
 
 struct SendHandle(usize);
 impl SendHandle {
@@ -80,8 +83,10 @@ struct WindowUserState {
     on_input: Arc<dyn Fn(ViewportInputEvent) + Send + Sync>,
     pointer_seq: AtomicU64,
     pending_high_surrogate: Mutex<Option<u16>>,
+    client_size: Mutex<(u32, u32)>,
     video_rect: RwLock<VideoViewportRect>,
     last_norm_pos: Mutex<(f32, f32)>,
+    pending_abs_norm: Mutex<Option<(f32, f32)>>,
     relative_mode: AtomicBool,
     fullscreen: AtomicBool,
     saved_window_rect: Mutex<RECT>,
@@ -95,6 +100,7 @@ struct WindowUserState {
     last_abs_move_at: Mutex<Instant>,
     rel_coalescer: Mutex<RelMouseCoalescer>,
     captured_buttons: AtomicU32,
+    has_active_remote_inputs: AtomicBool,
 }
 
 impl WindowUserState {
@@ -113,13 +119,94 @@ impl WindowUserState {
         self.pointer_seq.fetch_add(1, Ordering::Relaxed) + 1
     }
 
-    fn client_lparam_to_norm(&self, lparam: LPARAM) -> (f32, f32) {
+    fn lparam_to_client_px(lparam: LPARAM) -> (f32, f32) {
         let x = (lparam.0 & 0xFFFF) as i16 as f32;
         let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+        (x, y)
+    }
+
+    /// Recomputes `video_rect` immediately whenever client size, fit mode, or logical display size
+    /// changes so mouse mapping stays pixel-accurate without waiting for a new video frame or reconnect.
+    fn sync_video_rect_now(&self) {
+        let (cw, ch) = *self.client_size.lock();
+        if cw == 0 || ch == 0 {
+            return;
+        }
+        let fit = *self.shared.fit_mode.read();
+        let (lw, lh) = *self.shared.logical_size.read();
+        let (vw, vh) = {
+            let st = self.shared.stats.read();
+            if st.width > 0 && st.height > 0 {
+                (st.width, st.height)
+            } else {
+                (lw.max(64), lh.max(64))
+            }
+        };
+        *self.video_rect.write() =
+            compute_video_rect_with_logical(cw, ch, vw, vh, lw, lh, fit);
+    }
+
+    fn client_lparam_to_norm_clamped(&self, lparam: LPARAM) -> (f32, f32) {
+        let (x, y) = Self::lparam_to_client_px(lparam);
         let rect = *self.video_rect.read();
         let norm = rect.client_to_norm(x, y);
         *self.last_norm_pos.lock() = norm;
         norm
+    }
+
+    fn client_lparam_to_norm_checked(&self, lparam: LPARAM) -> Option<(f32, f32)> {
+        let (x, y) = Self::lparam_to_client_px(lparam);
+        let rect = *self.video_rect.read();
+        let norm = rect.client_to_norm_checked(x, y)?;
+        *self.last_norm_pos.lock() = norm;
+        Some(norm)
+    }
+
+    fn release_all_on_focus_or_capture_loss(&self, reason: &str, force_emit: bool) {
+        let prev_btns = self.captured_buttons.swap(0, Ordering::AcqRel);
+        if prev_btns != 0 {
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+        }
+        *self.pending_high_surrogate.lock() = None;
+        *self.pending_abs_norm.lock() = None;
+        let was_rel = self.relative_mode.load(Ordering::Relaxed);
+        if was_rel {
+            self.set_relative_lock(false);
+        }
+        let had_inputs = self.has_active_remote_inputs.swap(false, Ordering::AcqRel);
+        if !self.shared.view_only.load(Ordering::Relaxed)
+            && (force_emit || had_inputs || prev_btns != 0 || was_rel)
+        {
+            (self.on_input)(ViewportInputEvent::ReleaseAllInputs(reason.to_string()));
+        }
+    }
+
+    fn handle_capture_changed(&self, lparam: LPARAM) {
+        if lparam.0 as *mut c_void == self.hwnd.0 {
+            return;
+        }
+        let prev = self.captured_buttons.swap(0, Ordering::AcqRel);
+        if prev != 0 && !self.shared.view_only.load(Ordering::Relaxed) {
+            let (x_norm, y_norm) = *self.last_norm_pos.lock();
+            let display_numeric_id = self.shared.display_numeric_id.load(Ordering::Relaxed);
+            let topology_epoch = self.shared.topology_epoch.load(Ordering::Relaxed);
+            for btn in 0..5u32 {
+                if (prev & (1u32 << btn)) != 0 {
+                    let pointer_seq = self.next_pointer_seq();
+                    (self.on_input)(ViewportInputEvent::MouseButton {
+                        button: btn,
+                        pressed: false,
+                        display_numeric_id,
+                        x_norm,
+                        y_norm,
+                        pointer_seq,
+                        topology_epoch,
+                    });
+                }
+            }
+        }
     }
 
     fn update_title_bar(&self, live_fps: Option<u32>) {
@@ -291,14 +378,18 @@ impl WindowUserState {
             return;
         }
         let lp = lparam.0 as usize;
-        let mut scancode = ((lp >> 16) & 0xFF) as u16;
-        let extended = ((lp >> 24) & 1) != 0;
-        if scancode == 0 {
-            scancode = unsafe { MapVirtualKeyW(vk, MAPVK_VK_TO_VSC) as u16 };
-        }
-        if scancode == 0 {
+        let raw_scancode = ((lp >> 16) & 0xFF) as u16;
+        let raw_extended = ((lp >> 24) & 1) != 0;
+        let mapped_ex = if raw_scancode == 0 {
+            unsafe { MapVirtualKeyW(vk, MAPVK_VK_TO_VSC_EX) as u16 }
+        } else {
+            0
+        };
+        let Some((scancode, extended)) =
+            translate_win32_key_scancode(vk, raw_scancode, raw_extended, mapped_ex)
+        else {
             return;
-        }
+        };
 
         // Right Ctrl releases relative pointer lock
         if scancode == 0x1D
@@ -307,6 +398,7 @@ impl WindowUserState {
             && self.relative_mode.load(Ordering::Relaxed)
         {
             self.set_relative_lock(false);
+            self.has_active_remote_inputs.store(false, Ordering::Release);
             if !self.shared.view_only.load(Ordering::Relaxed) {
                 (self.on_input)(ViewportInputEvent::ReleaseAllInputs(
                     "right_ctrl_unlock".into(),
@@ -318,6 +410,8 @@ impl WindowUserState {
         // Local window hotkeys (allowed in both interactive and view-only mode)
         if pressed && scancode == 0x1C && !extended && Self::is_alt_down() {
             self.toggle_fullscreen();
+            self.sync_video_rect_now();
+            self.has_active_remote_inputs.store(false, Ordering::Release);
             if !self.shared.view_only.load(Ordering::Relaxed) {
                 (self.on_input)(ViewportInputEvent::ReleaseAllInputs("local_hotkey".into()));
             }
@@ -327,6 +421,7 @@ impl WindowUserState {
             let handled_local = match scancode {
                 0x21 => {
                     self.toggle_fullscreen();
+                    self.sync_video_rect_now();
                     true
                 }
                 0x1F => {
@@ -344,16 +439,19 @@ impl WindowUserState {
                 }
                 0x02 => {
                     *self.shared.fit_mode.write() = NativeDisplayFit::Fit;
+                    self.sync_video_rect_now();
                     self.update_title_bar(None);
                     true
                 }
                 0x03 => {
                     *self.shared.fit_mode.write() = NativeDisplayFit::Fill;
+                    self.sync_video_rect_now();
                     self.update_title_bar(None);
                     true
                 }
                 0x04 => {
                     *self.shared.fit_mode.write() = NativeDisplayFit::Actual1To1;
+                    self.sync_video_rect_now();
                     self.update_title_bar(None);
                     true
                 }
@@ -370,6 +468,7 @@ impl WindowUserState {
                 }
                 // Ctrl+Alt+End -> send remote Ctrl+Alt+Del (SAS), matching Windows RDP convention.
                 0x4F if extended => {
+                    self.has_active_remote_inputs.store(false, Ordering::Release);
                     if !self.shared.view_only.load(Ordering::Relaxed) {
                         (self.on_input)(ViewportInputEvent::ReleaseAllInputs("send_cad".into()));
                         (self.on_input)(ViewportInputEvent::SystemShortcut(4));
@@ -379,6 +478,7 @@ impl WindowUserState {
                 _ => false,
             };
             if handled_local {
+                self.has_active_remote_inputs.store(false, Ordering::Release);
                 if !self.shared.view_only.load(Ordering::Relaxed) {
                     (self.on_input)(ViewportInputEvent::ReleaseAllInputs("local_hotkey".into()));
                 }
@@ -389,6 +489,9 @@ impl WindowUserState {
         if self.shared.view_only.load(Ordering::Relaxed) {
             return;
         }
+        if pressed {
+            self.has_active_remote_inputs.store(true, Ordering::Release);
+        }
         (self.on_input)(ViewportInputEvent::Key {
             scancode,
             extended,
@@ -398,20 +501,48 @@ impl WindowUserState {
 
     fn handle_mouse_button(&self, button: u32, pressed: bool, lparam: LPARAM) {
         self.flush_rel_mouse(true);
-        let (x_norm, y_norm) = self.client_lparam_to_norm(lparam);
+        self.flush_pending_abs_move();
+
         let bit = 1u32 << button.min(31);
-        if pressed {
+        let (x_norm, y_norm) = if pressed {
             unsafe {
                 let _ = SetFocus(Some(self.hwnd));
             }
-            let prev = self.captured_buttons.fetch_or(bit, Ordering::Relaxed);
+            if self.relative_mode.load(Ordering::Relaxed) {
+                *self.last_norm_pos.lock()
+            } else {
+                // Ignore clicks on Letterbox/Pillarbox black bars so they never misfire screen edges.
+                let Some(norm) = self.client_lparam_to_norm_checked(lparam) else {
+                    return;
+                };
+                norm
+            }
+        } else if self.relative_mode.load(Ordering::Relaxed) {
+            *self.last_norm_pos.lock()
+        } else {
+            let was_captured = (self.captured_buttons.load(Ordering::Acquire) & bit) != 0;
+            if was_captured {
+                // Button was pressed inside video area: always deliver release (clamped if dragged outside).
+                self.client_lparam_to_norm_clamped(lparam)
+            } else {
+                // Button press started outside video area: ignore outer release too.
+                let Some(norm) = self.client_lparam_to_norm_checked(lparam) else {
+                    return;
+                };
+                norm
+            }
+        };
+
+        if pressed {
+            let prev = self.captured_buttons.fetch_or(bit, Ordering::AcqRel);
             if prev == 0 {
                 unsafe {
                     SetCapture(self.hwnd);
                 }
             }
+            self.has_active_remote_inputs.store(true, Ordering::Release);
         } else {
-            let prev = self.captured_buttons.fetch_and(!bit, Ordering::Relaxed);
+            let prev = self.captured_buttons.fetch_and(!bit, Ordering::AcqRel);
             if prev != 0 && (prev & !bit) == 0 {
                 unsafe {
                     let _ = ReleaseCapture();
@@ -441,6 +572,7 @@ impl WindowUserState {
             return;
         }
         self.flush_rel_mouse(true);
+        self.flush_pending_abs_move();
         let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
         if delta == 0 {
             return;
@@ -465,6 +597,29 @@ impl WindowUserState {
         if let Some((dx, dy)) = emitted {
             (self.on_input)(ViewportInputEvent::MouseMoveRel { dx, dy });
         }
+    }
+
+    fn flush_pending_abs_move(&self) {
+        if self.shared.view_only.load(Ordering::Relaxed)
+            || self.relative_mode.load(Ordering::Relaxed)
+        {
+            *self.pending_abs_norm.lock() = None;
+            return;
+        }
+        let Some((x_norm, y_norm)) = self.pending_abs_norm.lock().take() else {
+            return;
+        };
+        *self.last_abs_move_at.lock() = Instant::now();
+        let display_numeric_id = self.shared.display_numeric_id.load(Ordering::Relaxed);
+        let topology_epoch = self.shared.topology_epoch.load(Ordering::Relaxed);
+        let pointer_seq = self.next_pointer_seq();
+        (self.on_input)(ViewportInputEvent::MouseMoveAbs {
+            display_numeric_id,
+            x_norm,
+            y_norm,
+            pointer_seq,
+            topology_epoch,
+        });
     }
 
     fn handle_raw_input(&self, lparam: LPARAM) {
@@ -518,14 +673,24 @@ impl WindowUserState {
         {
             return;
         }
-        let (x_norm, y_norm) = self.client_lparam_to_norm(lparam);
+        let dragging = self.captured_buttons.load(Ordering::Acquire) != 0;
+        let (x_norm, y_norm) = if dragging {
+            self.client_lparam_to_norm_clamped(lparam)
+        } else {
+            let Some(norm) = self.client_lparam_to_norm_checked(lparam) else {
+                return;
+            };
+            norm
+        };
         {
             let mut last = self.last_abs_move_at.lock();
             if last.elapsed() < Duration::from_millis(4) {
+                *self.pending_abs_norm.lock() = Some((x_norm, y_norm));
                 return;
             }
             *last = Instant::now();
         }
+        *self.pending_abs_norm.lock() = None;
 
         let display_numeric_id = self.shared.display_numeric_id.load(Ordering::Relaxed);
         let topology_epoch = self.shared.topology_epoch.load(Ordering::Relaxed);
@@ -621,7 +786,7 @@ unsafe extern "system" fn viewport_wndproc(
                 return LRESULT(0);
             }
             WM_CAPTURECHANGED => {
-                st.captured_buttons.store(0, Ordering::Relaxed);
+                st.handle_capture_changed(lparam);
                 return LRESULT(0);
             }
             WM_ERASEBKGND => {
@@ -637,34 +802,46 @@ unsafe extern "system" fn viewport_wndproc(
                 st.needs_paint.store(true, Ordering::Relaxed);
                 return LRESULT(0);
             }
+            WM_DPICHANGED_MSG => {
+                if lparam.0 != 0 {
+                    let suggested = unsafe { &*(lparam.0 as *const RECT) };
+                    unsafe {
+                        let _ = SetWindowPos(
+                            hwnd,
+                            None,
+                            suggested.left,
+                            suggested.top,
+                            (suggested.right - suggested.left).max(320),
+                            (suggested.bottom - suggested.top).max(240),
+                            SWP_NOZORDER | SWP_NOOWNERZORDER,
+                        );
+                    }
+                }
+                return LRESULT(0);
+            }
             WM_SIZE => {
                 let w = (lparam.0 & 0xFFFF) as u32;
                 let h = ((lparam.0 >> 16) & 0xFFFF) as u32;
+                if w > 0 && h > 0 {
+                    *st.client_size.lock() = (w, h);
+                    st.sync_video_rect_now();
+                }
                 if w >= 64 && h >= 64 {
                     *st.pending_resize.lock() = Some((w, h));
                 }
                 return LRESULT(0);
             }
             WM_KILLFOCUS => {
-                st.captured_buttons.store(0, Ordering::Relaxed);
-                *st.pending_high_surrogate.lock() = None;
-                if st.relative_mode.load(Ordering::Relaxed) {
-                    st.set_relative_lock(false);
-                }
-                if !st.shared.view_only.load(Ordering::Relaxed) {
-                    (st.on_input)(ViewportInputEvent::ReleaseAllInputs(
-                        "viewport_lost_focus".into(),
-                    ));
-                }
+                st.release_all_on_focus_or_capture_loss("viewport_lost_focus", true);
                 return LRESULT(0);
             }
             WM_ACTIVATE => {
-                if (wparam.0 & 0xFFFF) == 0 && st.relative_mode.load(Ordering::Relaxed) {
-                    st.set_relative_lock(false);
+                if (wparam.0 & 0xFFFF) == 0 {
+                    st.release_all_on_focus_or_capture_loss("viewport_deactivated", false);
                 }
             }
             WM_CLOSE => {
-                st.set_relative_lock(false);
+                st.release_all_on_focus_or_capture_loss("viewport_closing", false);
                 st.closed.store(true, Ordering::Relaxed);
                 let _ = unsafe { DestroyWindow(hwnd) };
                 return LRESULT(0);
@@ -852,7 +1029,13 @@ fn run_viewport_thread(
         bottom: desired_ch,
     };
     unsafe {
-        let _ = AdjustWindowRectEx(&mut adj, style, false, ex_style);
+        let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let mut dpi_x = 96u32;
+        let mut dpi_y = 96u32;
+        let _ = GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
+        if AdjustWindowRectExForDpi(&mut adj, style, false, ex_style, dpi_x.max(96)).is_err() {
+            let _ = AdjustWindowRectEx(&mut adj, style, false, ex_style);
+        }
     }
     let frame_w = (adj.right - adj.left) - desired_cw;
     let frame_h = (adj.bottom - adj.top) - desired_ch;
@@ -949,8 +1132,10 @@ fn run_viewport_thread(
         on_input,
         pointer_seq: AtomicU64::new(0),
         pending_high_surrogate: Mutex::new(None),
+        client_size: Mutex::new((init_cw, init_ch)),
         video_rect: RwLock::new(renderer.last_video_rect()),
         last_norm_pos: Mutex::new((0.5, 0.5)),
+        pending_abs_norm: Mutex::new(None),
         relative_mode: AtomicBool::new(false),
         fullscreen: AtomicBool::new(false),
         saved_window_rect: Mutex::new(RECT::default()),
@@ -964,9 +1149,11 @@ fn run_viewport_thread(
         last_abs_move_at: Mutex::new(Instant::now() - Duration::from_secs(1)),
         rel_coalescer: Mutex::new(RelMouseCoalescer::new(Duration::from_millis(8))),
         captured_buttons: AtomicU32::new(0),
+        has_active_remote_inputs: AtomicBool::new(false),
     });
     let user_ptr = Box::into_raw(user_state);
     unsafe {
+        (*user_ptr).sync_video_rect_now();
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, user_ptr as isize);
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
@@ -1019,9 +1206,11 @@ fn run_viewport_thread(
             break;
         }
         user.flush_rel_mouse(false);
+        user.flush_pending_abs_move();
 
         if shared.toggle_fullscreen_req.swap(false, Ordering::Relaxed) {
             user.toggle_fullscreen();
+            user.sync_video_rect_now();
         }
         if shared.focus_req.swap(false, Ordering::Relaxed) {
             unsafe {
@@ -1038,20 +1227,8 @@ fn run_viewport_thread(
             if let Err(err) = renderer.resize(rw, rh) {
                 warn!(error = %err, "D3D11 resize failed");
             } else {
-                if last_nv12.is_none() {
-                    let st = shared.stats.read();
-                    let vw = if st.width > 0 { st.width } else { rw };
-                    let vh = if st.height > 0 { st.height } else { rh };
-                    *user.video_rect.write() = compute_video_rect_with_logical(
-                        rw,
-                        rh,
-                        vw,
-                        vh,
-                        cur_logical.0,
-                        cur_logical.1,
-                        cur_fit,
-                    );
-                }
+                *user.client_size.lock() = (rw, rh);
+                user.sync_video_rect_now();
                 need_redraw = true;
             }
         }
@@ -1063,6 +1240,7 @@ fn run_viewport_thread(
             last_fit = cur_fit;
             last_cas = cur_cas;
             last_logical = cur_logical;
+            user.sync_video_rect_now();
             need_redraw = true;
         }
 
@@ -1254,6 +1432,23 @@ fn run_viewport_thread(
                 {
                     *user.video_rect.write() = renderer.last_video_rect();
                 }
+            }
+        }
+
+        // Guaranteed IDR retry watchdog: if no frame has decoded yet for the current config OR
+        // the bounded render queue dropped a P-frame and is waiting for a fresh IDR, keep re-requesting
+        // an IDR with bounded backoff (700ms -> 1200ms -> 2000ms) until a clean keyframe decodes.
+        let awaiting_render_idr = decoded_for_config == 0 || shared.queue.lock().needs_idr();
+        if awaiting_render_idr {
+            let retry_interval = match prime_kf_attempts {
+                0 => Duration::from_millis(700),
+                1 => Duration::from_millis(1200),
+                _ => Duration::from_millis(2000),
+            };
+            if last_prime_kf_at.elapsed() >= retry_interval {
+                last_prime_kf_at = Instant::now();
+                prime_kf_attempts = prime_kf_attempts.saturating_add(1);
+                (on_request_keyframe)();
             }
         }
 

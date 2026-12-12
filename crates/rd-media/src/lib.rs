@@ -420,4 +420,58 @@ mod tests {
 
         handle.stop();
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn host_pipeline_delivers_deferred_recovery_idr_even_when_break_occurs_inside_cooldown() {
+        let handle = HostCaptureEncodeHandle::start(HostVideoPipelineConfig {
+            capture_backend: "synthetic".into(),
+            width: 640,
+            height: 360,
+            fps: 30,
+            bitrate_kbps: 2_000,
+            ..Default::default()
+        })
+        .expect("start synthetic host pipeline");
+
+        // Trigger an explicit keyframe to arm `last_kf_request_at = Instant::now()`, then drain initial IDR
+        handle.request_keyframe();
+        let mut saw_first_idr = false;
+        let dl1 = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !saw_first_idr && tokio::time::Instant::now() < dl1 {
+            if let Ok((_, Some(f))) =
+                tokio::time::timeout(Duration::from_millis(150), handle.next_output()).await
+            {
+                if f.is_keyframe {
+                    saw_first_idr = true;
+                }
+            }
+        }
+        assert!(saw_first_idr);
+
+        // Immediately break ref chain (< 400ms cooldown): request is throttled initially,
+        // halts doomed P-frames, and MUST automatically emit a recovery IDR once cooldown elapses!
+        handle.notify_tx_ref_chain_broken();
+        assert!(handle.is_dropping_pframes_until_idr());
+
+        let mut saw_recovery_idr = false;
+        let dl2 = tokio::time::Instant::now() + Duration::from_millis(1500);
+        while !saw_recovery_idr && tokio::time::Instant::now() < dl2 {
+            if let Ok((_, Some(f))) =
+                tokio::time::timeout(Duration::from_millis(150), handle.next_output()).await
+            {
+                assert!(
+                    f.is_keyframe,
+                    "no doomed P-frame may escape while waiting for deferred recovery IDR"
+                );
+                saw_recovery_idr = true;
+            }
+        }
+        assert!(
+            saw_recovery_idr,
+            "throttled ref-chain break must still automatically deliver recovery IDR after cooldown"
+        );
+        assert!(!handle.is_dropping_pframes_until_idr());
+
+        handle.stop();
+    }
 }
