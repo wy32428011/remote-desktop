@@ -11,6 +11,9 @@ pub fn try_send_datagram(
     enqueued_at: Instant,
     max_age: Duration,
 ) -> Result<()> {
+    if let Some(info) = conn.close_info() {
+        return Err(RdError::Network(format!("连接已关闭，丢弃 Datagram: {}", info.summary)));
+    }
     if enqueued_at.elapsed() > max_age {
         return Err(RdError::Timeout("实时 Datagram 已过期丢弃".into()));
     }
@@ -46,6 +49,12 @@ pub fn send_video_fragments_datagram(
 ) -> Result<()> {
     if fragments.is_empty() {
         return Ok(());
+    }
+    if let Some(info) = conn.close_info() {
+        return Err(RdError::Network(format!(
+            "连接已关闭，停止发送视频分片 Datagram: {}",
+            info.summary
+        )));
     }
     if enqueued_at.elapsed() > max_age {
         return Err(RdError::Timeout("预测视频帧已过期丢弃".into()));

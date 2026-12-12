@@ -11,6 +11,7 @@ struct BenchOpts {
     pace_kbps: Option<u32>,
     bulk_kib: usize,
     priority_test: bool,
+    rebind_test: bool,
 }
 
 impl Default for BenchOpts {
@@ -21,6 +22,7 @@ impl Default for BenchOpts {
             pace_kbps: None,
             bulk_kib: 32 * 1024, // 32 MiB default baseline
             priority_test: false,
+            rebind_test: false,
         }
     }
 }
@@ -37,10 +39,12 @@ fn parse_args() -> Result<BenchOpts> {
                 println!("  --pace-kbps <kbps>     按目标码率软件限速大流发送（用于 100-1000kbps 弱网验证）");
                 println!("  --bulk-kib <KiB>       设置吞吐测试总数据量（默认 32768 KiB，低码率建议 256-1024）");
                 println!("  --priority-test        在 FileTransfer(-100) 并发满载期间测量 KeyboardButton(+100)/SessionControl(+80) 延迟");
+                println!("  --rebind-test          在活跃连接中途触发网络变更重绑自愈并验证热重绑与缓存拨号恢复");
                 std::process::exit(0);
             }
             "--no-datagram" => opts.datagram_enabled = false,
             "--priority-test" => opts.priority_test = true,
+            "--rebind-test" => opts.rebind_test = true,
             "--heartbeat-ms" => {
                 let v = args
                     .next()
@@ -83,8 +87,8 @@ async fn main() -> Result<()> {
     let opts = parse_args()?;
     println!("=== RemoteDesktop Iroh QUIC 网络基准测试 (Direct Loopback) ===");
     println!(
-        "配置: datagram_enabled={} | heartbeat_ms={} | pace_kbps={:?} | bulk={} KiB | priority_test={}",
-        opts.datagram_enabled, opts.heartbeat_ms, opts.pace_kbps, opts.bulk_kib, opts.priority_test
+        "配置: datagram_enabled={} | heartbeat_ms={} | pace_kbps={:?} | bulk={} KiB | priority_test={} | rebind_test={}",
+        opts.datagram_enabled, opts.heartbeat_ms, opts.pace_kbps, opts.bulk_kib, opts.priority_test, opts.rebind_test
     );
 
     let mut net_cfg = NetworkConfig {
@@ -365,6 +369,19 @@ async fn main() -> Result<()> {
         );
     } else {
         println!("QUIC Datagram: 已通过 --no-datagram 禁用（短流回退模式）");
+    }
+
+    if opts.rebind_test {
+        let t_reb = Instant::now();
+        let rep = client.rebind().await?;
+        anyhow::ensure!(c_conn.is_alive(), "原地网络变更通知后活跃 QUIC 连接应保持存活");
+        println!(
+            "网络重绑自愈检查: 原地刷新={} | 重建Endpoint={} | 绑定套接字={} | 耗时 {:.2} ms",
+            rep.notified_network_change,
+            rep.recreated_endpoint,
+            rep.bound_sockets.len(),
+            t_reb.elapsed().as_secs_f64() * 1000.0
+        );
     }
 
     server.disconnect(&h_conn, "bench finished");

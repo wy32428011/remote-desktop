@@ -132,6 +132,45 @@ impl<T> BoundedScheduler<T> {
         (v_dropped, a_dropped)
     }
 
+    /// Immediately flushes queued video & audio payloads during a Direct <-> Relay path transition
+    /// so stale high-bitrate media never clogs the new path, while strictly preserving ordered
+    /// control commands, keyboard/mouse button transitions (preventing stuck keys), and the latest pointer slot.
+    pub fn flush_media_for_path_switch(&self) -> (usize, usize) {
+        let v_dropped = {
+            let mut vq = self.video.lock();
+            let n = vq.len();
+            vq.clear();
+            n
+        };
+        let a_dropped = {
+            let mut aq = self.audio.lock();
+            let n = aq.len();
+            aq.clear();
+            n
+        };
+        (v_dropped, a_dropped)
+    }
+
+    pub fn oldest_video_age(&self) -> Option<Duration> {
+        self.video.lock().front().map(|(ts, _)| ts.elapsed())
+    }
+
+    pub fn video_len(&self) -> usize {
+        self.video.lock().len()
+    }
+
+    pub fn audio_len(&self) -> usize {
+        self.audio.lock().len()
+    }
+
+    pub fn control_len(&self) -> usize {
+        self.control.lock().len()
+    }
+
+    pub fn key_button_len(&self) -> usize {
+        self.key_btn.lock().len()
+    }
+
     pub fn pop_next(&self) -> Option<(OutboundClass, T)> {
         if let Some(c) = self.control.lock().pop_front() {
             return Some((OutboundClass::Control, c));
@@ -157,5 +196,47 @@ impl<T> BoundedScheduler<T> {
         *self.pointer_latest.lock() = None;
         self.video.lock().clear();
         self.audio.lock().clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_switch_flush_clears_stale_media_while_preserving_control_and_key_release_events() {
+        let sched = BoundedScheduler::<&'static str>::new(16, 32, 3, 4);
+        sched.push_control("ctrl-1").unwrap();
+        sched.push_key_button("key-down").unwrap();
+        sched.push_key_button("key-up").unwrap();
+        sched.set_latest_pointer("ptr-old");
+        sched.set_latest_pointer("ptr-latest");
+        assert_eq!(sched.push_video("p1", false), 0);
+        assert_eq!(sched.push_video("p2", false), 0);
+        assert_eq!(sched.push_audio("a1"), 0);
+
+        let (v_drop, a_drop) = sched.flush_media_for_path_switch();
+        assert_eq!(v_drop, 2);
+        assert_eq!(a_drop, 1);
+        assert_eq!(sched.video_len(), 0);
+        assert_eq!(sched.audio_len(), 0);
+        assert_eq!(sched.control_len(), 1);
+        assert_eq!(sched.key_button_len(), 2);
+
+        // Priority pop order: Control -> KeyboardButton (in order) -> Latest Pointer
+        assert_eq!(sched.pop_next(), Some((OutboundClass::Control, "ctrl-1")));
+        assert_eq!(
+            sched.pop_next(),
+            Some((OutboundClass::KeyboardButton, "key-down"))
+        );
+        assert_eq!(
+            sched.pop_next(),
+            Some((OutboundClass::KeyboardButton, "key-up"))
+        );
+        assert_eq!(
+            sched.pop_next(),
+            Some((OutboundClass::PointerAbsolute, "ptr-latest"))
+        );
+        assert_eq!(sched.pop_next(), None);
     }
 }
