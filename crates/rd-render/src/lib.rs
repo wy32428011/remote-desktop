@@ -190,6 +190,95 @@ impl NativeFrameQueue {
     pub(crate) fn dropped_total(&self) -> u64 {
         self.dropped
     }
+
+    pub(crate) fn needs_idr(&self) -> bool {
+        self.waiting_for_idr || self.drop_pframes_until_idr
+    }
+}
+
+/// Normalizes a Win32 `WM_KEYDOWN`/`WM_KEYUP` message (`vk`, `lParam` scancode, `lParam` bit-24
+/// extended flag, and optional `MapVirtualKeyW(vk, MAPVK_VK_TO_VSC_EX)` fallback) into an exact
+/// Set-1 `(1-byte scancode, extended_e0)` pair suitable for `SendInput(KEYEVENTF_SCANCODE)`.
+pub fn translate_win32_key_scancode(
+    vk: u32,
+    lparam_scancode: u16,
+    lparam_extended: bool,
+    mapped_vsc_ex: u16,
+) -> Option<(u16, bool)> {
+    let mut scancode = lparam_scancode & 0xFF;
+    let mut extended = lparam_extended;
+
+    if scancode == 0 && mapped_vsc_ex != 0 {
+        let hi = mapped_vsc_ex & 0xFF00;
+        scancode = mapped_vsc_ex & 0x00FF;
+        if hi == 0xE000 {
+            extended = true;
+        } else if hi == 0xE100 {
+            extended = false;
+        }
+    }
+
+    // Disambiguate Windows special keys whose Set-1 scancodes collide without exact E0 flags:
+    // - Pause/Break (VK_PAUSE = 0x13) shares scancode 0x45 with NumLock, MUST NOT carry E0.
+    // - NumLock (VK_NUMLOCK = 0x90) MUST carry E0 (0xE045) for SendInput(KEYEVENTF_SCANCODE).
+    // - PrintScreen (VK_SNAPSHOT = 0x2C) shares 0x37 with Numpad *, MUST carry E0 (0xE037).
+    // - Right Shift (VK_RSHIFT = 0xA1) uses Set-1 0x36 WITHOUT E0.
+    // - Win / Menu / Right Ctrl / Right Alt / Numpad Divide MUST carry E0.
+    match vk {
+        0x13 => {
+            scancode = 0x45;
+            extended = false;
+        }
+        0x90 => {
+            scancode = 0x45;
+            extended = true;
+        }
+        0x2C => {
+            scancode = 0x37;
+            extended = true;
+        }
+        0xA1 => {
+            if scancode == 0 {
+                scancode = 0x36;
+            }
+            extended = false;
+        }
+        0x5B => {
+            scancode = 0x5B;
+            extended = true;
+        }
+        0x5C => {
+            scancode = 0x5C;
+            extended = true;
+        }
+        0x5D => {
+            scancode = 0x5D;
+            extended = true;
+        }
+        0xA3 => {
+            scancode = 0x1D;
+            extended = true;
+        }
+        0xA5 => {
+            scancode = 0x38;
+            extended = true;
+        }
+        0x6F => {
+            scancode = 0x35;
+            extended = true;
+        }
+        // Synthetic navigation/arrow messages (lparam_scancode == 0) default to dedicated E0 keys
+        0x21..=0x28 | 0x2D | 0x2E if lparam_scancode == 0 => {
+            extended = true;
+        }
+        _ => {}
+    }
+
+    if scancode == 0 {
+        None
+    } else {
+        Some((scancode, extended))
+    }
 }
 
 /// Lightweight coalescer for high-polling-rate Raw Input relative mouse deltas (e.g., 1000 Hz mice)
@@ -478,5 +567,36 @@ mod tests {
             Some((-4, 6))
         );
         assert_eq!(c.flush_force(t0 + Duration::from_millis(10)), None);
+    }
+
+    #[test]
+    fn win32_scancode_translation_disambiguates_extended_navigation_modifiers_pause_and_numlock() {
+        // Dedicated navigation & arrow keys with lParam bit 24 set
+        assert_eq!(translate_win32_key_scancode(0x2D, 0x52, true, 0), Some((0x52, true))); // Insert
+        assert_eq!(translate_win32_key_scancode(0x2E, 0x53, true, 0), Some((0x53, true))); // Delete
+        assert_eq!(translate_win32_key_scancode(0x24, 0x47, true, 0), Some((0x47, true))); // Home
+        assert_eq!(translate_win32_key_scancode(0x23, 0x4F, true, 0), Some((0x4F, true))); // End
+        assert_eq!(translate_win32_key_scancode(0x21, 0x49, true, 0), Some((0x49, true))); // PageUp
+        assert_eq!(translate_win32_key_scancode(0x22, 0x51, true, 0), Some((0x51, true))); // PageDown
+        assert_eq!(translate_win32_key_scancode(0x25, 0x4B, true, 0), Some((0x4B, true))); // Left
+        assert_eq!(translate_win32_key_scancode(0x26, 0x48, true, 0), Some((0x48, true))); // Up
+        assert_eq!(translate_win32_key_scancode(0x27, 0x4D, true, 0), Some((0x4D, true))); // Right
+        assert_eq!(translate_win32_key_scancode(0x28, 0x50, true, 0), Some((0x50, true))); // Down
+
+        // Numpad navigation when NumLock is OFF preserves non-extended scancode (lparam_scancode != 0, extended = false)
+        assert_eq!(translate_win32_key_scancode(0x25, 0x4B, false, 0), Some((0x4B, false)));
+
+        // Synthetic key message (lparam_scancode == 0) resolved via MAPVK_VK_TO_VSC_EX (0xE0xx)
+        assert_eq!(translate_win32_key_scancode(0x26, 0, false, 0xE048), Some((0x48, true)));
+
+        // Colliding special keys: Pause vs NumLock, PrintScreen vs Numpad *, Right Shift, Win/RightCtrl/RightAlt
+        assert_eq!(translate_win32_key_scancode(0x13, 0x45, false, 0), Some((0x45, false))); // Pause: never E0
+        assert_eq!(translate_win32_key_scancode(0x90, 0x45, false, 0), Some((0x45, true))); // NumLock: always E0
+        assert_eq!(translate_win32_key_scancode(0x2C, 0x37, false, 0), Some((0x37, true))); // PrintScreen: always E0
+        assert_eq!(translate_win32_key_scancode(0xA1, 0x36, true, 0), Some((0x36, false))); // Right Shift: 0x36 non-E0
+        assert_eq!(translate_win32_key_scancode(0x5B, 0, false, 0xE05B), Some((0x5B, true))); // Left Win
+        assert_eq!(translate_win32_key_scancode(0x5C, 0, false, 0xE05C), Some((0x5C, true))); // Right Win
+        assert_eq!(translate_win32_key_scancode(0xA3, 0x1D, false, 0), Some((0x1D, true))); // Right Ctrl
+        assert_eq!(translate_win32_key_scancode(0xA5, 0x38, false, 0), Some((0x38, true))); // Right Alt
     }
 }

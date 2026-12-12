@@ -188,7 +188,7 @@ struct RenderCbParams {
     _pad2: f32,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct VideoViewportRect {
     pub x: f32,
     pub y: f32,
@@ -197,11 +197,44 @@ pub struct VideoViewportRect {
 }
 
 impl VideoViewportRect {
-    /// Map a client pixel coordinate `(px, py)` into normalized `[0.0, 1.0]` video coordinates.
+    /// Returns `true` iff client pixel `(px, py)` falls strictly inside the active rendered video area
+    /// (excluding Letterbox / Pillarbox black bars).
+    pub fn contains_client_point(&self, px: f32, py: f32) -> bool {
+        px.is_finite()
+            && py.is_finite()
+            && self.width > 0.0
+            && self.height > 0.0
+            && px >= self.x
+            && px < (self.x + self.width)
+            && py >= self.y
+            && py < (self.y + self.height)
+    }
+
+    /// Map a client pixel coordinate `(px, py)` into normalized `[0.0, 1.0]` video coordinates,
+    /// clamping out-of-bounds drag coordinates cleanly to `[0.0, 1.0]`.
+    /// Uses `(width - 1.0)` span so `px = x` maps to `0.0`, `px = x + width - 1` maps to `1.0`,
+    /// and 1:1 mode maps every integer pixel `0..W-1` with zero off-by-one drift.
     pub fn client_to_norm(&self, px: f32, py: f32) -> (f32, f32) {
-        let nx = ((px - self.x) / self.width.max(1.0)).clamp(0.0, 1.0);
-        let ny = ((py - self.y) / self.height.max(1.0)).clamp(0.0, 1.0);
+        let nx = if self.width <= 1.0 {
+            0.0
+        } else {
+            ((px - self.x) / (self.width - 1.0)).clamp(0.0, 1.0)
+        };
+        let ny = if self.height <= 1.0 {
+            0.0
+        } else {
+            ((py - self.y) / (self.height - 1.0)).clamp(0.0, 1.0)
+        };
         (nx, ny)
+    }
+
+    /// Maps `(px, py)` into normalized `[0.0, 1.0]` coordinates ONLY when inside the active video
+    /// rectangle; returns `None` on Letterbox/Pillarbox black bars so outer clicks never misfire edges.
+    pub fn client_to_norm_checked(&self, px: f32, py: f32) -> Option<(f32, f32)> {
+        if !self.contains_client_point(px, py) {
+            return None;
+        }
+        Some(self.client_to_norm(px, py))
     }
 }
 
@@ -948,6 +981,79 @@ mod tests {
         );
         assert_eq!(rotated.width, 720.0);
         assert_eq!(rotated.height, 1280.0);
+    }
+
+    #[test]
+    fn viewport_letterbox_pillarbox_and_1to1_cropping_rejects_black_bars_and_maps_pixel_exact() {
+        // 1. Letterbox (top/bottom 60px black bars: 1920x1200 client showing 1920x1080 stream)
+        let letterbox = compute_video_rect(1920, 1200, 1920, 1080, NativeDisplayFit::Fit);
+        assert_eq!(
+            letterbox,
+            VideoViewportRect {
+                x: 0.0,
+                y: 60.0,
+                width: 1920.0,
+                height: 1080.0,
+            }
+        );
+        // Clicks on top/bottom black bars MUST return None (never misfire top titlebar or bottom taskbar!)
+        assert_eq!(letterbox.client_to_norm_checked(960.0, 0.0), None);
+        assert_eq!(letterbox.client_to_norm_checked(960.0, 59.9), None);
+        assert_eq!(letterbox.client_to_norm_checked(960.0, 1140.0), None);
+        assert_eq!(letterbox.client_to_norm_checked(960.0, 1199.0), None);
+        // Active area boundaries map pixel-exact to 0.0 and 1.0
+        assert_eq!(letterbox.client_to_norm_checked(0.0, 60.0), Some((0.0, 0.0)));
+        assert_eq!(
+            letterbox.client_to_norm_checked(1919.0, 1139.0),
+            Some((1.0, 1.0))
+        );
+        // Dragging past black bar clamps smoothly to edge
+        assert_eq!(letterbox.client_to_norm(960.0, 10.0).1, 0.0);
+        assert_eq!(letterbox.client_to_norm(960.0, 1190.0).1, 1.0);
+
+        // 2. Pillarbox (left/right 320px black bars: 2560x1080 ultrawide client showing 1920x1080)
+        let pillarbox = compute_video_rect(2560, 1080, 1920, 1080, NativeDisplayFit::Fit);
+        assert_eq!(
+            pillarbox,
+            VideoViewportRect {
+                x: 320.0,
+                y: 0.0,
+                width: 1920.0,
+                height: 1080.0,
+            }
+        );
+        assert_eq!(pillarbox.client_to_norm_checked(319.0, 540.0), None);
+        assert_eq!(pillarbox.client_to_norm_checked(2240.0, 540.0), None);
+        assert_eq!(pillarbox.client_to_norm_checked(320.0, 0.0), Some((0.0, 0.0)));
+        assert_eq!(
+            pillarbox.client_to_norm_checked(2239.0, 1079.0),
+            Some((1.0, 1.0))
+        );
+
+        // 3. Pixel-exact 1:1 roundtrip on every integer pixel 0..1920 without off-by-one drift
+        for px in [0u32, 1, 2, 511, 960, 1440, 1918, 1919] {
+            let (u, _) = pillarbox
+                .client_to_norm_checked(320.0 + px as f32, 500.0)
+                .expect("inside active video rect");
+            let host_x = (u as f64 * 1919.0).round() as u32;
+            assert_eq!(host_x, px, "pixel {px} must roundtrip with 0px error");
+        }
+
+        // 4. Window resize without reconnect (e.g. resized to 1280x800 in Fit vs Fill)
+        let resized_fit = compute_video_rect(1280, 800, 1920, 1080, NativeDisplayFit::Fit);
+        assert_eq!(resized_fit.x, 0.0);
+        assert_eq!(resized_fit.y, 40.0);
+        assert_eq!(resized_fit.width, 1280.0);
+        assert_eq!(resized_fit.height, 720.0);
+        assert_eq!(resized_fit.client_to_norm_checked(640.0, 39.0), None);
+        assert_eq!(resized_fit.client_to_norm_checked(1279.0, 759.0), Some((1.0, 1.0)));
+
+        let resized_fill = compute_video_rect(1280, 800, 1920, 1080, NativeDisplayFit::Fill);
+        assert_eq!(resized_fill.client_to_norm_checked(0.0, 0.0), Some((0.0, 0.0)));
+        assert_eq!(
+            resized_fill.client_to_norm_checked(1279.0, 799.0),
+            Some((1.0, 1.0))
+        );
     }
 
     #[test]

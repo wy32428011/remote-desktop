@@ -92,8 +92,9 @@ pub fn create_capture_backend(
             #[cfg(target_os = "windows")]
             {
                 let mut wgc = wgc_windows::WgcCapture::new(display_id.map(str::to_string));
-                if wgc.initialize().is_ok() {
-                    return Ok(Box::new(wgc));
+                match wgc.initialize() {
+                    Ok(()) | Err(CaptureError::ProtectedOrLocked) => return Ok(Box::new(wgc)),
+                    Err(_) => {}
                 }
             }
             create_dxgi_or_fallback(display_id)

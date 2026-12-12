@@ -1518,7 +1518,7 @@ impl MfVideoEncoder {
         let dst_w = (self.config.width & !1).max(2);
         let dst_h = (self.config.height & !1).max(2);
         let codec = self.backend().codec;
-        let (normalized, is_keyframe, profile_level, param_sets) = match codec {
+        let (mut normalized, is_keyframe, profile_level, param_sets) = match codec {
             VideoCodec::Hevc => {
                 let (data, is_key) = self.hevc_cache.normalize_annexb_frame(raw_bytes);
                 let ps = self.hevc_cache.parameter_sets_annexb();
@@ -1531,6 +1531,15 @@ impl MfVideoEncoder {
             }
             VideoCodec::Av1 => (raw_bytes.to_vec(), clean_point, [0, 0, 0], Vec::new()),
         };
+
+        // Ensure every IDR keyframe is 100% self-contained with cached SPS/PPS(/VPS) even on
+        // hardware MFT drivers that omit repeated parameter sets on mid-stream ForceKeyFrame IDRs.
+        if is_keyframe && !param_sets.is_empty() && !normalized.starts_with(&param_sets) {
+            let mut full = Vec::with_capacity(param_sets.len() + normalized.len());
+            full.extend_from_slice(&param_sets);
+            full.extend_from_slice(&normalized);
+            normalized = full;
+        }
 
         let mut flags = 0u16;
         if is_keyframe {
