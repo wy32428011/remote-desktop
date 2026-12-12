@@ -1281,4 +1281,115 @@ mod tests {
         host.shutdown().await;
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn jittered_exponential_reconnect_backoff_and_connect_options_redaction() {
+        assert_eq!(
+            crate::controller::compute_reconnect_backoff(0, 0),
+            Duration::ZERO
+        );
+        assert_eq!(
+            crate::controller::compute_reconnect_backoff(0, 1500),
+            Duration::from_millis(1500)
+        );
+        let b1 = crate::controller::compute_reconnect_backoff(1, 0);
+        assert!(
+            b1 >= Duration::from_millis(400) && b1 <= Duration::from_millis(600),
+            "attempt 1 should be ~500ms ±20%, got {:?}",
+            b1
+        );
+        let b2 = crate::controller::compute_reconnect_backoff(2, 0);
+        assert!(
+            b2 >= Duration::from_millis(800) && b2 <= Duration::from_millis(1200),
+            "attempt 2 should be ~1000ms ±20%, got {:?}",
+            b2
+        );
+        let b3 = crate::controller::compute_reconnect_backoff(3, 0);
+        assert!(
+            b3 >= Duration::from_millis(1600) && b3 <= Duration::from_millis(2400),
+            "attempt 3 should be ~2000ms ±20%, got {:?}",
+            b3
+        );
+        let b4 = crate::controller::compute_reconnect_backoff(4, 0);
+        assert!(
+            b4 >= Duration::from_millis(3200) && b4 <= Duration::from_millis(4800),
+            "attempt 4 should be ~4000ms ±20%, got {:?}",
+            b4
+        );
+        let b8 = crate::controller::compute_reconnect_backoff(8, 0);
+        assert!(
+            b8 >= Duration::from_millis(6400) && b8 <= Duration::from_millis(9600),
+            "attempt 8 should cap around 8000ms ±20%, got {:?}",
+            b8
+        );
+
+        let opts = ConnectOptions {
+            password: "TopSecretPlainPassword!".into(),
+            invite_token: "TopSecretInviteToken!".into(),
+            ..Default::default()
+        };
+        let dbg_str = format!("{:?}", opts);
+        assert!(!dbg_str.contains("TopSecretPlainPassword!"));
+        assert!(!dbg_str.contains("TopSecretInviteToken!"));
+        assert!(dbg_str.contains("<redacted>"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn one_time_password_reconnect_credential_zeroizes_immediately_after_single_use() {
+        let recorder = Arc::new(Mutex::new(MockInputRecorder::default()));
+        let (root, host, hid, ctrl, _cid) = setup_pair("one_time_zeroize", Arc::clone(&recorder)).await;
+
+        host.set_host_password("OneTime#SessionSecret88").unwrap();
+        let mut cfg = host.get_config();
+        cfg.security.require_connection_confirmation = false;
+        host.update_config(cfg).await.unwrap();
+
+        let host_addr: rd_network::EndpointAddr =
+            serde_json::from_str(&host.local_address().unwrap()).unwrap();
+        let direct_addrs: Vec<String> = host_addr.ip_addrs().map(|a| a.to_string()).collect();
+
+        ctrl.connect(ConnectOptions {
+            endpoint_id: hid.endpoint_id.clone(),
+            direct_addrs,
+            auth_method: "password".into(),
+            password: "OneTime#SessionSecret88".into(),
+            requested_preset: "standard".into(),
+            quality_preset: "smooth".into(),
+            headless_viewport: true,
+            ..Default::default()
+        })
+        .await
+        .expect("password connect succeeds");
+
+        let handle = ctrl.active_controller_for_test().expect("active ctrl");
+        assert!(
+            handle.has_in_memory_fallback_secret_for_test(),
+            "one-time session reconnect password must initially reside in zeroizing vault"
+        );
+        let epoch1 = ctrl.session_snapshot().session_epoch;
+
+        // Expire/clear host ResumeTokens and drop QUIC connection -> forces Stage B one-time password fallback!
+        host.clear_resume_tokens_for_test();
+        ctrl.simulate_controller_quic_drop_for_test();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+        while tokio::time::Instant::now() < deadline {
+            let s = ctrl.session_snapshot();
+            if s.state == SessionFsmState::Active && s.session_epoch > epoch1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(ctrl.session_snapshot().state, SessionFsmState::Active);
+        assert!(ctrl.session_snapshot().session_epoch > epoch1);
+        assert!(
+            !handle.has_in_memory_fallback_secret_for_test(),
+            "one-time session password MUST be consumed and zeroized immediately upon fallback re-auth!"
+        );
+
+        ctrl.disconnect();
+        ctrl.shutdown().await;
+        host.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

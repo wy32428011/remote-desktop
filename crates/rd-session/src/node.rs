@@ -65,18 +65,32 @@ pub struct SharedNodeCore {
     pub file_limiter: Arc<TransferRateLimiter>,
     pub next_transfer_id: AtomicU64,
     pub next_epoch: AtomicU32,
+    pub reserved_epoch_ceiling: AtomicU32,
     pub capture_backend: RwLock<String>,
     pub injector_factory: RwLock<Arc<dyn Fn() -> Box<dyn InputInjector> + Send + Sync>>,
     pub auto_approve_for_test: RwLock<Option<SessionPermissions>>,
     pub headless_audio: AtomicBool,
+    pub host_takeover_lock: tokio::sync::Mutex<()>,
     pub host_handle: Mutex<Option<Arc<ActiveHostHandle>>>,
     pub controller_handle: Mutex<Option<Arc<ActiveControllerHandle>>>,
     pub node_started: AtomicBool,
 }
 
+const EPOCH_RESERVE_STEP: u32 = 32;
+
 impl SharedNodeCore {
     pub fn alloc_epoch(&self) -> u32 {
-        self.next_epoch.fetch_add(1, Ordering::Relaxed)
+        let ep = self.next_epoch.fetch_add(1, Ordering::Relaxed);
+        let ceiling = self.reserved_epoch_ceiling.load(Ordering::Relaxed);
+        if ep >= ceiling {
+            let new_ceiling = ep.saturating_add(EPOCH_RESERVE_STEP).min(u32::MAX - 65_536);
+            self.reserved_epoch_ceiling
+                .store(new_ceiling, Ordering::Relaxed);
+            let _ = self
+                .storage
+                .set_setting("last_session_epoch", &new_ceiling.to_string());
+        }
+        ep
     }
 
     pub fn emit(&self, ev: SessionEvent) {
@@ -137,6 +151,9 @@ impl SharedNodeCore {
                 SessionFsmState::Active | SessionFsmState::Degraded | SessionFsmState::Reconnecting
             ) && permissions.is_view_only();
             snap.degraded = state == SessionFsmState::Degraded;
+            if state != SessionFsmState::Reconnecting {
+                snap.reconnect_attempt = 0;
+            }
             if matches!(state, SessionFsmState::Closed | SessionFsmState::Idle) {
                 snap.low_bandwidth_mode = false;
                 snap.audio_paused = false;
@@ -230,8 +247,8 @@ impl RemoteDesktopNode {
             .get_setting("host_password_hash")
             .ok()
             .flatten()
-            .filter(|s| !s.is_empty());
-        // Security baseline: unattended access MUST stay OFF unless an Argon2id host password exists
+            .filter(|s| PasswordGuard::is_valid_phc_hash(s));
+        // Security baseline: unattended access MUST stay OFF unless a valid Argon2id host password exists
         if config.security.unattended_access && pwd_hash.is_none() {
             config.security.unattended_access = false;
             if let Ok(toml_str) = config.to_toml_string() {
@@ -240,7 +257,12 @@ impl RemoteDesktopNode {
         }
         let (events_tx, _) = broadcast::channel(256);
         let rate_limiter = Arc::new(AuthRateLimiter::new(config.security.max_auth_attempts));
-        let resume_ttl_ms = config.network.reconnect_window_ms.min(30_000);
+        let resume_ttl_ms = config.network.reconnect_window_ms.clamp(5_000, 300_000);
+        let init_epoch_base = storage
+            .reserve_epoch_base(EPOCH_RESERVE_STEP)
+            .unwrap_or(1)
+            .max(1);
+        let init_epoch_ceiling = init_epoch_base.saturating_add(EPOCH_RESERVE_STEP - 1);
 
         let file_limiter = Arc::new(TransferRateLimiter::default());
         file_limiter.set_adaptive_enabled(config.file_transfer.adaptive_limit);
@@ -263,11 +285,13 @@ impl RemoteDesktopNode {
             transfers: Mutex::new(HashMap::new()),
             file_limiter,
             next_transfer_id: AtomicU64::new(1),
-            next_epoch: AtomicU32::new(1),
+            next_epoch: AtomicU32::new(init_epoch_base),
+            reserved_epoch_ceiling: AtomicU32::new(init_epoch_ceiling),
             capture_backend: RwLock::new("dxgi".into()),
             injector_factory: RwLock::new(Arc::new(create_input_injector)),
             auto_approve_for_test: RwLock::new(None),
             headless_audio: AtomicBool::new(false),
+            host_takeover_lock: tokio::sync::Mutex::new(()),
             host_handle: Mutex::new(None),
             controller_handle: Mutex::new(None),
             node_started: AtomicBool::new(false),
@@ -420,7 +444,7 @@ impl RemoteDesktopNode {
             .local_password_hash
             .read()
             .as_deref()
-            .is_some_and(|s| !s.is_empty())
+            .is_some_and(PasswordGuard::is_valid_phc_hash)
     }
 
     pub fn create_invite(&self, ttl_seconds: Option<u64>) -> Result<ConnectionInvite> {
@@ -1063,6 +1087,31 @@ impl RemoteDesktopNode {
         }
     }
 
+    /// Simulates an abrupt underlying QUIC transport drop on the Controller side
+    /// WITHOUT setting `manual_disconnect` or revoking `ResumeToken`, allowing E2E verification
+    /// of automatic `SessionFsmState::Reconnecting` recovery.
+    pub fn simulate_controller_quic_drop_for_test(&self) {
+        if let Some(ctrl) = self.core.controller_handle.lock().as_ref() {
+            if let Some(conn) = ctrl.conn.lock().as_ref() {
+                conn.close(78, b"simulated controller transport drop");
+            }
+        }
+    }
+
+    /// Clears all in-memory `ResumeToken` records on this Host node (simulating a host process
+    /// restart or token window expiry) to verify seamless fallback re-authentication.
+    pub fn clear_resume_tokens_for_test(&self) {
+        self.core.resume_mgr.revoke_all();
+    }
+
+    pub fn set_resume_ttl_ms_for_test(&self, ttl_ms: u64) {
+        self.core.resume_mgr.set_ttl_ms(ttl_ms);
+    }
+
+    pub fn has_active_host_session(&self) -> bool {
+        self.core.host_handle.lock().is_some()
+    }
+
     pub fn received_video_frames_count(&self) -> u64 {
         self.core
             .controller_handle
@@ -1258,6 +1307,9 @@ impl RemoteDesktopNode {
         self.core
             .file_limiter
             .set_adaptive_enabled(cfg.file_transfer.adaptive_limit);
+        self.core
+            .resume_mgr
+            .set_ttl_ms(cfg.network.reconnect_window_ms.clamp(5_000, 300_000));
         *self.core.config.write() = cfg.clone();
         if prev_sec.unattended_access != cfg.security.unattended_access
             || prev_sec.unattended_require_trusted_device

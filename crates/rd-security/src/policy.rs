@@ -44,10 +44,21 @@ const SENSITIVE_KEYS: &[&str] = &[
     "password",
     "password_hash",
     "clipboard_text",
+    "credential",
+    "auth_secret",
+    "phc",
     "token",
 ];
 
-/// Recursively redacts any sensitive key before exporting diagnostic payloads.
+fn looks_like_secret_value(s: &str) -> bool {
+    let trimmed = s.trim();
+    trimmed.starts_with("$argon2")
+        || trimmed.contains("$argon2id$")
+        || trimmed.contains("rd-invite://v1/")
+        || trimmed.contains("-----BEGIN ")
+}
+
+/// Recursively redacts any sensitive key or secret-bearing string value before exporting diagnostic payloads.
 pub fn sanitize_json_for_export(value: &mut Value) {
     match value {
         Value::Object(map) => {
@@ -65,6 +76,37 @@ pub fn sanitize_json_for_export(value: &mut Value) {
                 sanitize_json_for_export(item);
             }
         }
+        Value::String(s) if looks_like_secret_value(s) => {
+            *s = "<REDACTED>".to_string();
+        }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn sanitize_json_redacts_sensitive_keys_and_secret_value_patterns() {
+        let mut payload = json!({
+            "endpoint_id": "abc123",
+            "nested": {
+                "resume_token": "tok_secret_123",
+                "host_password_hash": "$argon2id$v=19$m=19456,t=2,p=1$salt$hash",
+                "note_with_phc": "leaked $argon2id$v=19$foo",
+                "note_with_invite": "link rd-invite://v1/eyJmb28iOiJiYXIifQ"
+            }
+        });
+        sanitize_json_for_export(&mut payload);
+        let serialized = serde_json::to_string(&payload).unwrap();
+        assert!(!serialized.contains("tok_secret_123"));
+        assert!(!serialized.contains("$argon2"));
+        assert!(!serialized.contains("rd-invite://v1/"));
+        assert_eq!(payload["endpoint_id"], "abc123");
+        assert_eq!(payload["nested"]["resume_token"], "<REDACTED>");
+        assert_eq!(payload["nested"]["note_with_phc"], "<REDACTED>");
+        assert_eq!(payload["nested"]["note_with_invite"], "<REDACTED>");
     }
 }
