@@ -2,6 +2,20 @@
 
 本文件记录 RemoteDesktop 的版本发布历史与每次更新内容（由 GitHub Actions 自动维护）。
 
+## [v1.0.7] - 2026-12-13
+
+#### ✨ 新功能
+- feat: release v1.0.7 with unattended host mode, seamless reconnect, and network stability ([`9e8acc9`](https://github.com/wy32428011/remote-desktop/commit/9e8acc9aa5a867e96c807d85053a9ff9ca399893)) — wangyun
+- feat(integration): wire reconnect NIC health check, preserve pre-click cursor order and update unattended docs ([`6dd77d3`](https://github.com/wy32428011/remote-desktop/commit/6dd77d3f13997ad75c5b3326b85da7f14014c7be)) — wangyun
+- feat(unattended,platform,desktop): add headless rust host mode, power awake guard, autostart and background驻留 ([`0f151fa`](https://github.com/wy32428011/remote-desktop/commit/0f151fa6b6941c10d0ed533c996c2419fea0f942)) — wangyun
+
+#### ♻️ 重构与改进
+- refactor(session,security): implement seamless auto-reconnect, zombie preemption and unattended auth hardening ([`7a0828b`](https://github.com/wy32428011/remote-desktop/commit/7a0828bea4d4b369e87ff4406228d561a697bbfa)) — wangyun
+- refactor(network,qos): harden iroh endpoint binding, dial resilience and path recovery ([`b4b6379`](https://github.com/wy32428011/remote-desktop/commit/b4b6379290207bd13e8ad82c820493d5c49d03d0)) — wangyun
+- refactor(media,input,capture,render): harden remote control accuracy, desktop switch recovery and IDR guarantee ([`b3afd87`](https://github.com/wy32428011/remote-desktop/commit/b3afd87cf2e256c330650386519eab1317b1d1c7)) — wangyun
+
+**完整变更对比**: https://github.com/wy32428011/remote-desktop/compare/v1.0.6...v1.0.7
+
 ## [v1.0.6] - 2026-12-04
 
 #### ✨ 新功能
