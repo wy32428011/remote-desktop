@@ -2,6 +2,13 @@
 
 本文件记录 RemoteDesktop 的版本发布历史与每次更新内容（由 GitHub Actions 自动维护）。
 
+## [v1.0.6] - 2026-12-04
+
+#### ✨ 新功能
+- feat: add weak-network QoS degradation, dual-track input queue, and low-bandwidth media governance (v1.0.6) ([`d17be72`](https://github.com/wy32428011/remote-desktop/commit/d17be725d72bff89a565c73f65941e7141870ae7)) — wangyun
+
+**完整变更对比**: https://github.com/wy32428011/remote-desktop/compare/v1.0.5...v1.0.6
+
 ## [v1.0.5] - 2026-12-03
 
 #### ✨ 新功能
