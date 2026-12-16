@@ -8,9 +8,11 @@ license.workspace = true
 anyhow.workspace = true
 bytes.workspace = true
 futures-util.workspace = true
+hex.workspace = true
 if-addrs.workspace = true
 iroh.workspace = true
 iroh-mdns-address-lookup.workspace = true
+iroh-relay.workspace = true
 n0-future.workspace = true
 parking_lot.workspace = true
 rand.workspace = true
@@ -18,8 +20,13 @@ rd-core = { path = "../rd-core" }
 rd-platform-windows = { path = "../rd-platform-windows" }
 rd-protocol = { path = "../rd-protocol" }
 rd-telemetry = { path = "../rd-telemetry" }
+reqwest.workspace = true
+rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
+url.workspace = true
+zeroize.workspace = true

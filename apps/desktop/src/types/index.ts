@@ -330,6 +330,7 @@ export interface AppConfig {
       custom_enabled: boolean;
       custom_urls: string[];
     };
+    embedded_relay?: EmbeddedRelaySettings;
     quic: {
       datagram_enabled: boolean;
       heartbeat_interval_ms: number;
@@ -402,6 +403,99 @@ export interface AppConfig {
   };
 }
 
+export type EmbeddedRelayAccessMode = "trusted_and_invites" | "allowlist_only" | "everyone";
+export type CloudflareTunnelProtocol = "http2" | "auto" | "quic";
+
+export interface EmbeddedRelaySettings {
+  enabled: boolean;
+  local_port: number;
+  public_url: string;
+  cloudflared_enabled: boolean;
+  cloudflared_path: string;
+  tunnel_protocol: CloudflareTunnelProtocol;
+  access_mode: EmbeddedRelayAccessMode;
+  allowlist_endpoint_ids: string[];
+  auto_register_local_relay: boolean;
+}
+
+export interface EmbeddedRelayStats {
+  running: boolean;
+  listen_addr?: string | null;
+  allowed_connects: number;
+  denied_connects: number;
+  active_clients: number;
+}
+
+export type CloudflaredBinarySource = "custom_path" | "managed_dir" | "system_path" | "not_found";
+
+export interface CloudflaredBinaryInfo {
+  installed: boolean;
+  path?: string | null;
+  version?: string | null;
+  source: CloudflaredBinarySource;
+}
+
+export type CloudflaredDownloadPhase =
+  | "idle"
+  | "checking"
+  | "downloading"
+  | "verifying"
+  | "ready"
+  | "error";
+
+export interface CloudflaredDownloadState {
+  phase: CloudflaredDownloadPhase;
+  version?: string | null;
+  downloaded_bytes: number;
+  total_bytes?: number | null;
+  progress_percent: number;
+  error?: string | null;
+}
+
+export type TunnelRuntimePhase =
+  | "stopped"
+  | "waiting_binary"
+  | "waiting_token"
+  | "starting"
+  | "connected"
+  | "reconnecting"
+  | "error";
+
+export interface TunnelRuntimeStatus {
+  phase: TunnelRuntimePhase;
+  registered_connections: number;
+  restart_count: number;
+  last_error?: string | null;
+  last_log_hint?: string | null;
+}
+
+export interface DedicatedChannelStatus {
+  enabled: boolean;
+  suppressed_by_network_mode: boolean;
+  local_port: number;
+  public_url: string;
+  cloudflared_enabled: boolean;
+  tunnel_protocol: CloudflareTunnelProtocol;
+  access_mode: EmbeddedRelayAccessMode;
+  auto_register_local_relay: boolean;
+  token_configured: boolean;
+  embedded_relay: EmbeddedRelayStats;
+  cloudflared_binary: CloudflaredBinaryInfo;
+  tunnel: TunnelRuntimeStatus;
+  download: CloudflaredDownloadState;
+  last_error?: string | null;
+}
+
+export interface DedicatedChannelProbeResult {
+  local_relay_ok: boolean;
+  local_relay_message: string;
+  public_url: string;
+  public_ws_ok: boolean;
+  public_status_code?: number | null;
+  public_rtt_ms?: number | null;
+  public_message: string;
+}
+
 export interface EffectivePolicy {
   mode: NetworkMode;
   official_discovery_active: boolean;
@@ -437,6 +531,7 @@ export interface DiagnosticsSummary {
   identity?: DeviceIdentity | null;
   effective_policy: EffectivePolicy;
   network?: NetworkDiagnostics | null;
+  dedicated_channel?: DedicatedChannelStatus | null;
   telemetry: TelemetrySnapshot;
   host_stats?: Record<string, unknown> | null;
   viewport_stats?: Record<string, unknown> | null;
@@ -508,6 +603,7 @@ export interface BootstrapState {
   autostart?: AutostartStatus;
   power_awake?: PowerAwakeStatus;
   close_to_background_active?: boolean;
+  dedicated_channel?: DedicatedChannelStatus;
   quality_profiles: QualityProfileRow[];
   relay_configs: RelayConfigRow[];
 }

@@ -3,17 +3,21 @@ use rd_capture::enumerate_displays;
 use rd_codec::probe_encode_capabilities;
 use rd_core::{
     unix_ms, AppConfig, CapabilityManifest, DegradationPolicy, DeviceIdentity, DisplayInfo,
-    NetworkConfig, QualityPresetId, RdError, Result, SessionPermissions, TrustStatus,
-    MAX_VIDEO_BITRATE_KBPS, MAX_VIDEO_FPS, MIN_VIDEO_BITRATE_KBPS, MIN_VIDEO_FPS,
+    EmbeddedRelayAccessMode, NetworkConfig, QualityPresetId, RdError, Result, SessionPermissions,
+    TrustStatus, MAX_VIDEO_BITRATE_KBPS, MAX_VIDEO_FPS, MIN_VIDEO_BITRATE_KBPS, MIN_VIDEO_FPS,
 };
 use rd_file_transfer::{prepare_incoming_receive, prepare_outgoing_offer, TransferRateLimiter};
 use rd_input::{create_input_injector, InputInjector};
-use rd_network::{LanPeer, NetworkDiagnostics, NetworkEngine};
+use rd_network::{
+    DedicatedChannelProbeResult, EndpointId, LanPeer, NetworkDiagnostics, NetworkEngine,
+    RelayAccessAuthorizer,
+};
 use rd_protocol::{pb, write_clipboard_stream, ControlFrame, MessageType, MAX_CLIPBOARD_BYTES};
 use rd_render::{probe_decode_capabilities, NativeDisplayFit, ViewportInputEvent};
 use rd_security::{
-    load_or_create_secret_key, reset_identity_secret_key, AuthRateLimiter, ConnectionInvite,
-    InviteManager, InviteSummary, PasswordGuard, ResumeTokenManager,
+    clear_cloudflare_tunnel_token, load_or_create_secret_key, reset_identity_secret_key,
+    save_cloudflare_tunnel_token, AuthRateLimiter, ConnectionInvite, InviteManager, InviteSummary,
+    PasswordGuard, ResumeTokenManager,
 };
 use rd_storage::{
     QualityProfileRow, RelayConfigRow, SecurityAuditRow, SessionHistoryRow, Storage,
@@ -30,6 +34,7 @@ use tokio::sync::broadcast;
 use tracing::{info, warn};
 
 use crate::controller::{run_controller_session, ActiveControllerHandle};
+use crate::dedicated_channel::{DedicatedChannelManager, DedicatedChannelStatus};
 use crate::events::SessionEvent;
 use crate::host::{handle_incoming_connection, ActiveHostHandle};
 use crate::state::{
@@ -41,6 +46,7 @@ pub struct DiagnosticsSummary {
     pub identity: Option<DeviceIdentity>,
     pub effective_policy: rd_core::EffectivePolicy,
     pub network: Option<NetworkDiagnostics>,
+    pub dedicated_channel: Option<DedicatedChannelStatus>,
     pub telemetry: TelemetrySnapshot,
     pub host_stats: Option<rd_media::HostVideoStats>,
     pub viewport_stats: Option<rd_render::NativeViewportStats>,
@@ -51,8 +57,10 @@ pub struct SharedNodeCore {
     pub config_path: PathBuf,
     pub config: RwLock<AppConfig>,
     pub local_password_hash: RwLock<Option<String>>,
+    pub local_endpoint_id: RwLock<Option<EndpointId>>,
     pub local_identity: RwLock<Option<DeviceIdentity>>,
     pub network: NetworkEngine,
+    pub dedicated_channel: DedicatedChannelManager,
     pub storage: Arc<Storage>,
     pub invites: Arc<InviteManager>,
     pub resume_mgr: Arc<ResumeTokenManager>,
@@ -272,8 +280,10 @@ impl RemoteDesktopNode {
             config_path: cfg_path,
             config: RwLock::new(config.clone()),
             local_password_hash: RwLock::new(pwd_hash),
+            local_endpoint_id: RwLock::new(None),
             local_identity: RwLock::new(None),
             network: NetworkEngine::new(),
+            dedicated_channel: DedicatedChannelManager::new(data_dir.to_path_buf()),
             storage,
             invites: Arc::new(InviteManager::new()),
             resume_mgr: Arc::new(ResumeTokenManager::new(resume_ttl_ms)),
@@ -303,15 +313,61 @@ impl RemoteDesktopNode {
         })
     }
 
+    fn build_embedded_relay_authorizer(&self) -> RelayAccessAuthorizer {
+        let core = Arc::clone(&self.core);
+        Arc::new(move |peer: EndpointId| {
+            if core
+                .local_endpoint_id
+                .read()
+                .is_some_and(|local| local == peer)
+            {
+                return true;
+            }
+            let peer_str = peer.to_string();
+            let emb = core.config.read().network.embedded_relay.clone();
+            match emb.access_mode {
+                EmbeddedRelayAccessMode::Everyone => true,
+                EmbeddedRelayAccessMode::AllowlistOnly => {
+                    is_endpoint_in_allowlist_or_trusted(&core, &emb.allowlist_endpoint_ids, &peer_str)
+                }
+                EmbeddedRelayAccessMode::TrustedAndInvites => {
+                    is_endpoint_in_allowlist_or_trusted(&core, &emb.allowlist_endpoint_ids, &peer_str)
+                        || core
+                            .invites
+                            .list_active()
+                            .iter()
+                            .any(|inv| !inv.redeemed)
+                }
+            }
+        })
+    }
+
     pub async fn start(&self) -> Result<DeviceIdentity> {
         self.stop_accept_loop();
         let key = load_or_create_secret_key(&self.core.data_dir)?;
+        let local_ep = key.public();
+        *self.core.local_endpoint_id.write() = Some(local_ep);
         let caps = CapabilityManifest {
             video_encode: probe_encode_capabilities(),
             video_decode: probe_decode_capabilities(),
             hdr: false,
         };
         let cfg = self.core.config.read().clone();
+
+        // Reconcile embedded loopback iroh-relay + managed cloudflared BEFORE starting Iroh Endpoint
+        // so the local relay is already listening if auto-registered as a custom relay.
+        let dc_status = self
+            .core
+            .dedicated_channel
+            .reconcile(&cfg, self.build_embedded_relay_authorizer(), false)
+            .await;
+        if let Some(err) = dc_status.last_error {
+            self.core.emit(SessionEvent::Notice {
+                level: "warn".into(),
+                message: format!("内置专用通道提示: {err}"),
+            });
+        }
+
         let id = self
             .core
             .network
@@ -368,10 +424,17 @@ impl RemoteDesktopNode {
         }
     }
 
+    /// Synchronously stops any managed `cloudflared` tunnel child process and embedded relay
+    /// (safe to call from synchronous process-exit hooks).
+    pub fn stop_dedicated_channel_sync(&self) {
+        self.core.dedicated_channel.stop_sync();
+    }
+
     pub async fn shutdown(&self) {
         self.disconnect();
         self.stop_accept_loop();
         self.core.network.shutdown().await;
+        self.core.dedicated_channel.shutdown().await;
     }
 
     // ---- Test Helpers ----
@@ -449,10 +512,24 @@ impl RemoteDesktopNode {
 
     pub fn create_invite(&self, ttl_seconds: Option<u64>) -> Result<ConnectionInvite> {
         let addr = self.core.network.get_address()?;
+        let cfg = self.core.config.read().clone();
         let ttl = ttl_seconds
-            .unwrap_or_else(|| self.core.config.read().security.invite_expiry_seconds)
+            .unwrap_or(cfg.security.invite_expiry_seconds)
             .clamp(30, 86400);
-        let relay_urls: Vec<String> = addr.relay_urls().map(|u| u.to_string()).collect();
+        let mut relay_urls: Vec<String> = addr.relay_urls().map(|u| u.to_string()).collect();
+        let policy = cfg.effective_policy();
+        if policy.custom_relay_active {
+            for custom in policy.active_custom_relays {
+                let norm = custom.trim().trim_end_matches('/');
+                if !norm.is_empty()
+                    && !relay_urls
+                        .iter()
+                        .any(|u| u.trim().trim_end_matches('/').eq_ignore_ascii_case(norm))
+                {
+                    relay_urls.push(custom);
+                }
+            }
+        }
         let direct_addrs: Vec<String> = addr.ip_addrs().map(|sa| sa.to_string()).collect();
         let inv = self.core.invites.issue(
             addr.id.to_string(),
@@ -1255,7 +1332,8 @@ impl RemoteDesktopNode {
             .lock()
             .as_ref()
             .and_then(|c| c.viewport.lock().as_ref().map(|v| v.stats()));
-        let mut effective_policy = self.core.config.read().effective_policy();
+        let cfg_snap = self.core.config.read().clone();
+        let mut effective_policy = cfg_snap.effective_policy();
         if effective_policy.unattended_allowed && !self.has_host_password() {
             effective_policy.unattended_allowed = false;
             effective_policy
@@ -1266,10 +1344,91 @@ impl RemoteDesktopNode {
             identity: self.identity(),
             effective_policy,
             network: net,
+            dedicated_channel: Some(self.core.dedicated_channel.status(&cfg_snap)),
             telemetry: self.telemetry_snapshot(),
             host_stats,
             viewport_stats,
         }
+    }
+
+    // ---- Built-in Dedicated Channel (Embedded iroh-relay + Managed cloudflared) ----
+    pub fn dedicated_channel_status(&self) -> DedicatedChannelStatus {
+        let cfg = self.core.config.read().clone();
+        self.core.dedicated_channel.status(&cfg)
+    }
+
+    pub async fn detect_cloudflared_binary(&self) -> DedicatedChannelStatus {
+        let cfg = self.core.config.read().clone();
+        self.core.dedicated_channel.detect_binary(&cfg).await
+    }
+
+    pub async fn download_cloudflared_binary<F>(&self, on_status: F) -> Result<DedicatedChannelStatus>
+    where
+        F: Fn(DedicatedChannelStatus) + Send + Sync + 'static,
+    {
+        let cfg = self.core.config.read().clone();
+        let auth = self.build_embedded_relay_authorizer();
+        let status = self
+            .core
+            .dedicated_channel
+            .download_binary(&cfg, auth, on_status)
+            .await?;
+        let _ = self.core.storage.append_security_audit(
+            "cloudflared_downloaded",
+            "local",
+            &format!(
+                "version={}",
+                status
+                    .cloudflared_binary
+                    .version
+                    .as_deref()
+                    .unwrap_or("unknown")
+            ),
+        );
+        Ok(status)
+    }
+
+    pub async fn set_cloudflare_tunnel_token(&self, token: &str) -> Result<DedicatedChannelStatus> {
+        save_cloudflare_tunnel_token(&self.core.data_dir, token)?;
+        let _ = self.core.storage.append_security_audit(
+            "cloudflare_tunnel_token_updated",
+            "local",
+            "saved DPAPI-protected Cloudflare Tunnel token",
+        );
+        let cfg = self.core.config.read().clone();
+        let auth = self.build_embedded_relay_authorizer();
+        Ok(self
+            .core
+            .dedicated_channel
+            .reconcile(&cfg, auth, true)
+            .await)
+    }
+
+    pub async fn clear_cloudflare_tunnel_token(&self) -> Result<DedicatedChannelStatus> {
+        clear_cloudflare_tunnel_token(&self.core.data_dir)?;
+        let _ = self.core.storage.append_security_audit(
+            "cloudflare_tunnel_token_cleared",
+            "local",
+            "cleared stored Cloudflare Tunnel token",
+        );
+        let cfg = self.core.config.read().clone();
+        let auth = self.build_embedded_relay_authorizer();
+        Ok(self
+            .core
+            .dedicated_channel
+            .reconcile(&cfg, auth, true)
+            .await)
+    }
+
+    pub async fn probe_dedicated_channel(
+        &self,
+        public_url_override: Option<&str>,
+    ) -> DedicatedChannelProbeResult {
+        let cfg = self.core.config.read().clone();
+        self.core
+            .dedicated_channel
+            .probe(&cfg, public_url_override)
+            .await
     }
 
     pub fn export_sanitized_diagnostics(&self) -> Result<String> {
@@ -1341,3 +1500,26 @@ impl RemoteDesktopNode {
         self.core.events_tx.subscribe()
     }
 }
+
+fn is_endpoint_in_allowlist_or_trusted(
+    core: &SharedNodeCore,
+    allowlist: &[String],
+    peer_endpoint_id: &str,
+) -> bool {
+    if allowlist
+        .iter()
+        .any(|id| id.trim().eq_ignore_ascii_case(peer_endpoint_id))
+    {
+        return true;
+    }
+    core.storage
+        .list_trusted_devices()
+        .map(|rows| {
+            rows.iter().any(|r| {
+                r.trust_level == TrustStatus::Trusted
+                    && r.endpoint_id.eq_ignore_ascii_case(peer_endpoint_id)
+            })
+        })
+        .unwrap_or(false)
+}
+

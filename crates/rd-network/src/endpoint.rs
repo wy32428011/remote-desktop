@@ -1402,12 +1402,26 @@ impl NetworkEngine {
             }
         }
 
-        let (fresh_relays, fresh_ips) = sanitize_transport_addrs_by_policy(
+        let (mut fresh_relays, fresh_ips) = sanitize_transport_addrs_by_policy(
             &policy,
             &excluded_snapshot,
             &explicit_relays,
             &explicit_ips,
         );
+
+        // When a private/custom relay is active (e.g. `NetworkMode::Private` or embedded dedicated channel)
+        // and the caller dialed by bare `EndpointId` (unattended / device-book connect without invite hints),
+        // seed the configured local custom relay URL(s) so peers sharing the same private relay can connect
+        // without relying on public n0 DNS/Pkarr discovery.
+        if policy.custom_relay_active && fresh_relays.is_empty() {
+            for raw in &policy.active_custom_relays {
+                if let Ok(url) = crate::relay::normalize_relay_url(raw) {
+                    if !fresh_relays.contains(&url) {
+                        fresh_relays.push(url);
+                    }
+                }
+            }
+        }
 
         // 2. Merge local MRU PeerAddrCache hints (resilience against Pkarr/DNS lookup jitter)
         let mut combined_relays = fresh_relays.clone();

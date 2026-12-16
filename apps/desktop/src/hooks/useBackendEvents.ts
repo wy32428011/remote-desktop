@@ -3,6 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { api } from "../services/tauri";
 import { useAppStore } from "../stores/appStore";
 import type {
+  DedicatedChannelStatus,
   SessionEventPayload,
   SessionSnapshot,
   TelemetrySnapshot,
@@ -13,8 +14,10 @@ export function useBackendEvents() {
   const loadBootstrap = useAppStore((s) => s.loadBootstrap);
   const refreshDevices = useAppStore((s) => s.refreshDevices);
   const refreshUpdateState = useAppStore((s) => s.refreshUpdateState);
+  const refreshDedicatedChannelStatus = useAppStore((s) => s.refreshDedicatedChannelStatus);
   const setTelemetry = useAppStore((s) => s.setTelemetry);
   const setSession = useAppStore((s) => s.setSession);
+  const setDedicatedChannel = useAppStore((s) => s.setDedicatedChannel);
   const setUpdateState = useAppStore((s) => s.setUpdateState);
   const setUpdateModalOpen = useAppStore((s) => s.setUpdateModalOpen);
   const markAutoPromptedVersion = useAppStore((s) => s.markAutoPromptedVersion);
@@ -29,7 +32,7 @@ export function useBackendEvents() {
     void refreshDevices();
     void refreshUpdateState();
 
-    // Only poll LAN peers + SQLite when user is actively viewing Devices page and no live session is running.
+    // Only poll LAN peers / dedicated channel status when user is actively viewing those pages.
     const timer = setInterval(() => {
       const st = useAppStore.getState();
       const sessionRunning =
@@ -38,6 +41,9 @@ export function useBackendEvents() {
         st.session?.state === "reconnecting";
       if (st.tab === "devices" && !sessionRunning) {
         void refreshDevices();
+      }
+      if (st.tab === "settings" && st.dedicatedChannel?.enabled) {
+        void refreshDedicatedChannelStatus();
       }
     }, 3000);
 
@@ -48,6 +54,13 @@ export function useBackendEvents() {
     const unlistenSnapshot = listen<SessionSnapshot>("session:snapshot", (ev) => {
       setSession(ev.payload);
     });
+
+    const unlistenDedicatedChannel = listen<DedicatedChannelStatus>(
+      "dedicated-channel:status",
+      (ev) => {
+        setDedicatedChannel(ev.payload);
+      }
+    );
 
     const unlistenUpdater = listen<UpdateStateSnapshot>("updater:state", (ev) => {
       const payload = ev.payload;
@@ -147,6 +160,7 @@ export function useBackendEvents() {
       clearInterval(timer);
       void unlistenTelemetry.then((u) => u());
       void unlistenSnapshot.then((u) => u());
+      void unlistenDedicatedChannel.then((u) => u());
       void unlistenUpdater.then((u) => u());
       void unlistenEvents.then((u) => u());
     };
@@ -154,8 +168,10 @@ export function useBackendEvents() {
     loadBootstrap,
     refreshDevices,
     refreshUpdateState,
+    refreshDedicatedChannelStatus,
     setTelemetry,
     setSession,
+    setDedicatedChannel,
     setUpdateState,
     setUpdateModalOpen,
     markAutoPromptedVersion,

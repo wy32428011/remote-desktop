@@ -10,7 +10,7 @@ use parking_lot::Mutex;
 use rd_core::{
     AppConfig, CapabilityManifest, DeviceIdentity, DisplayInfo, SessionPermissions, TrustStatus,
 };
-use rd_network::LanPeer;
+use rd_network::{DedicatedChannelProbeResult, LanPeer};
 use rd_platform_windows::autostart::{self, AutostartStatus};
 use rd_platform_windows::power::{PowerAwakeGuard, PowerAwakeStatus};
 use rd_platform_windows::single_instance::{
@@ -19,8 +19,8 @@ use rd_platform_windows::single_instance::{
 use rd_platform_windows::system_service::{self, SystemServiceStatus};
 use rd_security::{ConnectionInvite, InviteSummary};
 use rd_session::{
-    ConnectOptions, DiagnosticsSummary, RemoteDesktopNode, SessionEvent, SessionSnapshot,
-    TransferUiItem,
+    ConnectOptions, DedicatedChannelStatus, DiagnosticsSummary, RemoteDesktopNode, SessionEvent,
+    SessionSnapshot, TransferUiItem,
 };
 use rd_storage::{
     FileTransferRecord, QualityProfileRow, RelayConfigRow, SecurityAuditRow, SessionHistoryRow,
@@ -68,6 +68,7 @@ pub struct BootstrapState {
     pub autostart: AutostartStatus,
     pub power_awake: PowerAwakeStatus,
     pub close_to_background_active: bool,
+    pub dedicated_channel: DedicatedChannelStatus,
     pub quality_profiles: Vec<QualityProfileRow>,
     pub relay_configs: Vec<RelayConfigRow>,
 }
@@ -147,6 +148,7 @@ fn prepare_for_process_exit(state: &AppState, reason: &str) {
     state.explicit_quit.store(true, Ordering::Release);
     state.power_guard.release();
     state.node.emergency_stop(reason);
+    state.node.stop_dedicated_channel_sync();
     let _ = state.instance_guard.lock().take();
 }
 
@@ -173,6 +175,7 @@ fn get_bootstrap_state(state: State<'_, AppState>) -> Result<BootstrapState, Str
         autostart: autostart::query_autostart_status(),
         power_awake,
         close_to_background_active,
+        dedicated_channel: node.dedicated_channel_status(),
         quality_profiles: node.quality_profiles().unwrap_or_default(),
         relay_configs: node.relay_configs().unwrap_or_default(),
     })
@@ -314,7 +317,8 @@ fn parse_invite_input(
     raw: String,
 ) -> Result<ConnectionInvite, String> {
     let cfg = state.node.get_config();
-    ConnectionInvite::parse_and_filter(&raw, cfg.network.mode, &cfg.network.relay.custom_urls)
+    let policy = cfg.effective_policy();
+    ConnectionInvite::parse_and_filter(&raw, cfg.network.mode, &policy.active_custom_relays)
         .map_err(map_err)
 }
 
@@ -700,7 +704,11 @@ fn get_config(state: State<'_, AppState>) -> AppConfig {
 }
 
 #[tauri::command]
-async fn update_config(state: State<'_, AppState>, config: AppConfig) -> Result<AppConfig, String> {
+async fn update_config(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    config: AppConfig,
+) -> Result<AppConfig, String> {
     let prev_auto_start = state.node.get_config().application.auto_start;
     let saved = state.node.update_config(config).await.map_err(map_err)?;
     if prev_auto_start != saved.application.auto_start {
@@ -714,7 +722,134 @@ async fn update_config(state: State<'_, AppState>, config: AppConfig) -> Result<
         }
     }
     let _ = sync_runtime_power_guard(&state.node, &state.power_guard);
+    let _ = app.emit(
+        "dedicated-channel:status",
+        state.node.dedicated_channel_status(),
+    );
     Ok(saved)
+}
+
+#[tauri::command]
+fn get_dedicated_channel_status(state: State<'_, AppState>) -> DedicatedChannelStatus {
+    state.node.dedicated_channel_status()
+}
+
+#[tauri::command]
+async fn detect_cloudflared_binary(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<DedicatedChannelStatus, String> {
+    let status = state.node.detect_cloudflared_binary().await;
+    let _ = app.emit("dedicated-channel:status", status.clone());
+    Ok(status)
+}
+
+#[tauri::command]
+async fn download_cloudflared_binary(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<DedicatedChannelStatus, String> {
+    let app_cb = app.clone();
+    let status = state
+        .node
+        .download_cloudflared_binary(move |st| {
+            let _ = app_cb.emit("dedicated-channel:status", st);
+        })
+        .await
+        .map_err(map_err)?;
+    let _ = app.emit("dedicated-channel:status", status.clone());
+    Ok(status)
+}
+
+#[tauri::command]
+async fn set_cloudflare_tunnel_token(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    token: String,
+) -> Result<DedicatedChannelStatus, String> {
+    let status = state
+        .node
+        .set_cloudflare_tunnel_token(&token)
+        .await
+        .map_err(map_err)?;
+    let _ = app.emit("dedicated-channel:status", status.clone());
+    Ok(status)
+}
+
+#[tauri::command]
+async fn clear_cloudflare_tunnel_token(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<DedicatedChannelStatus, String> {
+    let status = state
+        .node
+        .clear_cloudflare_tunnel_token()
+        .await
+        .map_err(map_err)?;
+    let _ = app.emit("dedicated-channel:status", status.clone());
+    Ok(status)
+}
+
+#[tauri::command]
+async fn test_dedicated_channel(
+    state: State<'_, AppState>,
+    public_url: Option<String>,
+) -> Result<DedicatedChannelProbeResult, String> {
+    Ok(state
+        .node
+        .probe_dedicated_channel(public_url.as_deref())
+        .await)
+}
+
+#[tauri::command]
+async fn pick_cloudflared_binary() -> Result<Option<String>, String> {
+    tokio::task::spawn_blocking(|| {
+        #[cfg(target_os = "windows")]
+        {
+            use windows::core::{PCWSTR, PWSTR};
+            use windows::Win32::UI::Controls::Dialogs::{
+                GetOpenFileNameW, OPENFILENAMEW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR,
+                OFN_PATHMUSTEXIST,
+            };
+
+            let mut file_buf = vec![0u16; 1024];
+            let title: Vec<u16> = "选择 cloudflared.exe 可执行文件"
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let filter: Vec<u16> =
+                "cloudflared (cloudflared*.exe)\0cloudflared*.exe\0可执行文件 (*.exe)\0*.exe\0\0"
+                    .encode_utf16()
+                    .collect();
+            let mut ofn = OPENFILENAMEW {
+                lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+                lpstrFilter: PCWSTR(filter.as_ptr()),
+                lpstrFile: PWSTR(file_buf.as_mut_ptr()),
+                nMaxFile: file_buf.len() as u32,
+                lpstrTitle: PCWSTR(title.as_ptr()),
+                Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+                ..Default::default()
+            };
+            let ok = unsafe { GetOpenFileNameW(&mut ofn).as_bool() };
+            if ok {
+                let end = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
+                let path = String::from_utf16_lossy(&file_buf[..end]);
+                if path.trim().is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some(path))
+                }
+            } else {
+                Ok(None)
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            Ok(None)
+        }
+    })
+    .await
+    .map_err(map_err)?
 }
 
 #[tauri::command]
@@ -949,6 +1084,10 @@ pub fn run() {
                     Ok(id) => {
                         info!(endpoint_id = %id.endpoint_id, "Iroh node started");
                         let _ = app_handle.emit(
+                            "dedicated-channel:status",
+                            node_start.dedicated_channel_status(),
+                        );
+                        let _ = app_handle.emit(
                             "session:event",
                             SessionEvent::NodeStarted {
                                 endpoint_id: id.endpoint_id,
@@ -958,6 +1097,10 @@ pub fn run() {
                     }
                     Err(e) => {
                         warn!(error = %e, "failed to start Iroh node");
+                        let _ = app_handle.emit(
+                            "dedicated-channel:status",
+                            node_start.dedicated_channel_status(),
+                        );
                         let _ = app_handle.emit(
                             "session:event",
                             SessionEvent::Notice {
@@ -1125,6 +1268,13 @@ pub fn run() {
             export_sanitized_diagnostics,
             get_config,
             update_config,
+            get_dedicated_channel_status,
+            detect_cloudflared_binary,
+            download_cloudflared_binary,
+            set_cloudflare_tunnel_token,
+            clear_cloudflare_tunnel_token,
+            test_dedicated_channel,
+            pick_cloudflared_binary,
             reset_device_identity,
             get_update_state,
             check_for_updates,

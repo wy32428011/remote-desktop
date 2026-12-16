@@ -12,10 +12,10 @@ pub use codec::{
     MAX_VIDEO_FPS, MIN_VIDEO_BITRATE_KBPS, MIN_VIDEO_FPS,
 };
 pub use config::{
-    AppConfig, ApplicationConfig, AudioSettings, ClipboardSettings, EffectivePolicy,
-    FileTransferSettings, InputSettings, LoggingSettings, NetworkConfig, NetworkMode,
-    ProxyMode, QuicSettings, RelaySettings, RelayVideoProfile, SecuritySettings,
-    TelemetrySettings, VideoConfigSettings,
+    AppConfig, ApplicationConfig, AudioSettings, ClipboardSettings, CloudflareTunnelProtocol,
+    EffectivePolicy, EmbeddedRelayAccessMode, EmbeddedRelaySettings, FileTransferSettings,
+    InputSettings, LoggingSettings, NetworkConfig, NetworkMode, ProxyMode, QuicSettings,
+    RelaySettings, RelayVideoProfile, SecuritySettings, TelemetrySettings, VideoConfigSettings,
 };
 pub use display::{DisplayInfo, DisplayRotation};
 pub use error::{RdError, Result};

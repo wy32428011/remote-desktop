@@ -92,6 +92,73 @@ impl Default for QuicSettings {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum EmbeddedRelayAccessMode {
+    #[default]
+    TrustedAndInvites,
+    AllowlistOnly,
+    Everyone,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CloudflareTunnelProtocol {
+    #[default]
+    Http2,
+    Auto,
+    Quic,
+}
+
+impl CloudflareTunnelProtocol {
+    pub fn as_cli_flag(self) -> &'static str {
+        match self {
+            Self::Http2 => "http2",
+            Self::Auto => "auto",
+            Self::Quic => "quic",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EmbeddedRelaySettings {
+    /// Master switch for the built-in loopback `iroh-relay` dedicated channel (default: OFF).
+    pub enabled: bool,
+    /// Loopback TCP port (`127.0.0.1:<local_port>`) bound by the embedded HTTP `iroh-relay` server.
+    pub local_port: u16,
+    /// Public HTTPS URL exposed via Cloudflare Tunnel (e.g. `https://relay.example.com`).
+    pub public_url: String,
+    /// Whether to automatically spawn and supervise `cloudflared` when `enabled` is true.
+    pub cloudflared_enabled: bool,
+    /// Transport protocol passed to `cloudflared` (`http2` is default for broadband reliability).
+    pub tunnel_protocol: CloudflareTunnelProtocol,
+    /// Optional explicit path to `cloudflared` executable; empty uses automatic detection.
+    pub cloudflared_path: String,
+    /// Dynamic access-control policy enforced on the embedded relay server.
+    pub access_mode: EmbeddedRelayAccessMode,
+    /// Additional 64-hex `EndpointId` entries admitted by the embedded relay (always merged with local + trusted).
+    pub allowlist_endpoint_ids: Vec<String>,
+    /// Automatically include `public_url` in active custom relays when enabled (default: true).
+    pub auto_register_local_relay: bool,
+}
+
+impl Default for EmbeddedRelaySettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            local_port: 3340,
+            public_url: String::new(),
+            cloudflared_enabled: true,
+            tunnel_protocol: CloudflareTunnelProtocol::Http2,
+            cloudflared_path: String::new(),
+            access_mode: EmbeddedRelayAccessMode::TrustedAndInvites,
+            allowlist_endpoint_ids: Vec::new(),
+            auto_register_local_relay: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NetworkConfig {
@@ -106,6 +173,7 @@ pub struct NetworkConfig {
     pub proxy_mode: ProxyMode,
     pub relay: RelaySettings,
     pub quic: QuicSettings,
+    pub embedded_relay: EmbeddedRelaySettings,
 }
 
 impl Default for NetworkConfig {
@@ -122,6 +190,7 @@ impl Default for NetworkConfig {
             proxy_mode: ProxyMode::Direct,
             relay: RelaySettings::default(),
             quic: QuicSettings::default(),
+            embedded_relay: EmbeddedRelaySettings::default(),
         }
     }
 }
@@ -436,60 +505,186 @@ impl AppConfig {
         if self.security.max_auth_attempts == 0 {
             return Err(RdError::Config("最大认证尝试次数不能为 0".into()));
         }
+
+        let emb = &self.network.embedded_relay;
+        if emb.local_port < 1024 {
+            return Err(RdError::Config(
+                "内置专用通道本地端口必须在 1024..=65535 之间（默认 3340）".into(),
+            ));
+        }
+        if emb
+            .cloudflared_path
+            .chars()
+            .any(|c| matches!(c, '\0' | '\r' | '\n'))
+        {
+            return Err(RdError::Config(
+                "cloudflared 可执行文件路径包含非法控制字符".into(),
+            ));
+        }
+        let pub_url = emb.public_url.trim();
+        if !pub_url.is_empty() {
+            if pub_url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                return Err(RdError::Config(
+                    "内置专用通道对外 URL 不能包含空白或控制字符".into(),
+                ));
+            }
+            let lower = pub_url.to_ascii_lowercase();
+            let valid_scheme = lower.starts_with("https://")
+                || (!emb.cloudflared_enabled
+                    && (lower.starts_with("http://127.0.0.1")
+                        || lower.starts_with("http://localhost")));
+            if !valid_scheme {
+                return Err(RdError::Config(
+                    "内置专用通道对外 URL 必须以 https:// 开头（例如 https://relay.example.com）"
+                        .into(),
+                ));
+            }
+            let authority = pub_url
+                .split_once("://")
+                .map(|(_, rest)| rest.split('/').next().unwrap_or(""))
+                .unwrap_or("");
+            if authority.is_empty() || authority.contains('@') {
+                return Err(RdError::Config(
+                    "内置专用通道对外 URL 域名无效或包含不允许的认证凭据".into(),
+                ));
+            }
+        }
+        for raw_id in &emb.allowlist_endpoint_ids {
+            let trimmed = raw_id.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed.len() != 64 || !trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+                return Err(RdError::Config(format!(
+                    "内置专用通道白名单 EndpointId 格式无效（需为 64 位十六进制）: {trimmed}"
+                )));
+            }
+        }
         Ok(())
     }
 
     pub fn effective_policy(&self) -> EffectivePolicy {
         let mut notices = Vec::new();
-        let (official_discovery_active, lan_discovery_active, official_relay_active, custom_relay_active, public_candidates_allowed, portmapper_enabled) =
-            match self.network.mode {
-                NetworkMode::LanOnly => {
-                    if self.network.official_discovery || self.network.relay.official_enabled {
-                        notices.push("LAN_ONLY 模式已强制禁用公网地址发现、端口映射与任何 Relay".into());
-                    }
-                    (false, self.network.lan_discovery, false, false, false, false)
+        let emb = &self.network.embedded_relay;
+        let emb_pub_url = emb.public_url.trim();
+        let emb_auto_relay = emb.enabled && emb.auto_register_local_relay && !emb_pub_url.is_empty();
+
+        let collect_custom_relays = || -> Vec<String> {
+            let mut out: Vec<String> = Vec::new();
+            let mut push_dedup = |raw: &str| {
+                let t = raw.trim();
+                if t.is_empty() {
+                    return;
                 }
-                NetworkMode::DirectOnly => {
-                    if self.network.relay.official_enabled || self.network.relay.custom_enabled {
-                        notices.push("DIRECT_ONLY 模式已强制禁用所有 Relay，仅尝试直连 UDP 路径".into());
-                    }
-                    (
-                        self.network.official_discovery,
-                        self.network.lan_discovery,
-                        false,
-                        false,
-                        true,
-                        true,
-                    )
-                }
-                NetworkMode::Private => {
-                    if self.network.official_discovery || self.network.relay.official_enabled {
-                        notices.push("PRIVATE 模式已屏蔽官方公共 DNS/Pkarr 发布与公共 Relay".into());
-                    }
-                    let custom_ok =
-                        self.network.relay.custom_enabled && !self.network.relay.custom_urls.is_empty();
-                    (
-                        false,
-                        self.network.lan_discovery,
-                        false,
-                        custom_ok,
-                        true,
-                        true,
-                    )
-                }
-                NetworkMode::Auto => {
-                    let custom_ok =
-                        self.network.relay.custom_enabled && !self.network.relay.custom_urls.is_empty();
-                    (
-                        self.network.official_discovery,
-                        self.network.lan_discovery,
-                        self.network.relay.official_enabled,
-                        custom_ok,
-                        true,
-                        true,
-                    )
+                let norm = t.trim_end_matches('/');
+                if !out.iter().any(|existing| existing.trim_end_matches('/') == norm) {
+                    out.push(t.to_string());
                 }
             };
+            if emb_auto_relay {
+                push_dedup(emb_pub_url);
+            }
+            if self.network.relay.custom_enabled {
+                for u in &self.network.relay.custom_urls {
+                    push_dedup(u);
+                }
+            }
+            out
+        };
+
+        let (
+            official_discovery_active,
+            lan_discovery_active,
+            official_relay_active,
+            custom_relay_active,
+            active_custom_relays,
+            public_candidates_allowed,
+            portmapper_enabled,
+        ) = match self.network.mode {
+            NetworkMode::LanOnly => {
+                if self.network.official_discovery
+                    || self.network.relay.official_enabled
+                    || emb.enabled
+                {
+                    notices.push(
+                        "LAN_ONLY 模式已强制禁用公网地址发现、端口映射、内置专用通道与任何 Relay"
+                            .into(),
+                    );
+                }
+                (
+                    false,
+                    self.network.lan_discovery,
+                    false,
+                    false,
+                    Vec::new(),
+                    false,
+                    false,
+                )
+            }
+            NetworkMode::DirectOnly => {
+                if self.network.relay.official_enabled
+                    || self.network.relay.custom_enabled
+                    || emb.enabled
+                {
+                    notices.push(
+                        "DIRECT_ONLY 模式已强制禁用所有 Relay 与内置专用通道，仅尝试直连 UDP 路径"
+                            .into(),
+                    );
+                }
+                (
+                    self.network.official_discovery,
+                    self.network.lan_discovery,
+                    false,
+                    false,
+                    Vec::new(),
+                    true,
+                    true,
+                )
+            }
+            NetworkMode::Private => {
+                if self.network.official_discovery || self.network.relay.official_enabled {
+                    notices.push("PRIVATE 模式已屏蔽官方公共 DNS/Pkarr 发布与公共 Relay".into());
+                }
+                let relays = collect_custom_relays();
+                let custom_ok = !relays.is_empty();
+                (
+                    false,
+                    self.network.lan_discovery,
+                    false,
+                    custom_ok,
+                    relays,
+                    true,
+                    true,
+                )
+            }
+            NetworkMode::Auto => {
+                let relays = collect_custom_relays();
+                let custom_ok = !relays.is_empty();
+                (
+                    self.network.official_discovery,
+                    self.network.lan_discovery,
+                    self.network.relay.official_enabled,
+                    custom_ok,
+                    relays,
+                    true,
+                    true,
+                )
+            }
+        };
+
+        if emb.enabled && matches!(self.network.mode, NetworkMode::Auto | NetworkMode::Private) {
+            if emb_auto_relay {
+                notices.push(format!(
+                    "内置专用通道已启用（本地 127.0.0.1:{} -> {}）",
+                    emb.local_port, emb_pub_url
+                ));
+            } else {
+                notices.push(format!(
+                    "内置专用通道本地 Relay 已启用（127.0.0.1:{}）",
+                    emb.local_port
+                ));
+            }
+        }
 
         if self.security.unattended_access {
             if self.security.unattended_require_trusted_device {
@@ -501,18 +696,6 @@ impl AppConfig {
                 notices.push("无人值守防休眠守卫已启用：待命期间阻止系统空闲睡眠断网".into());
             }
         }
-
-        let active_custom_relays = if custom_relay_active {
-            self.network
-                .relay
-                .custom_urls
-                .iter()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect()
-        } else {
-            Vec::new()
-        };
 
         EffectivePolicy {
             mode: self.network.mode,
@@ -539,6 +722,10 @@ mod tests {
         assert!(
             !cfg.security.unattended_access,
             "unattended access MUST default to OFF"
+        );
+        assert!(
+            !cfg.network.embedded_relay.enabled,
+            "embedded dedicated relay MUST default to OFF"
         );
         assert!(!cfg.effective_policy().unattended_allowed);
         let toml_str = cfg.to_toml_string().unwrap();
@@ -575,10 +762,57 @@ minimize_to_tray = false
         assert!(cfg.application.wake_display_on_connect);
         assert!(cfg.application.auto_check_updates);
         assert_eq!(cfg.application.skipped_update_version, "");
+        assert!(!cfg.network.embedded_relay.enabled);
+        assert_eq!(cfg.network.embedded_relay.local_port, 3340);
+        assert_eq!(
+            cfg.network.embedded_relay.tunnel_protocol,
+            CloudflareTunnelProtocol::Http2
+        );
+        assert_eq!(
+            cfg.network.embedded_relay.access_mode,
+            EmbeddedRelayAccessMode::TrustedAndInvites
+        );
         assert!(
             !cfg.security.is_unattended_enabled(),
             "legacy config without security block must keep unattended disabled"
         );
+    }
+
+    #[test]
+    fn embedded_relay_validation_and_policy_registration() {
+        let mut cfg = AppConfig::default();
+        cfg.network.mode = NetworkMode::Private;
+        cfg.network.embedded_relay.enabled = true;
+        cfg.network.embedded_relay.public_url = "https://relay.example.com".into();
+        cfg.network.embedded_relay.allowlist_endpoint_ids = vec!["a".repeat(64)];
+        assert!(cfg.validate().is_ok());
+
+        let pol = cfg.effective_policy();
+        assert!(pol.custom_relay_active);
+        assert_eq!(pol.active_custom_relays, vec!["https://relay.example.com"]);
+        assert!(!pol.official_relay_active);
+
+        // LanOnly MUST suppress embedded relay registration
+        cfg.network.mode = NetworkMode::LanOnly;
+        let lan_pol = cfg.effective_policy();
+        assert!(!lan_pol.custom_relay_active);
+        assert!(lan_pol.active_custom_relays.is_empty());
+
+        // Invalid port / non-HTTPS public URL / malformed EndpointId MUST be rejected
+        cfg.network.mode = NetworkMode::Private;
+        cfg.network.embedded_relay.local_port = 80;
+        assert!(cfg.validate().is_err());
+        cfg.network.embedded_relay.local_port = 3340;
+
+        cfg.network.embedded_relay.public_url = "http://relay.example.com".into();
+        assert!(cfg.validate().is_err());
+
+        cfg.network.embedded_relay.public_url = "https://user:pass@relay.example.com".into();
+        assert!(cfg.validate().is_err());
+        cfg.network.embedded_relay.public_url = "https://relay.example.com".into();
+
+        cfg.network.embedded_relay.allowlist_endpoint_ids = vec!["not-a-valid-hex-id".into()];
+        assert!(cfg.validate().is_err());
     }
 
     #[test]

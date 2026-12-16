@@ -5,6 +5,7 @@ pub mod dpapi;
 pub mod dpi;
 pub mod network;
 pub mod power;
+pub mod process;
 pub mod single_instance;
 pub mod sysinfo;
 pub mod system_service;

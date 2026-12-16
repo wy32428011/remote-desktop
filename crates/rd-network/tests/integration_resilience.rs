@@ -279,3 +279,156 @@ async fn mdns_supervisor_recovers_on_network_change_and_short_streams_abort_on_p
     host.shutdown().await;
     client.shutdown().await;
 }
+
+#[tokio::test]
+async fn embedded_relay_access_control_probe_and_private_bare_id_dial() {
+    use rd_core::ProxyMode;
+    use rd_network::{probe_dedicated_channel, EmbeddedRelayServer};
+    use std::collections::HashSet;
+
+    let host_key = SecretKey::generate();
+    let client_key = SecretKey::generate();
+    let rogue_key = SecretKey::generate();
+
+    let host_ep = host_key.public();
+    let client_ep = client_key.public();
+
+    let mut allowed_ids = HashSet::new();
+    allowed_ids.insert(host_ep);
+    allowed_ids.insert(client_ep);
+    let allowed_ids = Arc::new(allowed_ids);
+
+    let auth_ids = Arc::clone(&allowed_ids);
+    let relay = EmbeddedRelayServer::start(
+        0,
+        Arc::new(move |ep| auth_ids.contains(&ep)),
+    )
+    .await
+    .expect("embedded loopback iroh-relay must start cleanly");
+
+    let relay_addr = relay.local_addr();
+    let relay_url = format!("http://{relay_addr}");
+
+    // 1. Verify probe succeeds on both local /healthz and WebSocket /relay upgrade (HTTP 101)
+    let probe = probe_dedicated_channel(relay_addr.port(), &relay_url, ProxyMode::Direct).await;
+    assert!(probe.local_relay_ok, "local healthz failed: {:?}", probe);
+    assert!(probe.public_ws_ok, "ws upgrade failed: {:?}", probe);
+    assert_eq!(probe.public_status_code, Some(101));
+
+    // 2. Start Host + Controller + Rogue in strict `NetworkMode::Private` (NO mDNS, NO official Pkarr/DNS)
+    let mut cfg = NetworkConfig {
+        mode: NetworkMode::Private,
+        lan_discovery: false,
+        official_discovery: false,
+        connection_timeout_ms: 8000,
+        ..Default::default()
+    };
+    cfg.relay.official_enabled = false;
+    cfg.relay.custom_enabled = true;
+    cfg.relay.custom_urls = vec![relay_url.clone()];
+
+    let host = NetworkEngine::new();
+    let client = NetworkEngine::new();
+    let rogue = NetworkEngine::new();
+
+    host.start(
+        host_key,
+        "EmbHost".into(),
+        CapabilityManifest::default(),
+        cfg.clone(),
+        SecuritySettings::default(),
+    )
+    .await
+    .unwrap();
+    client
+        .start(
+            client_key,
+            "EmbClient".into(),
+            CapabilityManifest::default(),
+            cfg.clone(),
+            SecuritySettings::default(),
+        )
+        .await
+        .unwrap();
+    rogue
+        .start(
+            rogue_key,
+            "RoguePeer".into(),
+            CapabilityManifest::default(),
+            cfg,
+            SecuritySettings::default(),
+        )
+        .await
+        .unwrap();
+
+    // Wait briefly for home relay registration & rogue denial
+    let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let h_diag = host.diagnostics().unwrap();
+        let c_diag = client.diagnostics().unwrap();
+        let stats = relay.stats();
+        if h_diag.home_relay_connected && c_diag.home_relay_connected && stats.denied_connects >= 1 {
+            break;
+        }
+        if tokio::time::Instant::now() >= wait_deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+
+    let h_diag = host.diagnostics().unwrap();
+    let c_diag = client.diagnostics().unwrap();
+    let r_diag = rogue.diagnostics().unwrap();
+    assert!(h_diag.home_relay_connected, "authorized host must connect to embedded relay");
+    assert!(c_diag.home_relay_connected, "authorized client must connect to embedded relay");
+    assert!(!r_diag.home_relay_connected, "unauthorized rogue peer MUST be denied by embedded relay");
+    assert!(
+        relay.stats().denied_connects >= 1,
+        "embedded relay must record denied rogue connect attempts"
+    );
+
+    // 3. Dial Host using ONLY bare `EndpointId` (NO invite hints, NO Pkarr/DNS, NO mDNS)!
+    //    `NetworkEngine::connect` automatically seeds configured private relay URL!
+    let host_acc = host.clone();
+    let acc_task = tokio::spawn(async move {
+        let conn = host_acc.accept().await.unwrap();
+        let (_hdr, mut send, mut recv) = conn.accept_bi_with_header().await.unwrap();
+        let mut buf = [0u8; 5];
+        tokio::io::AsyncReadExt::read_exact(&mut recv, &mut buf)
+            .await
+            .unwrap();
+        assert_eq!(&buf, b"hello");
+        tokio::io::AsyncWriteExt::write_all(&mut send, b"world")
+            .await
+            .unwrap();
+        let _ = send.finish();
+        conn
+    });
+
+    let c_conn = client
+        .connect(EndpointConnectTarget::EndpointId(host_ep))
+        .await
+        .expect("bare EndpointId dial in Private mode must succeed via configured embedded relay");
+
+    let (mut s, mut r) = c_conn
+        .open_channel_bi(ChannelId::SessionControl, 1)
+        .await
+        .unwrap();
+    tokio::io::AsyncWriteExt::write_all(&mut s, b"hello")
+        .await
+        .unwrap();
+    let mut ack = [0u8; 5];
+    tokio::io::AsyncReadExt::read_exact(&mut r, &mut ack)
+        .await
+        .unwrap();
+    assert_eq!(&ack, b"world");
+
+    let h_conn = acc_task.await.unwrap();
+    host.disconnect(&h_conn, "done");
+    client.disconnect(&c_conn, "done");
+    rogue.shutdown().await;
+    host.shutdown().await;
+    client.shutdown().await;
+    relay.shutdown().await;
+}
+

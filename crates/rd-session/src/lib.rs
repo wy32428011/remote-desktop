@@ -1,4 +1,5 @@
 pub mod controller;
+pub mod dedicated_channel;
 pub mod events;
 pub mod host;
 pub mod input_queue;
@@ -6,6 +7,7 @@ pub mod node;
 pub mod state;
 pub mod wire;
 
+pub use dedicated_channel::{DedicatedChannelManager, DedicatedChannelStatus};
 pub use events::SessionEvent;
 pub use node::{DiagnosticsSummary, RemoteDesktopNode};
 pub use state::{
@@ -1389,6 +1391,168 @@ mod tests {
 
         ctrl.disconnect();
         ctrl.shutdown().await;
+        host.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn dedicated_channel_lifecycle_access_control_and_secret_isolation() {
+        let root = std::env::temp_dir().join(format!(
+            "rd_session_dedicated_channel_{}_{}",
+            std::process::id(),
+            unix_ms()
+        ));
+        let host_dir = root.join("host");
+        let _ = std::fs::create_dir_all(&host_dir);
+
+        let free_port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind free port");
+            l.local_addr().unwrap().port()
+        };
+
+        let host = RemoteDesktopNode::open(&host_dir, None).expect("open host");
+        host.set_capture_backend_for_test("synthetic");
+        host.set_headless_audio(true);
+        let _hid = host.start().await.expect("start host");
+
+        // 1. Default baseline: embedded relay is OFF
+        assert!(!host.dedicated_channel_status().enabled);
+        assert!(!host.dedicated_channel_status().embedded_relay.running);
+
+        // 2. Enable embedded loopback relay (cloudflared disabled for deterministic offline test)
+        let mut cfg = host.get_config();
+        cfg.network.mode = NetworkMode::Auto;
+        cfg.network.embedded_relay.enabled = true;
+        cfg.network.embedded_relay.local_port = free_port;
+        cfg.network.embedded_relay.cloudflared_enabled = false;
+        cfg.network.embedded_relay.auto_register_local_relay = false;
+        cfg.network.embedded_relay.access_mode = rd_core::EmbeddedRelayAccessMode::TrustedAndInvites;
+        host.update_config(cfg.clone())
+            .await
+            .expect("enable embedded relay");
+
+        let st = host.dedicated_channel_status();
+        assert!(st.enabled);
+        assert!(!st.suppressed_by_network_mode);
+        assert!(st.embedded_relay.running);
+        assert_eq!(
+            st.embedded_relay.listen_addr.as_deref(),
+            Some(format!("127.0.0.1:{free_port}").as_str())
+        );
+
+        // 3. Local /healthz probe succeeds
+        let probe = host.probe_dedicated_channel(None).await;
+        assert!(
+            probe.local_relay_ok,
+            "expected local embedded relay probe OK, got: {}",
+            probe.local_relay_message
+        );
+
+        // 4. Secret isolation: saving Tunnel Token MUST NOT leak into config.toml, diagnostics, or audit log
+        let secret_token = "eyJTestSecretTokenPayloadForRdSessionAudit9876543210";
+        let st_tok = host
+            .set_cloudflare_tunnel_token(&format!("cloudflared service install {secret_token}"))
+            .await
+            .expect("save tunnel token");
+        assert!(st_tok.token_configured);
+
+        let toml_on_disk = std::fs::read_to_string(host_dir.join("config.toml")).unwrap();
+        assert!(!toml_on_disk.contains(secret_token));
+        let diag_json = host.export_sanitized_diagnostics().unwrap();
+        assert!(!diag_json.contains(secret_token));
+        let audits = host.security_audit(20).unwrap();
+        assert!(audits
+            .iter()
+            .any(|a| a.event_type == "cloudflare_tunnel_token_updated"));
+        assert!(audits.iter().all(|a| !a.detail.contains(secret_token)));
+
+        let st_cleared = host
+            .clear_cloudflare_tunnel_token()
+            .await
+            .expect("clear token");
+        assert!(!st_cleared.token_configured);
+
+        // 5. Dynamic AccessControl: unauthorized peer is denied, then trusted peer is admitted
+        let mut peer_net_cfg = NetworkConfig {
+            mode: NetworkMode::Private,
+            lan_discovery: false,
+            official_discovery: false,
+            ..Default::default()
+        };
+        peer_net_cfg.relay.official_enabled = false;
+        peer_net_cfg.relay.custom_enabled = true;
+        peer_net_cfg.relay.custom_urls = vec![format!("http://127.0.0.1:{free_port}")];
+
+        let rogue_engine = NetworkEngine::new();
+        let rogue_key = rd_network::SecretKey::generate();
+        rogue_engine
+            .start(
+                rogue_key,
+                "RoguePeer".into(),
+                rd_core::CapabilityManifest::default(),
+                peer_net_cfg.clone(),
+                rd_core::AppConfig::default().security,
+            )
+            .await
+            .expect("start rogue engine");
+
+        let deny_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+        while tokio::time::Instant::now() < deny_deadline {
+            if host.dedicated_channel_status().embedded_relay.denied_connects >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            host.dedicated_channel_status().embedded_relay.denied_connects >= 1,
+            "rogue endpoint should be denied by TrustedAndInvites embedded relay"
+        );
+        rogue_engine.shutdown().await;
+
+        let trusted_key = rd_network::SecretKey::generate();
+        let trusted_id = trusted_key.public().to_string();
+        host.upsert_trusted_device(
+            &trusted_id,
+            "TrustedPeer",
+            rd_core::TrustStatus::Trusted,
+            false,
+            "windows",
+            SessionPermissions::from_preset(rd_core::PermissionPreset::StandardControl),
+        )
+        .expect("trust peer");
+
+        let trusted_engine = NetworkEngine::new();
+        trusted_engine
+            .start(
+                trusted_key,
+                "TrustedPeer".into(),
+                rd_core::CapabilityManifest::default(),
+                peer_net_cfg,
+                rd_core::AppConfig::default().security,
+            )
+            .await
+            .expect("start trusted engine");
+
+        let allow_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+        while tokio::time::Instant::now() < allow_deadline {
+            if host.dedicated_channel_status().embedded_relay.allowed_connects >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            host.dedicated_channel_status().embedded_relay.allowed_connects >= 1,
+            "trusted peer should be admitted by embedded relay"
+        );
+        trusted_engine.shutdown().await;
+
+        // 6. LanOnly mode strictly suppresses embedded relay
+        cfg.network.mode = NetworkMode::LanOnly;
+        host.update_config(cfg).await.expect("switch to lan_only");
+        let st_lan = host.dedicated_channel_status();
+        assert!(st_lan.suppressed_by_network_mode);
+        assert!(!st_lan.embedded_relay.running);
+
         host.shutdown().await;
         let _ = std::fs::remove_dir_all(&root);
     }

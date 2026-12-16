@@ -13,9 +13,17 @@ import {
   Sliders,
   Volume2,
 } from "lucide-react";
+import { DedicatedChannelCard, DEFAULT_EMBEDDED_RELAY } from "../components/DedicatedChannelCard";
 import { api } from "../services/tauri";
 import { useAppStore } from "../stores/appStore";
-import type { AppConfig, DegradationPolicy, NetworkMode, ProxyMode, VideoCodec } from "../types";
+import type {
+  AppConfig,
+  DegradationPolicy,
+  EmbeddedRelaySettings,
+  NetworkMode,
+  ProxyMode,
+  VideoCodec,
+} from "../types";
 import { formatBundleKind, formatBytes, formatTimestampMs } from "../utils/format";
 import {
   DEGRADATION_POLICY_OPTIONS,
@@ -29,6 +37,14 @@ import {
   QUALITY_OPTIONS,
   RESOLUTION_OPTIONS,
 } from "../utils/videoOptions";
+
+function normalizeEmbeddedRelay(cfg?: EmbeddedRelaySettings): EmbeddedRelaySettings {
+  return {
+    ...DEFAULT_EMBEDDED_RELAY,
+    ...(cfg ?? {}),
+    allowlist_endpoint_ids: cfg?.allowlist_endpoint_ids ?? [],
+  };
+}
 
 export const SettingsPage: React.FC = () => {
   const storeConfig = useAppStore((s) => s.config);
@@ -45,17 +61,24 @@ export const SettingsPage: React.FC = () => {
 
   const [draft, setDraft] = useState<AppConfig | null>(null);
   const [relayUrlsText, setRelayUrlsText] = useState("");
+  const [allowlistText, setAllowlistText] = useState("");
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
     if (storeConfig) {
       const cloned: AppConfig = JSON.parse(JSON.stringify(storeConfig));
+      const emb = normalizeEmbeddedRelay(cloned.network.embedded_relay);
+      cloned.network.embedded_relay = emb;
       setDraft(cloned);
       setRelayUrlsText(cloned.network.relay.custom_urls.join("\n"));
+      setAllowlistText(emb.allowlist_endpoint_ids.join("\n"));
     } else {
       void api.getConfig().then((cfg) => {
+        const emb = normalizeEmbeddedRelay(cfg.network.embedded_relay);
+        cfg.network.embedded_relay = emb;
         setDraft(cfg);
         setRelayUrlsText(cfg.network.relay.custom_urls.join("\n"));
+        setAllowlistText(emb.allowlist_endpoint_ids.join("\n"));
       });
     }
   }, [storeConfig]);
@@ -68,11 +91,16 @@ export const SettingsPage: React.FC = () => {
     );
   }
 
+  const embeddedRelay = normalizeEmbeddedRelay(draft.network.embedded_relay);
+
   const handleReset = () => {
     if (!storeConfig) return;
     const cloned: AppConfig = JSON.parse(JSON.stringify(storeConfig));
+    const emb = normalizeEmbeddedRelay(cloned.network.embedded_relay);
+    cloned.network.embedded_relay = emb;
     setDraft(cloned);
     setRelayUrlsText(cloned.network.relay.custom_urls.join("\n"));
+    setAllowlistText(emb.allowlist_endpoint_ids.join("\n"));
     pushToast("info", "已放弃未保存的设置更改");
   };
 
@@ -82,6 +110,10 @@ export const SettingsPage: React.FC = () => {
       const urls = relayUrlsText
         .split(/\r?\n/)
         .map((u) => u.trim())
+        .filter(Boolean);
+      const allowlistIds = allowlistText
+        .split(/\r?\n/)
+        .map((id) => id.trim())
         .filter(Boolean);
       const clampedInitBitrate = Math.min(
         MAX_VIDEO_BITRATE_KBPS,
@@ -118,6 +150,13 @@ export const SettingsPage: React.FC = () => {
             ...draft.network.relay,
             custom_urls: urls,
           },
+          embedded_relay: {
+            ...embeddedRelay,
+            local_port: Math.min(65535, Math.max(1024, Math.round(embeddedRelay.local_port || 3340))),
+            public_url: embeddedRelay.public_url.trim(),
+            cloudflared_path: embeddedRelay.cloudflared_path.trim(),
+            allowlist_endpoint_ids: allowlistIds,
+          },
         },
         video: {
           ...draft.video,
@@ -141,8 +180,11 @@ export const SettingsPage: React.FC = () => {
         },
       };
       const applied = await api.updateConfig(nextCfg);
+      const appliedEmb = normalizeEmbeddedRelay(applied.network.embedded_relay);
+      applied.network.embedded_relay = appliedEmb;
       setDraft(applied);
       setRelayUrlsText(applied.network.relay.custom_urls.join("\n"));
+      setAllowlistText(appliedEmb.allowlist_endpoint_ids.join("\n"));
       await loadBootstrap();
       pushToast("success", "系统配置已保存并持久化");
     } catch (e) {
@@ -476,6 +518,23 @@ export const SettingsPage: React.FC = () => {
             </div>
           </div>
         </div>
+
+        {/* 内置专用通道（内嵌 iroh-relay + Cloudflare Tunnel） */}
+        <DedicatedChannelCard
+          networkMode={draft.network.mode}
+          value={embeddedRelay}
+          allowlistText={allowlistText}
+          onChange={(nextEmb) =>
+            setDraft({
+              ...draft,
+              network: {
+                ...draft.network,
+                embedded_relay: nextEmb,
+              },
+            })
+          }
+          onAllowlistTextChange={setAllowlistText}
+        />
 
         {/* GPU 视频管线配置 */}
         <div className="console-card rounded-xl p-5 space-y-4">

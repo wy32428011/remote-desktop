@@ -5,6 +5,8 @@ import type {
   BootstrapState,
   ConnectionInvite,
   ConnectOptions,
+  DedicatedChannelProbeResult,
+  DedicatedChannelStatus,
   DeviceIdentity,
   DiagnosticsSummary,
   FileTransferRecord,
@@ -130,6 +132,21 @@ export const api = {
   exportSanitizedDiagnostics: () => invoke<string>("export_sanitized_diagnostics"),
   getConfig: () => invoke<AppConfig>("get_config"),
   updateConfig: (config: AppConfig) => invoke<AppConfig>("update_config", { config }),
+  getDedicatedChannelStatus: () =>
+    invoke<DedicatedChannelStatus>("get_dedicated_channel_status"),
+  detectCloudflaredBinary: () =>
+    invoke<DedicatedChannelStatus>("detect_cloudflared_binary"),
+  downloadCloudflaredBinary: () =>
+    invoke<DedicatedChannelStatus>("download_cloudflared_binary"),
+  setCloudflareTunnelToken: (token: string) =>
+    invoke<DedicatedChannelStatus>("set_cloudflare_tunnel_token", { token }),
+  clearCloudflareTunnelToken: () =>
+    invoke<DedicatedChannelStatus>("clear_cloudflare_tunnel_token"),
+  testDedicatedChannel: (publicUrl?: string | null) =>
+    invoke<DedicatedChannelProbeResult>("test_dedicated_channel", {
+      publicUrl: publicUrl?.trim() ? publicUrl.trim() : null,
+    }),
+  pickCloudflaredBinary: () => invoke<string | null>("pick_cloudflared_binary"),
   resetDeviceIdentity: () => invoke<DeviceIdentity>("reset_device_identity"),
   getUpdateState: () => invoke<UpdateStateSnapshot>("get_update_state"),
   checkForUpdates: (manual = true) =>

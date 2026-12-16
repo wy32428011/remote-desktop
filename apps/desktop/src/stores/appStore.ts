@@ -4,6 +4,7 @@ import type {
   AppConfig,
   AutostartStatus,
   CapabilityManifest,
+  DedicatedChannelStatus,
   DeviceIdentity,
   DiagnosticsSummary,
   DisplayInfo,
@@ -49,6 +50,7 @@ interface AppStore {
   autostart: AutostartStatus | null;
   powerAwake: PowerAwakeStatus | null;
   closeToBackgroundActive: boolean;
+  dedicatedChannel: DedicatedChannelStatus | null;
   qualityProfiles: QualityProfileRow[];
   relayConfigs: RelayConfigRow[];
   lanPeers: LanPeer[];
@@ -71,6 +73,7 @@ interface AppStore {
   setTelemetry: (t: TelemetrySnapshot) => void;
   setSession: (s: SessionSnapshot) => void;
   setIdentity: (id: DeviceIdentity) => void;
+  setDedicatedChannel: (dc: DedicatedChannelStatus) => void;
   setUpdateState: (u: UpdateStateSnapshot) => void;
   setUpdateModalOpen: (open: boolean) => void;
   markAutoPromptedVersion: (version: string | null) => void;
@@ -81,6 +84,7 @@ interface AppStore {
   upsertTransfer: (item: TransferUiItem) => void;
   setActiveInvite: (inv: InviteIssueResponse | null) => void;
   loadBootstrap: () => Promise<void>;
+  refreshDedicatedChannelStatus: () => Promise<DedicatedChannelStatus | null>;
   refreshSystemServiceStatus: () => Promise<SystemServiceStatus | null>;
   refreshGuardStates: () => Promise<void>;
   toggleAutostart: (enabled: boolean) => Promise<boolean>;
@@ -114,6 +118,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
   autostart: null,
   powerAwake: null,
   closeToBackgroundActive: false,
+  dedicatedChannel: null,
   qualityProfiles: [],
   relayConfigs: [],
   lanPeers: [],
@@ -149,6 +154,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
   setTelemetry: (telemetry) => set({ telemetry }),
   setSession: (session) => set({ session }),
   setIdentity: (identity) => set({ identity }),
+  setDedicatedChannel: (dedicatedChannel) => set({ dedicatedChannel }),
   setUpdateState: (updateState) => set({ updateState }),
   setUpdateModalOpen: (updateModalOpen) => set({ updateModalOpen }),
   markAutoPromptedVersion: (autoPromptedVersion) => set({ autoPromptedVersion }),
@@ -207,11 +213,22 @@ export const useAppStore = create<AppStore>((set, get) => ({
         autostart: boot.autostart ?? null,
         powerAwake: boot.power_awake ?? null,
         closeToBackgroundActive: Boolean(boot.close_to_background_active),
+        dedicatedChannel: boot.dedicated_channel ?? null,
         qualityProfiles: boot.quality_profiles,
         relayConfigs: boot.relay_configs,
       });
     } catch (e) {
       get().pushToast("error", `初始化控制台状态失败: ${String(e)}`);
+    }
+  },
+
+  refreshDedicatedChannelStatus: async () => {
+    try {
+      const dedicatedChannel = await api.getDedicatedChannelStatus();
+      set({ dedicatedChannel });
+      return dedicatedChannel;
+    } catch {
+      return null;
     }
   },
 

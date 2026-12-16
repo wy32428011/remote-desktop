@@ -304,6 +304,7 @@ pub fn run_headless_host(custom_data_dir: Option<PathBuf>) -> Result<()> {
         let unattended_ready = cur_cfg.security.unattended_access && has_pwd;
         let svc_status = system_service::query_system_service_status();
         let power_now = sync_runtime_power_guard(&node, &power_guard);
+        let dc_status = node.dedicated_channel_status();
 
         info!(
             endpoint_id = %identity.endpoint_id,
@@ -313,6 +314,8 @@ pub fn run_headless_host(custom_data_dir: Option<PathBuf>) -> Result<()> {
             has_host_password = has_pwd,
             power_awake = power_now.active,
             system_service_helper = svc_status.helper_connected,
+            embedded_relay_enabled = dc_status.enabled,
+            embedded_relay_running = dc_status.embedded_relay.running,
             "headless host online and listening for incoming QUIC sessions (press Ctrl+C to stop)"
         );
 
@@ -321,6 +324,22 @@ pub fn run_headless_host(custom_data_dir: Option<PathBuf>) -> Result<()> {
         println!("设备名称      : {}", identity.device_name);
         println!("固定节点 ID   : {}", identity.endpoint_id);
         println!("网络隔离模式  : {:?}", cur_cfg.network.mode);
+        if dc_status.enabled {
+            println!(
+                "内置专用通道  : 内嵌 Relay={} | 隧道={:?} | 公网域名={}",
+                dc_status
+                    .embedded_relay
+                    .listen_addr
+                    .as_deref()
+                    .unwrap_or("未监听"),
+                dc_status.tunnel.phase,
+                if dc_status.public_url.is_empty() {
+                    "未配置"
+                } else {
+                    dc_status.public_url.as_str()
+                }
+            );
+        }
         println!(
             "无人值守状态  : {}",
             if unattended_ready {

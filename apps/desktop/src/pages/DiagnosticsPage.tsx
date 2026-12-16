@@ -312,6 +312,37 @@ export const DiagnosticsPage: React.FC = () => {
                 </div>
               )}
 
+              {diagnostics?.dedicated_channel?.enabled && (
+                <div className="rounded-lg bg-slate-950/60 border border-cyan-500/25 p-3 space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-medium text-cyan-300">
+                      内置专用通道（内嵌 Relay + Tunnel）
+                    </span>
+                    <span className="font-mono text-[10px] text-emerald-300">
+                      {diagnostics.dedicated_channel.embedded_relay.running ? "RELAY ON" : "RELAY OFF"}{" "}
+                      · TUNNEL: {diagnostics.dedicated_channel.tunnel.phase.toUpperCase()}
+                    </span>
+                  </div>
+                  <div className="font-mono text-[11px] text-slate-300 flex flex-wrap justify-between gap-2">
+                    <span>
+                      本地回环:{" "}
+                      {diagnostics.dedicated_channel.embedded_relay.listen_addr ??
+                        `127.0.0.1:${diagnostics.dedicated_channel.local_port}`}
+                    </span>
+                    <span>
+                      放行 {diagnostics.dedicated_channel.embedded_relay.allowed_connects} / 拦截{" "}
+                      {diagnostics.dedicated_channel.embedded_relay.denied_connects} / 活跃{" "}
+                      {diagnostics.dedicated_channel.embedded_relay.active_clients}
+                    </span>
+                  </div>
+                  {diagnostics.dedicated_channel.public_url && (
+                    <div className="font-mono text-[11px] text-cyan-200 truncate">
+                      公网入口: {diagnostics.dedicated_channel.public_url}
+                    </div>
+                  )}
+                </div>
+              )}
+
               {policy.notices.length > 0 && (
                 <div className="rounded-lg bg-amber-500/10 border border-amber-500/30 p-3 space-y-1">
                   <div className="text-[11px] font-medium text-amber-300">策略冲突与裁剪说明</div>
