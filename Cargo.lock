@@ -1012,7 +1012,7 @@ dependencies = [
 
 [[package]]
 name = "decoder-benchmark"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1283,7 +1283,7 @@ checksum = "edd0f118536f44f5ccd48bcb8b111bdc3de888b58c74639dfb034a357d0f206d"
 
 [[package]]
 name = "encoder-benchmark"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "anyhow",
  "rd-capture",
@@ -2830,7 +2830,7 @@ dependencies = [
 
 [[package]]
 name = "latency-test"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "anyhow",
  "bytes",
@@ -3335,7 +3335,7 @@ dependencies = [
 
 [[package]]
 name = "network-benchmark"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "anyhow",
  "bytes",
@@ -4320,7 +4320,7 @@ dependencies = [
 
 [[package]]
 name = "rd-audio"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "bytes",
  "mousiki",
@@ -4335,7 +4335,7 @@ dependencies = [
 
 [[package]]
 name = "rd-capture"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "anyhow",
  "rd-core",
@@ -4347,7 +4347,7 @@ dependencies = [
 
 [[package]]
 name = "rd-clipboard"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "blake3",
  "bytes",
@@ -4362,7 +4362,7 @@ dependencies = [
 
 [[package]]
 name = "rd-codec"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "anyhow",
  "bytes",
@@ -4375,7 +4375,7 @@ dependencies = [
 
 [[package]]
 name = "rd-core"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "anyhow",
  "serde",
@@ -4387,7 +4387,7 @@ dependencies = [
 
 [[package]]
 name = "rd-desktop"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "anyhow",
  "futures-util",
@@ -4419,7 +4419,7 @@ dependencies = [
 
 [[package]]
 name = "rd-file-transfer"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "blake3",
  "bytes",
@@ -4436,7 +4436,7 @@ dependencies = [
 
 [[package]]
 name = "rd-input"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "anyhow",
  "rd-core",
@@ -4448,7 +4448,7 @@ dependencies = [
 
 [[package]]
 name = "rd-media"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "anyhow",
  "bytes",
@@ -4466,7 +4466,7 @@ dependencies = [
 
 [[package]]
 name = "rd-network"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "anyhow",
  "bytes",
@@ -4497,7 +4497,7 @@ dependencies = [
 
 [[package]]
 name = "rd-platform-windows"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "anyhow",
  "rand 0.8.8",
@@ -4510,7 +4510,7 @@ dependencies = [
 
 [[package]]
 name = "rd-protocol"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "anyhow",
  "bytes",
@@ -4527,7 +4527,7 @@ dependencies = [
 
 [[package]]
 name = "rd-qos"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "rd-core",
  "rd-telemetry",
@@ -4537,7 +4537,7 @@ dependencies = [
 
 [[package]]
 name = "rd-render"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "anyhow",
  "bytes",
@@ -4553,7 +4553,7 @@ dependencies = [
 
 [[package]]
 name = "rd-security"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "anyhow",
  "argon2",
@@ -4574,7 +4574,7 @@ dependencies = [
 
 [[package]]
 name = "rd-session"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "anyhow",
  "blake3",
@@ -4608,7 +4608,7 @@ dependencies = [
 
 [[package]]
 name = "rd-storage"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "anyhow",
  "parking_lot",
@@ -4622,7 +4622,7 @@ dependencies = [
 
 [[package]]
 name = "rd-telemetry"
-version = "1.0.7"
+version = "1.0.8"
 dependencies = [
  "anyhow",
  "parking_lot",
